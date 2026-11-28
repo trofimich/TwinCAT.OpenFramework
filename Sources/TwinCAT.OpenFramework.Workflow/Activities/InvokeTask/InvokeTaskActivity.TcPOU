@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="InvokeTaskActivity" Id="{3b07755b-3665-4737-9ad2-6fdac9fdd07d}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -26,7 +26,7 @@ activity, <c>INTERNAL_ABORT</c> halts it with the task message, and <c>FAILURE</
 the requested stop.
 <note type="information">
 Cancellation requests task <c>Cancel</c> once. Suspension keeps advancing the task without requesting
-cancellation. Cleanup remains cyclic until the child task reaches <c>STOPPED</c>.
+cancellation. Cleanup and failure abort remain cyclic until the child task reaches <c>STOPPED</c>.
 </note>
 Resetting the activity finishes when the child task reaches <c>READY</c>.
 </description>
@@ -144,25 +144,78 @@ PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
         </Implementation>
       </Get>
     </Property>
-    <Method Name="OnFail" Id="{15e3e2ba-cf2d-4b9f-b585-b21dd25c7dfc}" FolderPath="Overriden methods\">
+    <Method Name="OnFailing" Id="{15e3e2ba-cf2d-4b9f-b585-b21dd25c7dfc}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(*!
-<summary>Requests cancellation of the running task when this activity fails.</summary>
+<summary>Cancels and drains a still-running task before this activity enters PASSIVE_FAILED.</summary>
 <description>
-Requests cancellation without waiting for STOPPED. Task ownership and pending cleanup remain with the owner;
-OnResetting can advance the task later. Catch handlers must not infer resource release from this hook.
+When the bound task is still Running upon failure, requests Cancel once and drives Execute until STOPPED.
+Raises if the task itself finishes stopping with FAILURE, preserving any initial FailError diagnostic text.
 </description>
-<param name="exception">Caught exception that caused the failure.</param>
+<param name="startFailing">TRUE on the initial failure call; FALSE on cyclic Execute calls in ACTIVE_FAILING.</param>
 *)
-METHOD PROTECTED OnFail
+METHOD PROTECTED OnFailing : ACTIVITY_FAILING_STATE
 VAR_INPUT
-	exception : TOF_Core.IException;
+	startFailing : BOOL;
 END_VAR
 VAR
-	refuseReason : TOF_Core.ERROR_MESSAGE;
+	taskRefuseReason : TOF_Core.ERROR_MESSAGE;
+	formattedExceptionMessage : TOF_Core.ERROR_MESSAGE;
+	initialMessage : TOF_Core.ERROR_MESSAGE;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF _Configured AND_THEN _Task <> 0 AND_THEN _Task.State.Running THEN
-	_Task.Cancel(refuseReason => refuseReason);
+        <ST><![CDATA[IF NOT _Configured OR_ELSE _Task = 0 THEN
+	OnFailing := ACTIVITY_FAILING_STATE.WORK_FAILED;
+	RETURN;
+END_IF
+
+IF startFailing THEN
+	IF NOT _Task.State.Running THEN
+		OnFailing := ACTIVITY_FAILING_STATE.WORK_FAILED;
+		RETURN;
+	END_IF
+
+	_Task.Cancel(refuseReason => taskRefuseReason);
+END_IF
+
+IF _Task.State.Running THEN
+	_Task.Execute();
+END_IF
+
+IF _Task.State.Stopped THEN
+	IF _Task.FinalStopReason.Value = TOF_Tasks.TASK_STOP_REASON.FAILURE THEN
+		formattedExceptionMessage := TOF_Core.WideStrings.Concat255(
+			"Task '",
+			_Task.Name,
+			"' failed while stopping: ",
+			_Task.FinalStopReason.Message
+		);
+
+		IF FailError.HasError THEN
+			initialMessage := FailError.TopMessage;
+			TOF_Core.WideStrings.TryAppendFit(
+				targetString := formattedExceptionMessage,
+				sourceString := "; initial error: "
+			);
+			TOF_Core.WideStrings.TryAppendFit(
+				targetString := formattedExceptionMessage,
+				sourceString := initialMessage
+			);
+		END_IF
+
+		TOF_Core.Exceptions.ThrowStandard(
+			sourceNamespaceName := NamespaceName,
+			sourceClassName := ClassName,
+			sourcePOUName := __POUNAME(),
+			sourcePosition := __POSITION(),
+			message := formattedExceptionMessage
+		);
+	END_IF
+
+	OnFailing := ACTIVITY_FAILING_STATE.WORK_FAILED;
+ELSIF _Task.State.Ready THEN
+	OnFailing := ACTIVITY_FAILING_STATE.WORK_FAILED;
+ELSE
+	OnFailing := ACTIVITY_FAILING_STATE.WORK_IN_PROGRESS;
 END_IF]]></ST>
       </Implementation>
     </Method>

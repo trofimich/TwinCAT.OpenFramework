@@ -1,0 +1,507 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="SimpleTextFileLoggerResetTest" Id="{ae89a1fe-3e4c-41ad-bc26-3543448204e8}" SpecialFunc="None">
+    <Declaration><![CDATA[(*
+SPDX-FileCopyrightText: © 2026 Oleksandr Tiutyk <trofimich@gmail.com>
+SPDX-License-Identifier: MIT
+License: https://opensource.org/license/mit
+*)
+
+(*
+Checks SimpleTextFileLogger.RequestReset refusal in ineligible states/cleanup and recovery into STOPPED/Start.
+
+Uses an exclusively owned directory under FileTestRoot. A regular file blocks directory creation so
+SimpleTextFileLogger enters FAILED, refuses RequestReset during cleanup, succeeds after cleanup, and writes a
+record after removing the blocker and calling Start.
+*)
+
+{attribute 'no_assign'}
+{attribute 'no_explicit_call' := 'do not call this function block directly'}
+FUNCTION_BLOCK SimpleTextFileLoggerResetTest EXTENDS TOF_Testing.MultiCycleTest
+VAR_STAT
+	{attribute 'hide'}
+	_ClassName : STRING := __POUNAME();
+END_VAR
+VAR
+	_ParentDirectory : FileTestDirectory(directoryPath := 'C:\OpenFrameworkTests\Logger_Reset');
+	_LogDirectory : LoggerTestDirectory(
+		directoryPath := 'C:\OpenFrameworkTests\Logger_Reset\First.txt',
+		logFilePrefix := 'Reset'
+	);
+	_FileLogger : TOF_Loggers.SimpleTextFileLogger(
+		directoryPath := 'C:\OpenFrameworkTests\Logger_Reset\First.txt',
+		logFilePrefix := 'Reset',
+		maxRecordsPerFile := 5,
+		directoryPathType := Tc2_System.E_OpenPath.PATH_GENERIC,
+		timeout := T#2S,
+		amsNetId := ''
+	);
+	_BlockingFileManager : TOF_FileSystem.FileContentManager(name := "BlockingFileManager");
+	_BlockingFileWrite : TOF_FileSystem.WriteString255ToFile(name := "BlockingFileWrite");
+	_DeleteBlockingFile : TOF_FileSystem.DeleteFile(name := "DeleteBlockingFile");
+	_Phase : SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE;
+	_Deadline : Tc2_Standard.TON;
+	_Failure : TOF_Core.ERROR_MESSAGE;
+	_CleanupInterrupted : BOOL;
+END_VAR]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[]]></ST>
+    </Implementation>
+    <Method Name="OnBeforeTest" Id="{51f79915-d7a4-43bb-bb20-4e824bf0f3e4}">
+      <Declaration><![CDATA[(* Rearms directories, file tasks, logger and scenario clock before each run. *)
+METHOD PROTECTED OnBeforeTest]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Timeout := T#0S;
+
+IF _FileLogger.State = TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED THEN
+	RecordFailure(message := "File logger remains in FAILED state before scenario start");
+	RETURN;
+END_IF
+
+IF NOT _LogDirectory.Reset() THEN
+	RecordFailure(message := "Cannot rearm Logger_Reset log directory after previous run");
+	RETURN;
+END_IF
+
+IF NOT _ParentDirectory.Reset() THEN
+	RecordFailure(message := "Cannot rearm Logger_Reset parent directory after previous run");
+	RETURN;
+END_IF
+
+IF NOT _BlockingFileManager.Reset()
+	OR_ELSE NOT _BlockingFileWrite.Reset()
+	OR_ELSE NOT _DeleteBlockingFile.Reset()
+THEN
+	RecordFailure(message := "Cannot reset blocking file helper tasks");
+	RETURN;
+END_IF
+
+_BlockingFileManager.StopWhenNoPendingTasks := FALSE;
+
+IF _FileLogger.State = TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.STOPPED THEN
+	IF NOT _FileLogger.Start() THEN
+		RecordFailure(message := "Previously stopped file logger refused Start");
+		RETURN;
+	END_IF
+END_IF
+
+_Phase := SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.PREPARE_PARENT;
+_Failure := "";
+_CleanupInterrupted := FALSE;
+_Deadline(IN := FALSE, PT := T#30S);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="advanceScenario" Id="{b989bb4c-fce7-44a8-ba19-0f891c151604}">
+      <Declaration><![CDATA[(*
+Advances blocker setup, induced failure, RequestReset checks, restart write and readback.
+*)
+METHOD PRIVATE advanceScenario
+VAR
+	recordNumber : ULINT;
+	logMessage : TOF_Core.ERROR_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Deadline(IN := TRUE, PT := T#30S);
+
+IF _Deadline.Q THEN
+	_Failure := "File logger reset scenario exceeded 30 seconds";
+	RETURN;
+END_IF
+
+CASE _Phase OF
+	SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.PREPARE_PARENT:
+		IF FileTestRoot.FailureMessage <> TOF_Core.Strings.Empty THEN
+			_Failure := TO_WSTRING(FileTestRoot.FailureMessage);
+			RETURN;
+		END_IF
+
+		IF FileTestRoot.Prepared THEN
+			_ParentDirectory.Prepare();
+
+			IF _ParentDirectory.PreparationFailed THEN
+				_Failure := TOF_Core.WideStrings.ConcatFit255(
+					"Parent directory preparation failed: ",
+					TO_WSTRING(_ParentDirectory.PreparationMessage)
+				);
+			ELSIF _ParentDirectory.Prepared THEN
+				_Phase := SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.CREATE_BLOCKING_FILE;
+			END_IF
+		END_IF
+
+	SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.CREATE_BLOCKING_FILE:
+		_ParentDirectory.ExpectFirstFile();
+		_BlockingFileManager.FilePath := _ParentDirectory.FirstFilePath;
+		_BlockingFileManager.ModeFlags := Tc2_System.Global_Variables.FOPEN_MODEWRITE
+			OR Tc2_System.Global_Variables.FOPEN_MODETEXT;
+		_BlockingFileManager.PathType := Tc2_System.E_OpenPath.PATH_GENERIC;
+		_BlockingFileManager.Timeout := T#2S;
+		_BlockingFileManager.StopWhenNoPendingTasks := TRUE;
+		_BlockingFileWrite.StringToWrite := 'blocker';
+		_BlockingFileWrite.Timeout := T#2S;
+
+		_BlockingFileManager.Enqueue(fileHandleTask := _BlockingFileWrite);
+
+		IF NOT _BlockingFileManager.Start() THEN
+			_Failure := "Blocking file manager refused Start";
+			RETURN;
+		END_IF
+
+		_Phase := SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.WAIT_BLOCKING_FILE;
+
+	SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.WAIT_BLOCKING_FILE:
+		_BlockingFileManager.Execute();
+
+		IF _BlockingFileManager.State.Stopped THEN
+			IF NOT _BlockingFileManager.FinalStopReason.WorkDone THEN
+				_Failure := "Blocking file creation failed";
+				RETURN;
+			END_IF
+
+			_Phase := SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.CLOSE_BLOCKING_FILE;
+		END_IF
+
+	SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.CLOSE_BLOCKING_FILE:
+		IF NOT _BlockingFileManager.Reset() OR_ELSE NOT _BlockingFileWrite.Reset() THEN
+			_Failure := "Blocking file tasks refused Reset";
+			RETURN;
+		END_IF
+
+		_BlockingFileManager.StopWhenNoPendingTasks := FALSE;
+		_Phase := SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.WAIT_FOR_FAILURE;
+
+	SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.WAIT_FOR_FAILURE:
+		IF _FileLogger.State = TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.INITIAL THEN
+			IF _FileLogger.RequestReset() THEN
+				_Failure := "RequestReset must return FALSE in INITIAL";
+				RETURN;
+			END_IF
+		END_IF
+
+		_FileLogger.Execute();
+
+		IF _FileLogger.State = TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.CREATING_DIRECTORY THEN
+			IF _FileLogger.RequestReset() THEN
+				_Failure := "RequestReset must return FALSE in CREATING_DIRECTORY";
+				RETURN;
+			END_IF
+		ELSIF _FileLogger.State = TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED THEN
+			IF NOT _FileLogger.Busy THEN
+				_Failure := "Failed logger must still have cleanup pending before the next Execute";
+				RETURN;
+			END_IF
+
+			IF _FileLogger.RequestReset() THEN
+				_Failure := "RequestReset must return FALSE while FAILED cleanup is pending";
+				RETURN;
+			END_IF
+
+			IF _FileLogger.ErrorMessage = "" THEN
+				_Failure := "FAILED logger must retain ErrorMessage while cleanup is pending";
+				RETURN;
+			END_IF
+
+			_Phase := SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.WAIT_FOR_CLEANUP;
+		END_IF
+
+	SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.WAIT_FOR_CLEANUP:
+		_FileLogger.Execute();
+
+		IF _FileLogger.Busy THEN
+			IF _FileLogger.RequestReset() THEN
+				_Failure := "RequestReset must return FALSE while Busy is TRUE";
+				RETURN;
+			END_IF
+
+			RETURN;
+		END_IF
+
+		IF _FileLogger.State <> TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED THEN
+			_Failure := "Logger must remain FAILED until RequestReset";
+			RETURN;
+		END_IF
+
+		IF _FileLogger.ErrorMessage = "" THEN
+			_Failure := "Logger must preserve ErrorMessage until RequestReset";
+			RETURN;
+		END_IF
+
+		IF _FileLogger.Stop() THEN
+			_Failure := "Stop must still return FALSE in FAILED";
+			RETURN;
+		END_IF
+
+		IF NOT _FileLogger.RequestReset() THEN
+			_Failure := "RequestReset must succeed after FAILED cleanup completes";
+			RETURN;
+		END_IF
+
+		IF _FileLogger.State <> TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.STOPPED THEN
+			_Failure := "RequestReset must transition logger to STOPPED";
+			RETURN;
+		END_IF
+
+		IF _FileLogger.ErrorMessage <> "" THEN
+			_Failure := "RequestReset must clear retained ErrorMessage";
+			RETURN;
+		END_IF
+
+		IF _FileLogger.RequestReset() THEN
+			_Failure := "RequestReset must return FALSE in STOPPED";
+			RETURN;
+		END_IF
+
+		IF _FileLogger.TryLogMessage(
+			category := TOF_Core.LOG_CATEGORY.INFORMATION,
+			message := "rejected while stopped after reset"
+		) THEN
+			_Failure := "TryLogMessage must return FALSE while STOPPED after RequestReset";
+			RETURN;
+		END_IF
+
+		_DeleteBlockingFile.FilePath := _ParentDirectory.FirstFilePath;
+		_DeleteBlockingFile.PathType := Tc2_System.E_OpenPath.PATH_GENERIC;
+		_DeleteBlockingFile.Timeout := T#2S;
+
+		IF NOT _DeleteBlockingFile.Start() THEN
+			_Failure := "DeleteBlockingFile refused Start";
+			RETURN;
+		END_IF
+
+		_Phase := SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.DELETE_BLOCKING_FILE;
+
+	SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.DELETE_BLOCKING_FILE:
+		_DeleteBlockingFile.Execute();
+
+		IF _DeleteBlockingFile.State.Stopped THEN
+			IF NOT _DeleteBlockingFile.FinalStopReason.WorkDone THEN
+				_Failure := "Failed to delete blocking file";
+				RETURN;
+			END_IF
+
+			_ParentDirectory.ConfirmFirstFileAbsent();
+			_Phase := SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.PREPARE_LOG_DIRECTORY;
+		END_IF
+
+	SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.PREPARE_LOG_DIRECTORY:
+		_LogDirectory.Prepare();
+
+		IF _LogDirectory.PreparationFailed THEN
+			_Failure := TOF_Core.WideStrings.ConcatFit255(
+				"Log directory preparation failed: ",
+				TO_WSTRING(_LogDirectory.PreparationMessage)
+			);
+		ELSIF _LogDirectory.Prepared THEN
+			_Phase := SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.START_AND_WRITE;
+		END_IF
+
+	SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.START_AND_WRITE:
+		IF NOT _FileLogger.Start() THEN
+			_Failure := "Start must succeed in STOPPED after RequestReset";
+			RETURN;
+		END_IF
+
+		recordNumber := 1;
+		logMessage := "recovered log record";
+
+		IF NOT _LogDirectory.ExpectRecord(text := "#1: [INFORMATION] recovered log record") THEN
+			_Failure := "Cannot register expected recovered log record";
+			RETURN;
+		END_IF
+
+		IF NOT _FileLogger.TryLogMessage(
+			category := TOF_Core.LOG_CATEGORY.INFORMATION,
+			message := logMessage,
+			messageNumber := recordNumber
+		) THEN
+			_Failure := "TryLogMessage must succeed after Start";
+			RETURN;
+		END_IF
+
+		_Phase := SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.WAIT_FOR_LOGGING;
+
+	SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.WAIT_FOR_LOGGING:
+		_FileLogger.Execute();
+
+		IF _FileLogger.State = TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED THEN
+			_Failure := TOF_Core.WideStrings.ConcatFit255(
+				"Recovered logger entered FAILED: ",
+				_FileLogger.ErrorMessage
+			);
+			RETURN;
+		END_IF
+
+		IF _FileLogger.State = TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.LOGGING THEN
+			IF _FileLogger.RequestReset() THEN
+				_Failure := "RequestReset must return FALSE in LOGGING";
+				RETURN;
+			END_IF
+
+			IF NOT _FileLogger.Busy THEN
+				IF NOT _FileLogger.Stop() THEN
+					_Failure := "Recovered logger refused Stop";
+					RETURN;
+				END_IF
+
+				_Phase := SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.WAIT_FOR_STOP;
+			END_IF
+		END_IF
+
+	SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.WAIT_FOR_STOP:
+		_FileLogger.Execute();
+
+		IF _FileLogger.State = TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.STOPPING THEN
+			IF _FileLogger.RequestReset() THEN
+				_Failure := "RequestReset must return FALSE in STOPPING";
+				RETURN;
+			END_IF
+		ELSIF _FileLogger.State = TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.STOPPED THEN
+			_Phase := SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.READBACK;
+		END_IF
+
+	SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.READBACK:
+		_LogDirectory.Cleanup();
+
+		IF _LogDirectory.CleanupComplete THEN
+			IF NOT _LogDirectory.CleanupSucceeded THEN
+				_Failure := TOF_Core.WideStrings.ConcatFit255(
+					"Log directory cleanup failed: ",
+					TO_WSTRING(_LogDirectory.CleanupMessage)
+				);
+			ELSIF _LogDirectory.FileCount <> 1 OR_ELSE _LogDirectory.RecordCount <> 1 THEN
+				_Failure := "Recovered logger must write exactly one file with one record";
+			END_IF
+
+			_Phase := SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.CLEANUP_PARENT;
+		END_IF
+
+	SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.CLEANUP_PARENT:
+		_ParentDirectory.Cleanup();
+
+		IF _ParentDirectory.CleanupComplete THEN
+			IF NOT _ParentDirectory.CleanupSucceeded THEN
+				_Failure := TOF_Core.WideStrings.ConcatFit255(
+					"Parent directory cleanup failed: ",
+					TO_WSTRING(_ParentDirectory.CleanupMessage)
+				);
+			END_IF
+
+			_Phase := SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.COMPLETE;
+		END_IF
+END_CASE]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="ExecuteTest" Id="{04000322-ba47-49f9-b9aa-45547e80bbc3}">
+      <Declaration><![CDATA[(*
+Retains scenario failures until logger, child log directory and parent directory cleanup complete.
+*)
+METHOD PROTECTED ExecuteTest : TOF_Testing.TEST_CYCLE_RESULT]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.BUSY;
+
+IF _Phase <> SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.COMPLETE THEN
+	__TRY
+		advanceScenario();
+	__CATCH
+		_Failure := "Exception interrupted the file logger reset scenario";
+	__ENDTRY
+
+	IF _Failure <> "" THEN
+		_Phase := SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.COMPLETE;
+	END_IF
+
+	RETURN;
+END_IF
+
+__TRY
+	IF _BlockingFileManager.State.Running THEN
+		_BlockingFileManager.Cancel();
+		_BlockingFileManager.Execute();
+		RETURN;
+	END_IF
+
+	IF _DeleteBlockingFile.State.Running THEN
+		_DeleteBlockingFile.Cancel();
+		_DeleteBlockingFile.Execute();
+		RETURN;
+	END_IF
+
+	IF _FileLogger.State = TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED THEN
+		IF _FileLogger.Busy THEN
+			_FileLogger.Execute();
+			RETURN;
+		END_IF
+
+		_FileLogger.RequestReset();
+	ELSIF _FileLogger.State <> TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.STOPPED THEN
+		_FileLogger.Stop();
+		_FileLogger.Execute();
+		RETURN;
+	END_IF
+
+	IF NOT _LogDirectory.CleanupComplete THEN
+		_LogDirectory.Cleanup();
+		RETURN;
+	END_IF
+
+	IF NOT _ParentDirectory.CleanupComplete THEN
+		_ParentDirectory.Cleanup();
+		RETURN;
+	END_IF
+__CATCH
+	_CleanupInterrupted := TRUE;
+	RETURN;
+__ENDTRY
+
+IF _CleanupInterrupted THEN
+	TOF_Core.WideStrings.AppendFit(targetString := _Failure, sourceString := " Cleanup was interrupted.");
+END_IF
+
+IF _LogDirectory.CleanupMessage <> TOF_Core.Strings.Empty THEN
+	TOF_Core.WideStrings.AppendFit(targetString := _Failure, sourceString := " LogDirectory cleanup: ");
+	TOF_Core.WideStrings.AppendFit255(_Failure, TO_WSTRING(_LogDirectory.CleanupMessage));
+END_IF
+
+IF _ParentDirectory.CleanupMessage <> TOF_Core.Strings.Empty THEN
+	TOF_Core.WideStrings.AppendFit(targetString := _Failure, sourceString := " ParentDirectory cleanup: ");
+	TOF_Core.WideStrings.AppendFit255(_Failure, TO_WSTRING(_ParentDirectory.CleanupMessage));
+END_IF
+
+IF _Failure <> "" THEN
+	RecordFailure(message := _Failure);
+END_IF
+
+ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.DONE;]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="ClassName" Id="{45b68a30-005a-4f74-aa0f-2393fc45c0af}">
+      <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
+PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{ed7b3d3e-0cc3-49b6-9266-6aedf4fb54b7}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[ClassName REF= _ClassName;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="NamespaceName" Id="{60456628-fb2b-4795-b82c-696a53e22787}">
+      <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
+PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{fa99327f-1659-4245-9e4e-e037783dc377}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[NamespaceName REF= CurrentNamespace.Name;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="SelfSize" Id="{903ecf65-824c-424a-88e9-d5316ee75e18}">
+      <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
+PROPERTY SelfSize : ULINT]]></Declaration>
+      <Get Name="Get" Id="{c0bd5551-d7ec-4681-82ae-9d5061545ceb}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[SelfSize := XSIZEOF(THIS^);]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+  </POU>
+</TcPlcObject>

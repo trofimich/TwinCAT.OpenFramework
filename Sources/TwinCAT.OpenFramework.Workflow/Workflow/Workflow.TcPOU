@@ -19,7 +19,9 @@ transfers ownership to the workflow until disposal. <c>Activity</c> and <c>Condi
 <li>For static or mixed subclass scenarios, declare child elements as instance fields (with
 <c>workflow := THIS^</c> or <c>0</c>) and override <c>OnConfigure</c> to declare variables, wire the graph
 and call <c>SetRootActivity</c>. Static fields remain caller-owned; repeat runs via <c>RequestReset</c>
-rather than <c>DisposeDynamicChildren</c>.</li>
+rather than <c>DisposeDynamicChildren</c>. Static interconnected Activity/Condition graphs do not support
+online-change memory relocation without reinitialization; use dynamic nodes via <c>RegisterChild</c> when
+online-change survival is required.</li>
 </ol>
 <c>OnConfigure</c> runs automatically once on the first <c>Execute</c> or <c>RequestStart</c> while
 unconfigured, unless a nonzero <c>RootActivity</c> was already assigned earlier (for example externally or
@@ -38,6 +40,7 @@ place when the root completes resetting.
 </description>
 *)
 
+{attribute 'no_assign'}
 {attribute 'no_explicit_call' := 'do not call this function block directly'}
 {attribute 'enable_dynamic_creation'}
 FUNCTION_BLOCK Workflow EXTENDS StatefulWorkflowObject IMPLEMENTS IWorkflow, TOF_Core.IConfigurationSerializable, IEmbeddedDependencyOwner
@@ -174,14 +177,14 @@ END_IF]]></ST>
     <Property Name="CancellingAllowed" Id="{dfcebe9b-ab64-4804-8d3a-9c7b480916ca}">
       <Declaration><![CDATA[(*!
 <summary>Indicates whether RequestCancel is permitted in the current workflow state.</summary>
-<description>Returns FALSE without side effects when RootActivity is zero or configuration failed.</description>
+<description>Returns FALSE without side effects when <c>Configured</c> is FALSE.</description>
 *)
 {attribute 'monitoring' := 'call'}
 PROPERTY FINAL CancellingAllowed : BOOL]]></Declaration>
       <Get Name="Get" Id="{1950e828-b0f7-41b0-af94-b6507dbd368e}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[IF _ConfigurationState = WORKFLOW_CONFIGURATION_STATE.FAILED OR_ELSE _RootActivity = 0 THEN
+          <ST><![CDATA[IF NOT Configured THEN
 	RETURN;
 END_IF
 
@@ -225,6 +228,23 @@ PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
           <ST><![CDATA[ClassName REF= _ClassName;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="Configured" Id="{8653a904-8e88-4f57-9518-159a39ec8651}">
+      <Declaration><![CDATA[(*!
+<summary>Reports whether workflow configuration has completed with a nonzero root activity.</summary>
+<description>
+Returns FALSE while unconfigured, while <c>OnConfigure</c> is executing, when configuration failed,
+or when <c>RootActivity</c> is zero.
+</description>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL Configured : BOOL]]></Declaration>
+      <Get Name="Get" Id="{08ca29b6-8ba0-48b4-8be9-c48b7aa23f3e}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[Configured := _ConfigurationState = WORKFLOW_CONFIGURATION_STATE.CONFIGURED AND_THEN _RootActivity <> 0;]]></ST>
         </Implementation>
       </Get>
     </Property>
@@ -376,8 +396,10 @@ if called reentrantly during <c>OnConfigure</c>. Non-terminal exceptions from <c
 activity or hooks are caught, recorded in <c>FailError</c> and logged via <c>LogManager</c>;
 <c>OnAfterRootActivityExecute</c> still runs after an exception in the preceding step. After a failed
 <c>OnConfigure</c>, subsequent scans skip reconfiguration, continue running before/after hooks and preserve
-<c>FailError</c>. Completion of an ongoing root reset restores workflow declarations in place. Terminal
-allocation failures propagate.
+<c>FailError</c>. Completion of an ongoing root reset restores workflow declarations in place. Execute acts
+as the standalone workflow task boundary: terminal allocation failures are not handled as ordinary errors
+and propagate, including when nested <c>Try*</c> calls return FALSE with the fatal allocation latch set and
+without throwing.
 </description>
 *)
 METHOD FINAL Execute
@@ -425,7 +447,10 @@ __TRY
 	OnAfterRootActivityExecute();
 __CATCH(exceptionCode)
 	handleException(exceptionCode := exceptionCode, catchPointPOUName := __POUNAME(), catchPointPosition := __POSITION());
-__ENDTRY]]></ST>
+__ENDTRY
+
+// Enforce the task boundary even when nested Try* calls returned FALSE on terminal OOM without throwing.
+TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();]]></ST>
       </Implementation>
     </Method>
     <Property Name="FailError" Id="{e7a8b006-53f5-4707-ae65-96e34a954950}">
@@ -761,8 +786,9 @@ and static children are ignored. Requires a live child exclusively owned by the 
 this workflow. On success the workflow owns the child until DisposeDynamicChildren or destruction; callers
 only borrow it. Duplicate addresses are ignored; distinct addresses are retained regardless of payload
 equality. Before ownership transfer, a registration exception triggers an attempt to delete the child and is
-propagated; the caller must not reuse its pointer. Destructors must not raise. Post-registration diagnostic
-failures do not undo ownership. Registration and disposal must not run concurrently or reenter this workflow.
+propagated; the caller must not reuse its pointer. Destructors must not raise. Non-terminal post-registration
+diagnostic failures do not undo ownership; terminal allocation failures propagate. Registration and disposal
+must not run concurrently or reenter this workflow.
 </description>
 <param name="child">Constructed workflow element to register.</param>
 *)
@@ -834,7 +860,9 @@ __TRY
 	);
 __CATCH
 	// Diagnostic failure does not undo the completed ownership transfer.
-__ENDTRY]]></ST>
+__ENDTRY
+
+TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();]]></ST>
       </Implementation>
     </Method>
     <Method Name="RequestCancel" Id="{e9e3f3d2-fd31-4599-91c9-ed64362dfc36}">
@@ -932,13 +960,13 @@ END_IF]]></ST>
       <Declaration><![CDATA[(*!
 <summary>Requests resetting of the root activity from a finished passive state.</summary>
 <description>
-Throws <c>WorkflowConfigurationException</c> when called during <c>OnConfigure</c>. Failures of
-<c>OnConfigure</c> are not recoverable via <c>RequestReset</c>; returns FALSE without overwriting
-<c>FailError</c>. Throws <c>DataMemberNotSpecifiedException</c> when <c>RootActivity</c> is not
-configured. Validates transition to <c>ACTIVE_RESETTING</c>, invokes <c>OnRootActivityRequestReset</c>
-and forwards <c>RequestReset</c> to <c>RootActivity</c>. Clears <c>FailError</c> when accepted. Restores
-own declarations when reset completes immediately or in <c>Execute</c>. Non-terminal exceptions from the
-hook or root activity are caught, recorded in <c>FailError</c> and logged.
+Throws <c>WorkflowConfigurationException</c> when called during <c>OnConfigure</c>. Returns FALSE without
+invoking <c>OnConfigure</c> or modifying <c>FailError</c> when <c>Configured</c> is FALSE (including
+unconfigured workflows, <c>RootActivity = 0</c>, and failed <c>OnConfigure</c> runs). Validates transition
+to <c>ACTIVE_RESETTING</c>, invokes <c>OnRootActivityRequestReset</c> and forwards <c>RequestReset</c> to
+<c>RootActivity</c>. Clears <c>FailError</c> when accepted. Restores own declarations when reset completes
+immediately or in <c>Execute</c>. Non-terminal exceptions from the hook or root activity are caught,
+recorded in <c>FailError</c> and logged.
 </description>
 *)
 METHOD FINAL RequestReset : BOOL
@@ -975,51 +1003,41 @@ IF _LogStateChanges THEN
 	);
 END_IF
 
-IF _ConfigurationState = WORKFLOW_CONFIGURATION_STATE.FAILED THEN
+IF NOT Configured THEN
 	RETURN;
 END_IF
 
-IF _RootActivity <> 0 THEN
-	IF Workflows.ValidateTransition(currentState := State, newState := WORKFLOW_ELEMENT_STATE.ACTIVE_RESETTING) THEN
-		__TRY
-			OnRootActivityRequestReset(abortRequest => abortRequest);
+IF Workflows.ValidateTransition(currentState := State, newState := WORKFLOW_ELEMENT_STATE.ACTIVE_RESETTING) THEN
+	__TRY
+		OnRootActivityRequestReset(abortRequest => abortRequest);
 
-			IF NOT abortRequest THEN
-				_FailError.Clear();
-				_RootActivity.RequestReset();
+		IF NOT abortRequest THEN
+			_FailError.Clear();
+			_RootActivity.RequestReset();
 
-				IF _RootActivity.State = WORKFLOW_ELEMENT_STATE.PASSIVE_READY THEN
-					_VariableScope.Restore();
-				END_IF
-
-				RequestReset := TRUE;
-			ELSIF _LogStateChanges THEN
-				formattedLogMessage := TOF_Core.WideStrings.Concat255("Request reset for workflow '", Name, "' was cancelled");
-
-				TOF_Core.LogManager.TryLogMessage(
-					message := formattedLogMessage,
-					category := TOF_Core.LOG_CATEGORY.INFORMATION,
-					topic1 := TO_WSTRING(ClassName),
-					topic2 := TO_WSTRING(__POUNAME()),
-					topic3 := "Cancelled"
-				);
+			IF _RootActivity.State = WORKFLOW_ELEMENT_STATE.PASSIVE_READY THEN
+				_VariableScope.Restore();
 			END_IF
-		__CATCH(exceptionCode)
-			handleException(
-				exceptionCode := exceptionCode,
-				catchPointPOUName := __POUNAME(),
-				catchPointPosition := __POSITION()
+
+			RequestReset := TRUE;
+		ELSIF _LogStateChanges THEN
+			formattedLogMessage := TOF_Core.WideStrings.Concat255("Request reset for workflow '", Name, "' was cancelled");
+
+			TOF_Core.LogManager.TryLogMessage(
+				message := formattedLogMessage,
+				category := TOF_Core.LOG_CATEGORY.INFORMATION,
+				topic1 := TO_WSTRING(ClassName),
+				topic2 := TO_WSTRING(__POUNAME()),
+				topic3 := "Cancelled"
 			);
-		__ENDTRY
-	END_IF
-ELSE
-	TOF_Core.Exceptions.ThrowDataMemberNotSpecified(
-		sourceNamespaceName := NamespaceName,
-		sourceClassName := ClassName,
-		sourcePOUName := __POUNAME(),
-		sourcePosition := __POSITION(),
-		dataMemberName := 'RootActivity'
-	);
+		END_IF
+	__CATCH(exceptionCode)
+		handleException(
+			exceptionCode := exceptionCode,
+			catchPointPOUName := __POUNAME(),
+			catchPointPosition := __POSITION()
+		);
+	__ENDTRY
 END_IF]]></ST>
       </Implementation>
     </Method>
@@ -1219,14 +1237,14 @@ END_IF]]></ST>
     <Property Name="ResettingAllowed" Id="{7f3a18d2-5b64-4c91-8e20-1d4f6a9c3b82}">
       <Declaration><![CDATA[(*!
 <summary>Indicates whether RequestReset is permitted in the current workflow state.</summary>
-<description>Returns FALSE without side effects when RootActivity is zero or configuration failed.</description>
+<description>Returns FALSE without side effects when <c>Configured</c> is FALSE.</description>
 *)
 {attribute 'monitoring' := 'call'}
 PROPERTY FINAL ResettingAllowed : BOOL]]></Declaration>
       <Get Name="Get" Id="{9c1b4e73-2a85-4d19-b630-5e8f2a1d7c94}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[IF _ConfigurationState = WORKFLOW_CONFIGURATION_STATE.FAILED OR_ELSE _RootActivity = 0 THEN
+          <ST><![CDATA[IF NOT Configured THEN
 	RETURN;
 END_IF
 
@@ -1422,14 +1440,14 @@ END_IF]]></ST>
     <Property Name="StartingAllowed" Id="{95daf790-beb6-482f-b496-9fe693beae09}">
       <Declaration><![CDATA[(*!
 <summary>Indicates whether RequestStart is permitted in the current workflow state.</summary>
-<description>Returns FALSE without side effects when RootActivity is zero or configuration failed.</description>
+<description>Returns FALSE without side effects when <c>Configured</c> is FALSE.</description>
 *)
 {attribute 'monitoring' := 'call'}
 PROPERTY FINAL StartingAllowed : BOOL]]></Declaration>
       <Get Name="Get" Id="{68298cce-8206-42d6-ae98-f824acf8e5c1}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[IF _ConfigurationState = WORKFLOW_CONFIGURATION_STATE.FAILED OR_ELSE _RootActivity = 0 THEN
+          <ST><![CDATA[IF NOT Configured THEN
 	RETURN;
 END_IF
 
@@ -1466,14 +1484,14 @@ END_IF]]></ST>
     <Property Name="SuspendingAllowed" Id="{0820968e-0c3a-437c-b3a5-aa866f9eaee4}">
       <Declaration><![CDATA[(*!
 <summary>Indicates whether RequestSuspend is permitted in the current workflow state.</summary>
-<description>Returns FALSE without side effects when RootActivity is zero or configuration failed.</description>
+<description>Returns FALSE without side effects when <c>Configured</c> is FALSE.</description>
 *)
 {attribute 'monitoring' := 'call'}
 PROPERTY FINAL SuspendingAllowed : BOOL]]></Declaration>
       <Get Name="Get" Id="{0986e853-cad0-400c-9019-3c43569bc0cb}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[IF _ConfigurationState = WORKFLOW_CONFIGURATION_STATE.FAILED OR_ELSE _RootActivity = 0 THEN
+          <ST><![CDATA[IF NOT Configured THEN
 	RETURN;
 END_IF
 

@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="Activity" Id="{ab48bd8b-e561-4a48-ba30-d8d6aa6a3a44}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -15,14 +15,15 @@ Provides the base lifecycle, state transitions, variable lookup and failure hand
 Activities start from PASSIVE_READY, pause into PASSIVE_SUSPENDED, finish in PASSIVE_COMPLETED,
 PASSIVE_HALTED, PASSIVE_CANCELLED or PASSIVE_FAILED, and return to PASSIVE_READY through ACTIVE_RESETTING via
 RequestReset. Any uncaught exception in Execute, RequestStart, RequestSuspend, RequestCancel or RequestReset
-transitions the activity to PASSIVE_FAILED, copies diagnostics into FailError, invokes OnFail once and
-rethrows the exception to the caller. Diagnostic conversion failure stores fixed fallback text. FB_init
-stores the workflow association and the default diagnostic name; dynamic instances require
-explicit RegisterChild after construction, while static instances remain caller-owned.
-PASSIVE_FAILED ends ordinary execution without certifying completion of child or resource cleanup.
-Failure handling invokes only synchronous local cleanup. Resource owners must explicitly complete pending
-cleanup before sharing or reusing affected resources; resetting may advance that work through OnResetting.
-Declared variables reset on successful activity reset, including a reset between loop iterations.
+copies diagnostics into FailError, invokes OnFail once, starts OnFailing and rethrows the exception to the caller.
+If OnFailing returns WORK_IN_PROGRESS, the activity remains Busy in ACTIVE_FAILING until subsequent Execute calls
+complete child or task stopping and transition to PASSIVE_FAILED; otherwise it transitions directly to
+PASSIVE_FAILED. Diagnostic conversion failure stores fixed fallback text. FB_init stores the workflow association
+and the default diagnostic name; dynamic instances require explicit RegisterChild after construction, while static
+instances remain caller-owned. Declared variables reset on successful activity reset, including a reset between
+loop iterations. Static interconnected Activity/Condition graphs do not support online-change memory relocation
+without reinitialization; construct dynamic nodes via Workflows.CreateElement and RegisterChild when
+online-change survival is required.
 </description>
 *)
 
@@ -54,7 +55,7 @@ END_VAR]]></Declaration>
       <Declaration><![CDATA[(*!
 <summary>Reports whether the activity is in an active state requiring cyclic Execute calls.</summary>
 <description>
-Reports this activity lifecycle only. FALSE does not certify nested resource release after failure.
+Returns TRUE in ACTIVE_RUNNING, ACTIVE_CANCELLING, ACTIVE_SUSPENDING, ACTIVE_RESETTING and ACTIVE_FAILING.
 </description>
 *)
 {attribute 'monitoring' := 'call'}
@@ -65,7 +66,24 @@ PROPERTY FINAL Busy : BOOL]]></Declaration>
           <ST><![CDATA[Busy := _State = WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING
 	OR_ELSE _State = WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING
 	OR_ELSE _State = WORKFLOW_ELEMENT_STATE.ACTIVE_SUSPENDING
-	OR_ELSE _State = WORKFLOW_ELEMENT_STATE.ACTIVE_RESETTING;]]></ST>
+	OR_ELSE _State = WORKFLOW_ELEMENT_STATE.ACTIVE_RESETTING
+	OR_ELSE _State = WORKFLOW_ELEMENT_STATE.ACTIVE_FAILING;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="CancellingAllowed" Id="{868305a0-a5de-4fb8-b3cf-2cf01059ea30}">
+      <Declaration><![CDATA[(*!
+<summary>Indicates whether RequestCancel is permitted in the current activity state.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL CancellingAllowed : BOOL]]></Declaration>
+      <Get Name="Get" Id="{b12c0fe2-db0a-4997-b709-e758605575c6}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[CancellingAllowed := Workflows.ValidateTransition(
+	currentState := _State,
+	newState := WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING
+);]]></ST>
         </Implementation>
       </Get>
     </Property>
@@ -86,9 +104,11 @@ PROPERTY FINAL CancelReason : REFERENCE TO WSTRING(255)]]></Declaration>
       <Declaration><![CDATA[(*!
 <summary>Advances the current active state by one step and propagates failures.</summary>
 <description>
-Dispatches ACTIVE_RUNNING to OnRunning, ACTIVE_CANCELLING and ACTIVE_SUSPENDING to OnStopping, and
-ACTIVE_RESETTING to OnResetting. No-op in passive states. When an exception occurs, transitions to
-PASSIVE_FAILED, populates FailError, calls OnFail once and rethrows the exception.
+Dispatches ACTIVE_RUNNING to OnRunning, ACTIVE_CANCELLING and ACTIVE_SUSPENDING to OnStopping,
+ACTIVE_RESETTING to OnResetting, and ACTIVE_FAILING to OnFailing. No-op in passive states. When an initial
+exception occurs, populates FailError, calls OnFail once, enters ACTIVE_FAILING if OnFailing returns
+WORK_IN_PROGRESS or PASSIVE_FAILED otherwise, and rethrows the exception. A secondary exception inside
+OnFailing forces PASSIVE_FAILED and propagates.
 </description>
 *)
 // Manual stack estimate for TwinCAT composite activity tree recursion. Reassess if callbacks change.
@@ -98,6 +118,7 @@ VAR
 	runningState : ACTIVITY_RUNNING_STATE;
 	stoppingState : ACTIVITY_STOPPING_STATE;
 	resettingState : ACTIVITY_RESETTING_STATE;
+	failingState : ACTIVITY_FAILING_STATE;
 
 	haltReason : WSTRING(255);
 
@@ -148,6 +169,13 @@ __TRY
 				_HaltReason := "";
 				SetNewState(newState := WORKFLOW_ELEMENT_STATE.PASSIVE_READY);
 			END_IF
+
+		WORKFLOW_ELEMENT_STATE.ACTIVE_FAILING:
+			failingState := OnFailing(startFailing := FALSE);
+
+			IF failingState = ACTIVITY_FAILING_STATE.WORK_FAILED THEN
+				SetNewState(newState := WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED);
+			END_IF
 	END_CASE
 __CATCH(exceptionCode)
 	handleException(exceptionCode := exceptionCode, catchPointPOUName := __POUNAME(), catchPointPosition := __POSITION());
@@ -197,24 +225,6 @@ END_IF
 FB_reinit := TRUE;]]></ST>
       </Implementation>
     </Method>
-    <Method Name="RebindWorkflow" Id="{a2f50225-31db-4861-be48-92a4478222be}">
-      <Declaration><![CDATA[(*!
-<summary>Updates a direct workflow association after the owning workflow relocated during online change.</summary>
-<description>
-Updates _Workflow only when a direct association was previously assigned; parent-inherited zero associations
-remain unchanged.
-</description>
-*)
-METHOD FINAL RebindWorkflow
-VAR_INPUT
-	workflow : IWorkflow;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[IF _Workflow <> 0 THEN
-	_Workflow := workflow;
-END_IF]]></ST>
-      </Implementation>
-    </Method>
     <Method Name="GetResetScope" Id="{f95f8a74-1574-438b-999e-7247a44ca556}">
       <Declaration><![CDATA[(*!
 <summary>Borrows the reset scope embedded in this parent for condition attachment.</summary>
@@ -241,11 +251,11 @@ PROPERTY FINAL HaltReason : REFERENCE TO WSTRING(255)]]></Declaration>
     </Property>
     <Method Name="handleException" Id="{a2f46e54-8b11-4431-a8d7-849983a96601}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
-Transitions the activity to PASSIVE_FAILED, records FailError, invokes OnFail and rethrows the exception.
+Records FailError, invokes OnFail and OnFailing, transitions to ACTIVE_FAILING or PASSIVE_FAILED, and rethrows.
 
 Clones static native exception wrappers before invoking ToError or OnFail so nested exceptions cannot
-overwrite the original payload. Conversion failure replaces partial diagnostics with a fixed ERROR fallback;
-the original exception is still rethrown. Preserves terminal allocation failure priority before rethrowing.
+overwrite the original payload. When already in ACTIVE_FAILING, a secondary exception inside OnFailing forces
+PASSIVE_FAILED and propagates. Preserves terminal allocation failure priority before rethrowing.
 
 exceptionCode — Caught system exception code.
 catchPointPOUName — Method name where the exception was caught.
@@ -260,9 +270,25 @@ END_VAR
 VAR
 	exception : TOF_Core.IException;
 	snapshotAvailable : BOOL;
+	failingState : ACTIVITY_FAILING_STATE;
+	failingExceptionCode : __SYSTEM.ExceptionCode;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[SetNewState(newState := WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED);
+        <ST><![CDATA[IF _State = WORKFLOW_ELEMENT_STATE.ACTIVE_FAILING THEN
+	SetNewState(newState := WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED);
+
+	exception := CaptureExecutionException(
+		exceptionCode := exceptionCode,
+		catchPointPOUName := catchPointPOUName,
+		catchPointPosition := catchPointPosition,
+		fallbackMessage := "Activity exception diagnostics are unavailable",
+		snapshotAvailable => snapshotAvailable
+	);
+
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+	TOF_Core.ExceptionManager.Throw(exception := exception);
+	RETURN;
+END_IF
 
 exception := CaptureExecutionException(
 	exceptionCode := exceptionCode,
@@ -278,6 +304,33 @@ __CATCH
 __ENDTRY
 
 TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
+failingState := ACTIVITY_FAILING_STATE.WORK_FAILED;
+
+__TRY
+	failingState := OnFailing(startFailing := TRUE);
+__CATCH(failingExceptionCode)
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+	SetNewState(newState := WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED);
+	exception := CaptureExecutionException(
+		exceptionCode := failingExceptionCode,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION(),
+		fallbackMessage := "Activity exception diagnostics are unavailable",
+		snapshotAvailable => snapshotAvailable
+	);
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+	TOF_Core.ExceptionManager.Throw(exception := exception);
+	RETURN;
+__ENDTRY
+
+TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
+IF failingState = ACTIVITY_FAILING_STATE.WORK_IN_PROGRESS THEN
+	SetNewState(newState := WORKFLOW_ELEMENT_STATE.ACTIVE_FAILING);
+ELSE
+	SetNewState(newState := WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED);
+END_IF
 
 TOF_Core.ExceptionManager.Throw(exception := exception);]]></ST>
       </Implementation>
@@ -298,12 +351,11 @@ IsVariableScopeBusy := Busy OR_ELSE (ownerWorkflow <> 0 AND_THEN ownerWorkflow.B
     </Method>
     <Method Name="OnFail" Id="{86d98c43-34b6-41e3-a2de-bfa6e2663324}" FolderPath="Methods to override\">
       <Declaration><![CDATA[(*!
-<summary>Invoked synchronously once when an uncaught exception transitions the activity to PASSIVE_FAILED.</summary>
+<summary>Invoked synchronously once when an uncaught exception triggers failure handling.</summary>
 <description>
 Override to perform immediate local stop actions (such as deactivating a timer trigger). Implementations must
-not raise exceptions or retain the task-scoped exception reference after returning. Multi-cycle reset work
-belongs in OnResetting. Returning from this hook does not certify that pending child or resource operations
-have stopped. Keep ownership explicit; a local catch handler cannot infer cleanup completion from this call.
+not raise exceptions or retain the task-scoped exception reference after returning. Multi-cycle child or task
+abort work belongs in OnFailing.
 </description>
 <param name="exception">Caught exception that caused the failure.</param>
 *)
@@ -313,6 +365,34 @@ VAR_INPUT
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="OnFailing" Id="{e8c14a92-3b5c-4f8d-91b7-4a62d8e51001}" FolderPath="Methods to override\">
+      <Declaration><![CDATA[(*!
+<summary>Performs one step of aborting pending child activities or tasks after an uncaught exception.</summary>
+<description>
+Called with startFailing := TRUE when an uncaught exception first triggers failure handling, and with
+startFailing := FALSE on subsequent cyclic Execute calls while in ACTIVE_FAILING. Return WORK_IN_PROGRESS to
+keep the activity Busy in ACTIVE_FAILING until all owned asynchronous operations have stopped, or WORK_FAILED
+to transition to PASSIVE_FAILED. The default implementation returns WORK_FAILED immediately.
+</description>
+<param name="startFailing">TRUE on the initial call after an uncaught exception; FALSE on cyclic Execute calls.</param>
+*)
+METHOD PROTECTED OnFailing : ACTIVITY_FAILING_STATE
+VAR_INPUT
+	startFailing : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[OnFailing := ACTIVITY_FAILING_STATE.WORK_FAILED;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="OnLocalVariableDeclared" Id="{4c82d109-6f35-4b81-a927-3e50c48f7d62}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(*!
+<summary>Synchronizes the embedded variable reset scope with the activity variable bindings.</summary>
+*)
+METHOD PROTECTED OnLocalVariableDeclared]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_VariableResetScope.SetBindings(bindings := _VariableScope.Bindings);]]></ST>
       </Implementation>
     </Method>
     <Method Name="OnResetting" Id="{d4c17a91-67e5-4d91-9e12-54c3b886e712}" FolderPath="Methods to override\">
@@ -384,15 +464,6 @@ END_VAR]]></Declaration>
         <ST><![CDATA[]]></ST>
       </Implementation>
     </Method>
-    <Method Name="OnLocalVariableDeclared" Id="{4c82d109-6f35-4b81-a927-3e50c48f7d62}" FolderPath="Overriden methods\">
-      <Declaration><![CDATA[(*!
-<summary>Synchronizes the embedded variable reset scope with the activity variable bindings.</summary>
-*)
-METHOD PROTECTED OnLocalVariableDeclared]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[_VariableResetScope.SetBindings(bindings := _VariableScope.Bindings);]]></ST>
-      </Implementation>
-    </Method>
     <Property Name="Parent" Id="{d42ed62d-e5ae-493d-a21e-c03f60e3c88f}">
       <Declaration><![CDATA[(*!
 <summary>Returns the parent workflow element in the hierarchy.</summary>
@@ -446,6 +517,24 @@ _ParentActivity := ParentActivity;]]></ST>
         </Implementation>
       </Set>
     </Property>
+    <Method Name="RebindWorkflow" Id="{a2f50225-31db-4861-be48-92a4478222be}">
+      <Declaration><![CDATA[(*!
+<summary>Updates a direct workflow association after the owning workflow relocated during online change.</summary>
+<description>
+Updates _Workflow only when a direct association was previously assigned; parent-inherited zero associations
+remain unchanged.
+</description>
+*)
+METHOD FINAL RebindWorkflow
+VAR_INPUT
+	workflow : IWorkflow;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _Workflow <> 0 THEN
+	_Workflow := workflow;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
     <Method Name="RequestCancel" Id="{b3ceac03-f171-4dc0-9de1-bd85e0183af2}">
       <Declaration><![CDATA[(*!
 <summary>Requests cooperative cancellation of the activity and runs the initial stopping step.</summary>
@@ -714,6 +803,22 @@ __ENDTRY
 RequestSuspend := TRUE;]]></ST>
       </Implementation>
     </Method>
+    <Property Name="ResettingAllowed" Id="{49b974b3-692b-4212-8638-6ed8ee337c3a}">
+      <Declaration><![CDATA[(*!
+<summary>Indicates whether RequestReset is permitted in the current activity state.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL ResettingAllowed : BOOL]]></Declaration>
+      <Get Name="Get" Id="{bacbd5e5-a6b8-49ad-b6e5-2270b29684d9}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[ResettingAllowed := Workflows.ValidateTransition(
+	currentState := _State,
+	newState := WORKFLOW_ELEMENT_STATE.ACTIVE_RESETTING
+);]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
     <Method Name="SetNewState" Id="{7af2da96-4196-4a37-93e6-687784f94a02}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*!
 <summary>Updates the activity state, records the transition flag and logs the state change.</summary>
@@ -765,6 +870,22 @@ _State := newState;
 _StateChanged := TRUE;]]></ST>
       </Implementation>
     </Method>
+    <Property Name="StartingAllowed" Id="{0e57024a-4369-4bb0-bb72-733b9c164be7}">
+      <Declaration><![CDATA[(*!
+<summary>Indicates whether RequestStart is permitted in the current activity state.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL StartingAllowed : BOOL]]></Declaration>
+      <Get Name="Get" Id="{f58b9199-dadb-410f-af91-1aae549d7681}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[StartingAllowed := Workflows.ValidateTransition(
+	currentState := _State,
+	newState := WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING
+);]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
     <Property Name="State" Id="{201c6b82-3a53-42a5-a4be-54bc270d67ef}">
       <Declaration><![CDATA[(*!
 <summary>Returns the current lifecycle state of the activity.</summary>
@@ -775,6 +896,22 @@ PROPERTY FINAL State : WORKFLOW_ELEMENT_STATE]]></Declaration>
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
           <ST><![CDATA[State := _State;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="SuspendingAllowed" Id="{792c5c33-41f1-4ff2-9a1a-465498db704c}">
+      <Declaration><![CDATA[(*!
+<summary>Indicates whether RequestSuspend is permitted in the current activity state.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL SuspendingAllowed : BOOL]]></Declaration>
+      <Get Name="Get" Id="{df911083-c53c-490b-a5da-ff5e491736f8}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[SuspendingAllowed := Workflows.ValidateTransition(
+	currentState := _State,
+	newState := WORKFLOW_ELEMENT_STATE.ACTIVE_SUSPENDING
+);]]></ST>
         </Implementation>
       </Get>
     </Property>
@@ -876,77 +1013,5 @@ END_IF]]></ST>
         </Implementation>
       </Get>
     </Property>
-      <Property Name="CancellingAllowed" Id="{868305a0-a5de-4fb8-b3cf-2cf01059ea30}">
-      <Declaration><![CDATA[(*!
-<summary>Indicates whether RequestCancel is permitted in the current activity state.</summary>
-*)
-{attribute 'monitoring' := 'call'}
-{attribute 'OPC.UA.DA.Property' := '1'}
-{attribute 'OPC.UA.DA.Access' := '1'}
-PROPERTY FINAL CancellingAllowed : BOOL]]></Declaration>
-      <Get Name="Get" Id="{b12c0fe2-db0a-4997-b709-e758605575c6}">
-        <Declaration><![CDATA[]]></Declaration>
-        <Implementation>
-          <ST><![CDATA[CancellingAllowed := Workflows.ValidateTransition(
-	currentState := _State,
-	newState := WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING
-);]]></ST>
-        </Implementation>
-      </Get>
-    </Property>
-    <Property Name="ResettingAllowed" Id="{49b974b3-692b-4212-8638-6ed8ee337c3a}">
-      <Declaration><![CDATA[(*!
-<summary>Indicates whether RequestReset is permitted in the current activity state.</summary>
-*)
-{attribute 'monitoring' := 'call'}
-{attribute 'OPC.UA.DA.Property' := '1'}
-{attribute 'OPC.UA.DA.Access' := '1'}
-PROPERTY FINAL ResettingAllowed : BOOL]]></Declaration>
-      <Get Name="Get" Id="{bacbd5e5-a6b8-49ad-b6e5-2270b29684d9}">
-        <Declaration><![CDATA[]]></Declaration>
-        <Implementation>
-          <ST><![CDATA[ResettingAllowed := Workflows.ValidateTransition(
-	currentState := _State,
-	newState := WORKFLOW_ELEMENT_STATE.ACTIVE_RESETTING
-);]]></ST>
-        </Implementation>
-      </Get>
-    </Property>
-    <Property Name="StartingAllowed" Id="{0e57024a-4369-4bb0-bb72-733b9c164be7}">
-      <Declaration><![CDATA[(*!
-<summary>Indicates whether RequestStart is permitted in the current activity state.</summary>
-*)
-{attribute 'monitoring' := 'call'}
-{attribute 'OPC.UA.DA.Property' := '1'}
-{attribute 'OPC.UA.DA.Access' := '1'}
-PROPERTY FINAL StartingAllowed : BOOL]]></Declaration>
-      <Get Name="Get" Id="{f58b9199-dadb-410f-af91-1aae549d7681}">
-        <Declaration><![CDATA[]]></Declaration>
-        <Implementation>
-          <ST><![CDATA[StartingAllowed := Workflows.ValidateTransition(
-	currentState := _State,
-	newState := WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING
-);]]></ST>
-        </Implementation>
-      </Get>
-    </Property>
-    <Property Name="SuspendingAllowed" Id="{792c5c33-41f1-4ff2-9a1a-465498db704c}">
-      <Declaration><![CDATA[(*!
-<summary>Indicates whether RequestSuspend is permitted in the current activity state.</summary>
-*)
-{attribute 'monitoring' := 'call'}
-{attribute 'OPC.UA.DA.Property' := '1'}
-{attribute 'OPC.UA.DA.Access' := '1'}
-PROPERTY FINAL SuspendingAllowed : BOOL]]></Declaration>
-      <Get Name="Get" Id="{df911083-c53c-490b-a5da-ff5e491736f8}">
-        <Declaration><![CDATA[]]></Declaration>
-        <Implementation>
-          <ST><![CDATA[SuspendingAllowed := Workflows.ValidateTransition(
-	currentState := _State,
-	newState := WORKFLOW_ELEMENT_STATE.ACTIVE_SUSPENDING
-);]]></ST>
-        </Implementation>
-      </Get>
-    </Property>
-</POU>
+  </POU>
 </TcPlcObject>

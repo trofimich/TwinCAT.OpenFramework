@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="ParallelActivity" Id="{6c5ddb07-2877-413c-a1a1-f1e269fb6def}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -14,10 +14,13 @@ Advances all busy child activities concurrently in each execution cycle accordin
 Under WAIT_ALL, completes when all child activities reach PASSIVE_COMPLETED. If any child halts, cancels
 remaining busy children and transitions to PASSIVE_HALTED once stopped. Under WAIT_ANY, when the first child
 reaches PASSIVE_COMPLETED, cancels remaining busy children and transitions to PASSIVE_COMPLETED once all
-branches have safely stopped. Propagates cancellation, suspension, and resetting across all children.
+branches have stopped. When any branch raises an exception, enters <c>ACTIVE_FAILING</c>, requests cancellation
+for all other cancellable branches, drives all busy branches until passive, and transitions to
+<c>PASSIVE_FAILED</c>. Propagates cancellation, suspension, and resetting across all children.
 </description>
 *)
 
+{attribute 'no_assign'}
 {attribute 'no_explicit_call' := 'do not call this function block directly'}
 {attribute 'enable_dynamic_creation'}
 FUNCTION_BLOCK ParallelActivity EXTENDS Activity IMPLEMENTS IParallelActivity, TOF_Core.IConfigurationSerializable
@@ -35,6 +38,12 @@ VAR
 	_BranchHaltReason : WSTRING(255);
 
 	_AnyBranchCompleted : BOOL;
+
+	{attribute 'hide'}
+	_HasStopFailure : BOOL;
+
+	{attribute 'hide'}
+	_StopFailureError : TOF_Core.ERROR;
 END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
@@ -244,35 +253,196 @@ PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
         </Implementation>
       </Get>
     </Property>
-    <Method Name="OnFail" Id="{0d7481d5-e08f-41df-bce5-678c7c1a7ebe}" FolderPath="Overriden methods\">
+    <Method Name="OnFailing" Id="{0d7481d5-e08f-41df-bce5-678c7c1a7ebe}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(*!
-<summary>Cancels all active child activities when this parallel activity transitions to PASSIVE_FAILED.</summary>
+<summary>Cancels and drains all active child activities before this parallel activity enters PASSIVE_FAILED.</summary>
 <description>
-Attempts cancellation of each busy child independently under the no-throw hook contract. It does not wait
-for child stopping or release. Child cancellation failures preserve the parent failure; OnResetting or the
-explicit resource owner must finish recovery before affected resources are reused.
+Requests cancellation of every cancellable child on entry (and whenever a suspending branch settles in
+<c>PASSIVE_SUSPENDED</c>), advancing busy children cyclically while in <c>ACTIVE_FAILING</c>. Each child is
+driven independently so one child's stop failure does not leave sibling branches running. Once all branches
+have stopped, raises "Parallel branch failed to stop" with both stop and initial error context if any stop
+step failed.
 </description>
-<param name="exception">Caught exception that caused the failure.</param>
+<param name="startFailing">TRUE on initial failure entry; FALSE on subsequent Execute cycles.</param>
 *)
-METHOD PROTECTED OnFail
+METHOD PROTECTED OnFailing : ACTIVITY_FAILING_STATE
 VAR_INPUT
-	exception : TOF_Core.IException;
+	startFailing : BOOL;
 END_VAR
 VAR
 	i : DINT;
 	child : IActivity;
+	anyBusy : BOOL;
+	exceptionCode : __SYSTEM.ExceptionCode;
+	combinedMessage : TOF_Core.ERROR_MESSAGE;
+	stepMessage : TOF_Core.ERROR_MESSAGE;
+	initialMessage : TOF_Core.ERROR_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF startFailing THEN
+	_HasStopFailure := FALSE;
+	_StopFailureError.Clear();
+END_IF
+
+anyBusy := FALSE;
+
+FOR i := 0 TO _Children.Length - 1 DO
+	child := GetChildActivity(index := i);
+
+	IF child <> 0 THEN
+		__TRY
+			IF startFailing THEN
+				tryCancelChild(child := child, reason := "Parent parallel activity failed");
+			ELSIF child.Busy THEN
+				child.Execute();
+			END_IF
+
+			IF child.State = WORKFLOW_ELEMENT_STATE.PASSIVE_SUSPENDED THEN
+				tryCancelChild(child := child, reason := "Parent parallel activity failed");
+			END_IF
+		__CATCH(exceptionCode)
+			TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+			recordStopFailure(
+				exceptionCode := exceptionCode,
+				catchPointPOUName := __POUNAME(),
+				catchPointPosition := __POSITION()
+			);
+		__ENDTRY
+
+		IF child.Busy THEN
+			anyBusy := TRUE;
+		END_IF
+	END_IF
+END_FOR
+
+IF anyBusy THEN
+	OnFailing := ACTIVITY_FAILING_STATE.WORK_IN_PROGRESS;
+	RETURN;
+END_IF
+
+IF _HasStopFailure THEN
+	combinedMessage := "Parallel branch failed to stop";
+
+	IF _StopFailureError.HasError THEN
+		stepMessage := _StopFailureError.TopMessage;
+		TOF_Core.WideStrings.TryAppendFit(targetString := combinedMessage, sourceString := ": ");
+		TOF_Core.WideStrings.TryAppendFit(targetString := combinedMessage, sourceString := stepMessage);
+	END_IF
+
+	IF FailError.HasError THEN
+		initialMessage := FailError.TopMessage;
+		TOF_Core.WideStrings.TryAppendFit(targetString := combinedMessage, sourceString := "; initial error: ");
+		TOF_Core.WideStrings.TryAppendFit(targetString := combinedMessage, sourceString := initialMessage);
+	END_IF
+
+	_HasStopFailure := FALSE;
+	_StopFailureError.Clear();
+
+	TOF_Core.Exceptions.ThrowStandard(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := combinedMessage
+	);
+END_IF
+
+OnFailing := ACTIVITY_FAILING_STATE.WORK_FAILED;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="cancelRemainingBranches" Id="{a21e7f48-41b3-4b92-83a1-1f5c2d90a101}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Requests cancellation on every child branch whose current state permits transitioning to ACTIVE_CANCELLING.
+
+reason — Cancellation reason passed to each cancellable child branch.
+*)
+METHOD PRIVATE cancelRemainingBranches
+VAR_INPUT
+	reason : WSTRING(255);
+END_VAR
+VAR
+	i : DINT;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[FOR i := 0 TO _Children.Length - 1 DO
-	child := GetChildActivity(index := i);
-
-	IF child <> 0 AND_THEN child.Busy THEN
-		__TRY
-			child.RequestCancel(reason := "Parent parallel activity failed");
-		__CATCH
-		__ENDTRY
-	END_IF
+	tryCancelChild(child := GetChildActivity(index := i), reason := reason);
 END_FOR]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="tryCancelChild" Id="{a21e7f48-41b3-4b92-83a1-1f5c2d90a102}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Requests cancellation on a child activity when workflow transition rules allow ACTIVE_CANCELLING.
+
+child — Candidate child activity, or 0.
+reason — Cancellation reason passed to RequestCancel.
+*)
+METHOD PRIVATE tryCancelChild : BOOL
+VAR_INPUT
+	child : IActivity;
+	reason : WSTRING(255);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF child = 0 THEN
+	RETURN;
+END_IF
+
+IF Workflows.ValidateTransition(
+	currentState := child.State,
+	newState := WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING
+) THEN
+	child.RequestCancel(reason := reason);
+	tryCancelChild := TRUE;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="recordStopFailure" Id="{7b2f6c1e-8c1b-4b4e-9f43-3e8a4e91c501}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Captures the first child stop failure encountered during OnFailing without losing terminal OOM priority.
+exceptionCode — Caught system exception code.
+catchPointPOUName — POU name where the stop failure was caught.
+catchPointPosition — Source position where the stop failure was caught.
+*)
+METHOD PRIVATE recordStopFailure
+VAR_INPUT
+	exceptionCode : __SYSTEM.ExceptionCode;
+	catchPointPOUName : STRING(255);
+	catchPointPosition : STRING(255);
+END_VAR
+VAR
+	exception : TOF_Core.IException;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _HasStopFailure THEN
+	RETURN;
+END_IF
+
+_HasStopFailure := TRUE;
+_StopFailureError.Clear();
+
+__TRY
+	exception := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := catchPointPOUName,
+		catchPointPosition := catchPointPosition
+	);
+
+	IF exception <> 0 THEN
+		TOF_Core.ExceptionManager.CopyToError(
+			exception := exception,
+			targetError := _StopFailureError,
+			severity := TOF_Core.ERROR_SEVERITY.ERROR
+		);
+	END_IF
+__CATCH
+	_StopFailureError.Clear();
+__ENDTRY
+
+TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
+IF NOT _StopFailureError.HasError THEN
+	_StopFailureError.SetMessage(message := "Parallel branch failed to stop");
+END_IF]]></ST>
       </Implementation>
     </Method>
     <Method Name="OnResetting" Id="{59a532c0-886c-4108-9fd7-fbea264997ee}" FolderPath="Overriden methods\">
@@ -294,6 +464,8 @@ END_VAR]]></Declaration>
 	_AnyBranchHalted := FALSE;
 	_BranchHaltReason := "";
 	_AnyBranchCompleted := FALSE;
+	_HasStopFailure := FALSE;
+	_StopFailureError.Clear();
 	OnResetting := ACTIVITY_RESETTING_STATE.WORK_RESET;
 	RETURN;
 END_IF
@@ -314,6 +486,8 @@ IF allReset THEN
 	_AnyBranchHalted := FALSE;
 	_BranchHaltReason := "";
 	_AnyBranchCompleted := FALSE;
+	_HasStopFailure := FALSE;
+	_StopFailureError.Clear();
 	OnResetting := ACTIVITY_RESETTING_STATE.WORK_RESET;
 ELSE
 	OnResetting := ACTIVITY_RESETTING_STATE.WORK_IN_PROGRESS;
@@ -354,6 +528,8 @@ IF startRunning THEN
 	_AnyBranchHalted := FALSE;
 	_BranchHaltReason := "";
 	_AnyBranchCompleted := FALSE;
+	_HasStopFailure := FALSE;
+	_StopFailureError.Clear();
 
 	FOR i := 0 TO _Children.Length - 1 DO
 		child := GetChildActivity(index := i);
@@ -407,13 +583,7 @@ END_FOR
 
 IF _AnyBranchHalted THEN
 	IF anyBusy THEN
-		FOR i := 0 TO _Children.Length - 1 DO
-			child := GetChildActivity(index := i);
-
-			IF child <> 0 AND_THEN child.Busy AND_THEN child.State <> WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING THEN
-				child.RequestCancel(reason := "Parallel sibling branch halted");
-			END_IF
-		END_FOR
+		cancelRemainingBranches(reason := "Parallel sibling branch halted");
 
 		OnRunning := ACTIVITY_RUNNING_STATE.WORK_IN_PROGRESS;
 	ELSE
@@ -426,13 +596,7 @@ END_IF
 
 IF _Mode = PARALLEL_JOIN_MODE.WAIT_ANY AND_THEN _AnyBranchCompleted THEN
 	IF anyBusy THEN
-		FOR i := 0 TO _Children.Length - 1 DO
-			child := GetChildActivity(index := i);
-
-			IF child <> 0 AND_THEN child.Busy AND_THEN child.State <> WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING THEN
-				child.RequestCancel(reason := "Parallel branch completed (WAIT_ANY)");
-			END_IF
-		END_FOR
+		cancelRemainingBranches(reason := "Parallel branch completed (WAIT_ANY)");
 
 		OnRunning := ACTIVITY_RUNNING_STATE.WORK_IN_PROGRESS;
 	ELSE
@@ -478,22 +642,17 @@ END_VAR]]></Declaration>
 END_IF
 
 IF startCancelling THEN
-	FOR i := 0 TO _Children.Length - 1 DO
-		child := GetChildActivity(index := i);
-
-		IF child <> 0 THEN
-			IF child.Busy THEN
-				child.RequestCancel(reason := _CancelReason);
-			ELSIF child.State = WORKFLOW_ELEMENT_STATE.PASSIVE_SUSPENDED THEN
-				child.RequestCancel(reason := _CancelReason);
-			END_IF
-		END_IF
-	END_FOR
+	cancelRemainingBranches(reason := _CancelReason);
 ELSIF startSuspending THEN
 	FOR i := 0 TO _Children.Length - 1 DO
 		child := GetChildActivity(index := i);
 
-		IF child <> 0 AND_THEN child.Busy THEN
+		IF child <> 0
+			AND_THEN Workflows.ValidateTransition(
+				currentState := child.State,
+				newState := WORKFLOW_ELEMENT_STATE.ACTIVE_SUSPENDING
+			)
+		THEN
 			child.RequestSuspend();
 		END_IF
 	END_FOR
@@ -501,8 +660,16 @@ ELSE
 	FOR i := 0 TO _Children.Length - 1 DO
 		child := GetChildActivity(index := i);
 
-		IF child <> 0 AND_THEN child.Busy THEN
-			child.Execute();
+		IF child <> 0 THEN
+			IF child.Busy THEN
+				child.Execute();
+			END_IF
+
+			IF State = WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING
+				AND_THEN child.State = WORKFLOW_ELEMENT_STATE.PASSIVE_SUSPENDED
+			THEN
+				tryCancelChild(child := child, reason := _CancelReason);
+			END_IF
 		END_IF
 	END_FOR
 END_IF
@@ -528,7 +695,9 @@ FOR i := 0 TO _Children.Length - 1 DO
 					_BranchHaltReason := child.HaltReason;
 				END_IF
 			END_IF
-		ELSIF child.State <> WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED THEN
+		ELSIF child.State = WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED THEN
+			_AnyBranchCompleted := TRUE;
+		ELSE
 			allCompleted := FALSE;
 		END_IF
 	END_IF
@@ -542,7 +711,7 @@ END_IF
 IF anyHalted OR_ELSE _AnyBranchHalted THEN
 	haltReason := _BranchHaltReason;
 	OnStopping := ACTIVITY_STOPPING_STATE.WORK_HALTED;
-ELSIF allCompleted THEN
+ELSIF allCompleted OR_ELSE (_Mode = PARALLEL_JOIN_MODE.WAIT_ANY AND_THEN _AnyBranchCompleted) THEN
 	OnStopping := ACTIVITY_STOPPING_STATE.WORK_COMPLETED;
 ELSE
 	OnStopping := ACTIVITY_STOPPING_STATE.WORK_STOPPED;

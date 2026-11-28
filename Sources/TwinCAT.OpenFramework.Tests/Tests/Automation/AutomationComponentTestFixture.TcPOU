@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="AutomationComponentTestFixture" Id="{629a491a-087b-44d3-9b6d-780820810907}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -94,6 +94,42 @@ VAR
 	_CmdHmiPlugin : MockHmiControllerPlugin;
 	_CmdHmiPlugins : ARRAY [0..0] OF TOF_Automation.IAutomationControllerPlugin := [_CmdHmiPlugin];
 	_CmdHmiController : MockPluginAutomationController(name := "CmdHmiController");
+
+	_OomControlPolicy : OomExceptionPolicyProbe;
+	_OomControlLeaf : OomLeafProbe(name := "OomControlLeaf", parent := _TimeoutRoot);
+	_OomControlBranch : OomBranchProbe(name := "OomControlBranch");
+	_OomControlInputLeaf : OomInputLeafProbe(name := "OomControlInput", parent := _TimeoutRoot);
+	_OomControlOutputLeaf : OomOutputLeafProbe(name := "OomControlOutput", parent := _TimeoutRoot);
+
+	_EnableVisibilityBranch : MockCompositeAutomationComponent(name := "EnVisBranch", parent := _TimeoutRoot);
+	_EnableRollbackLeaf : MockLeafAutomationComponent(name := "EnRollbackLeaf", parent := _TimeoutRoot);
+
+	_EnableRollbackBranch : MockCompositeAutomationComponent(name := "EnRollbackBranch", parent := _TimeoutRoot);
+	_PreEnabledBranchChild : MockLeafAutomationComponent(name := "PreEnBranchChild", parent := _EnableRollbackBranch);
+	_EnableNoChildrenBranch : MockCompositeAutomationComponent(name := "EnNoChildBranch", parent := _TimeoutRoot);
+
+	_EnableParentFailLeafParent : MockCompositeAutomationComponent(name := "EnLeafParent", parent := _TimeoutRoot);
+	_EnableParentFailLeaf : MockLeafAutomationComponent(name := "EnParentFailLeaf", parent := _EnableParentFailLeafParent);
+	_EnableParentFailController : MockPluginAutomationController(name := "EnParentFailCtrl");
+	_EnableParentFailBranch : MockCompositeAutomationComponent(
+		name := "EnParentFailBranch",
+		parent := _EnableParentFailController
+	);
+	_PreEnabledParentFailChild : MockLeafAutomationComponent(
+		name := "PreEnParentChild",
+		parent := _EnableParentFailBranch
+	);
+
+	_StoppedOutputController : MockPluginAutomationController(name := "StoppedOutCtrl");
+	_StoppedOutputBranch : MockCompositeAutomationComponent(
+		name := "StoppedOutBranch",
+		parent := _StoppedOutputController
+	);
+	_StoppedDirectOutputLeaf : OomOutputLeafProbe(name := "StoppedDirectOut", parent := _TimeoutRoot);
+
+	_DisableVisibilityBranch : MockCompositeAutomationComponent(name := "DisVisBranch", parent := _TimeoutRoot);
+	_DisableChildFaultBranch : MockCompositeAutomationComponent(name := "DisFaultBranch", parent := _TimeoutRoot);
+	_DisableFaultLeaf : MockLeafAutomationComponent(name := "DisFaultLeaf", parent := _TimeoutRoot);
 END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
@@ -184,6 +220,24 @@ END_VAR]]></Declaration>
 
 	AUTOMATION_COMPONENT_TEST_SCENARIO.DISABLED_CHILD_STOP_RESET_AND_HMI_COMMAND_CONSUMPTION:
 		testDisabledChildStopResetAndHmiCommandConsumption(assertions := assertions);
+
+	AUTOMATION_COMPONENT_TEST_SCENARIO.ORDINARY_EXCEPTION_POLICY_CONTROLS:
+		testOrdinaryExceptionPolicyControls(assertions := assertions);
+
+	AUTOMATION_COMPONENT_TEST_SCENARIO.ENABLE_HOOK_VISIBILITY_AND_LEAF_ROLLBACK:
+		testEnableHookVisibilityAndLeafRollback(assertions := assertions);
+
+	AUTOMATION_COMPONENT_TEST_SCENARIO.ENABLE_BRANCH_ROLLBACK_PRESERVES_ENABLED_CHILDREN:
+		testEnableBranchRollbackPreservesEnabledChildren(assertions := assertions);
+
+	AUTOMATION_COMPONENT_TEST_SCENARIO.ENABLE_PARENT_FAILURE_ROLLBACK:
+		testEnableParentFailureRollback(assertions := assertions);
+
+	AUTOMATION_COMPONENT_TEST_SCENARIO.STOPPED_OUTPUT_LEAF_EXECUTION_AND_REPEATED_FAULT:
+		testStoppedOutputLeafExecutionAndRepeatedFault(assertions := assertions);
+
+	AUTOMATION_COMPONENT_TEST_SCENARIO.DISABLE_HOOK_VISIBILITY_AND_NO_ROLLBACK:
+		testDisableHookVisibilityAndNoRollback(assertions := assertions);
 ELSE
 	assertions.ThatBool(actual := FALSE, message := "Unknown automation component scenario").IsTrue();
 END_CASE]]></ST>
@@ -1744,6 +1798,557 @@ IF _TimeoutComposite.ChildA.OperationalState = TOF_Automation.OPERATIONAL_STATE.
 ELSE
 	AdvanceInitializationTimeout := TOF_Testing.TEST_CYCLE_RESULT.BUSY;
 END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="testOrdinaryExceptionPolicyControls" Id="{d4933b7f-026a-414f-91da-b0a19df00342}">
+      <Declaration><![CDATA[(*
+Checks that ordinary exceptions still go through OnHandleException and continue phases under policy.
+assertions — Valid assertion context borrowed from the active case.
+*)
+METHOD PRIVATE testOrdinaryExceptionPolicyControls
+VAR_INPUT
+	assertions : REFERENCE TO TOF_Testing.Assertions;
+END_VAR
+VAR
+	escaped : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_OomControlLeaf.ExceptionHandlingPolicy := _OomControlPolicy;
+_OomControlLeaf.Initialize();
+_OomControlLeaf.InjectOrdinaryOnWorking := TRUE;
+
+__TRY
+	_OomControlLeaf.Execute();
+__CATCH
+	escaped := TRUE;
+__ENDTRY
+
+assertions.ThatBool(
+	actual := escaped,
+	message := "Ordinary leaf exception must be handled by policy without escaping"
+).IsFalse();
+assertions.ThatInt(
+	actual := _OomControlPolicy.HandleExceptionCalls,
+	message := "Leaf ordinary exception must invoke OnHandleException policy"
+).ToBe(expected := 1);
+assertions.ThatBool(
+	actual := _OomControlLeaf.HasError AND_THEN _OomControlLeaf.Error.Severity = TOF_Core.ERROR_SEVERITY.ERROR,
+	message := "Leaf ordinary exception must record non-critical error under SET_ERROR_AND_CONTINUE"
+).IsTrue();
+assertions.ThatDInt(
+	actual := TO_DINT(_OomControlLeaf.OperationalState),
+	message := "Leaf must remain WORKING under SET_ERROR_AND_CONTINUE"
+).ToBe(expected := TO_DINT(TOF_Automation.OPERATIONAL_STATE.WORKING));
+
+_OomControlBranch.ExceptionHandlingPolicy := _OomControlPolicy;
+_OomControlBranch.Initialize();
+_OomControlBranch.InjectOrdinaryOnBeforeExecute := TRUE;
+
+__TRY
+	_OomControlBranch.Execute();
+__CATCH
+	escaped := TRUE;
+__ENDTRY
+
+assertions.ThatBool(
+	actual := escaped,
+	message := "Ordinary branch exception must be handled by policy without escaping"
+).IsFalse();
+assertions.ThatInt(
+	actual := _OomControlPolicy.HandleExceptionCalls,
+	message := "Branch ordinary exception must invoke OnHandleException policy"
+).ToBe(expected := 2);
+assertions.ThatInt(
+	actual := _OomControlBranch.BeforeChildrenWorkingCount,
+	message := "Branch working phase must still run under SET_ERROR_AND_CONTINUE"
+).ToBe(expected := 1);
+assertions.ThatInt(
+	actual := _OomControlBranch.AfterExecuteCount,
+	message := "Branch OnAfterExecute must still run under SET_ERROR_AND_CONTINUE"
+).ToBe(expected := 1);
+assertions.ThatInt(
+	actual := _OomControlBranch.CycleEndCount,
+	message := "Branch OnCycleEnd must still run under SET_ERROR_AND_CONTINUE"
+).ToBe(expected := 1);
+
+_OomControlInputLeaf.ExceptionHandlingPolicy := _OomControlPolicy;
+_OomControlInputLeaf.Initialize();
+_OomControlInputLeaf.InjectOrdinaryOnProcessInput := TRUE;
+
+__TRY
+	_OomControlInputLeaf.ProcessInput();
+__CATCH
+	escaped := TRUE;
+__ENDTRY
+
+assertions.ThatBool(
+	actual := escaped,
+	message := "Ordinary input leaf exception must be handled by policy without escaping"
+).IsFalse();
+assertions.ThatInt(
+	actual := _OomControlPolicy.HandleExceptionCalls,
+	message := "Input leaf ordinary exception must invoke OnHandleException policy"
+).ToBe(expected := 3);
+assertions.ThatBool(
+	actual := _OomControlInputLeaf.HasError
+		AND_THEN _OomControlInputLeaf.Error.Severity = TOF_Core.ERROR_SEVERITY.ERROR,
+	message := "Input leaf ordinary exception must record non-critical error"
+).IsTrue();
+
+_OomControlOutputLeaf.ExceptionHandlingPolicy := _OomControlPolicy;
+_OomControlOutputLeaf.Initialize();
+_OomControlOutputLeaf.InjectOrdinaryOnProcessOutput := TRUE;
+
+__TRY
+	_OomControlOutputLeaf.ProcessOutput();
+__CATCH
+	escaped := TRUE;
+__ENDTRY
+
+assertions.ThatBool(
+	actual := escaped,
+	message := "Ordinary output leaf exception must be handled by policy without escaping"
+).IsFalse();
+assertions.ThatInt(
+	actual := _OomControlPolicy.HandleExceptionCalls,
+	message := "Output leaf ordinary exception must invoke OnHandleException policy"
+).ToBe(expected := 4);
+assertions.ThatBool(
+	actual := _OomControlOutputLeaf.HasError
+		AND_THEN _OomControlOutputLeaf.Error.Severity = TOF_Core.ERROR_SEVERITY.ERROR,
+	message := "Output leaf ordinary exception must record non-critical error"
+).IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="testEnableHookVisibilityAndLeafRollback" Id="{703f93a1-2456-47bf-9e3b-26ee33a922c9}">
+      <Declaration><![CDATA[(*
+Checks that Enabled is TRUE inside enable hooks and that leaf Enable rolls back on exception.
+assertions — Valid assertion context borrowed from the active case.
+*)
+METHOD PRIVATE testEnableHookVisibilityAndLeafRollback
+VAR_INPUT
+	assertions : REFERENCE TO TOF_Testing.Assertions;
+END_VAR
+VAR
+	exceptionEscaped : BOOL;
+	exceptionCode : __SYSTEM.ExceptionCode;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_EnableVisibilityBranch.Initialize();
+_EnableVisibilityBranch.Disable();
+_EnableVisibilityBranch.ThrowOnAfterEnable := TRUE;
+
+__TRY
+	_EnableVisibilityBranch.Enable(includeChildren := TRUE);
+__CATCH(exceptionCode)
+	exceptionEscaped := TRUE;
+__ENDTRY
+
+assertions.ThatBool(
+	actual := exceptionEscaped,
+	message := "Branch OnAfterChildrenEnable exception must propagate"
+).IsTrue();
+assertions.ThatBool(
+	actual := _EnableVisibilityBranch.EnabledObservedInBeforeEnable,
+	message := "Branch Enabled must be TRUE inside OnBeforeChildrenEnable"
+).IsTrue();
+assertions.ThatBool(
+	actual := _EnableVisibilityBranch.ChildA.EnabledObservedInOnEnable
+		AND_THEN _EnableVisibilityBranch.ChildB.EnabledObservedInOnEnable,
+	message := "Leaf Enabled must be TRUE inside OnEnable"
+).IsTrue();
+assertions.ThatBool(
+	actual := _EnableVisibilityBranch.EnabledObservedInAfterEnable,
+	message := "Branch Enabled must be TRUE inside OnAfterChildrenEnable"
+).IsTrue();
+assertions.ThatBool(
+	actual := _EnableVisibilityBranch.Enabled,
+	message := "Branch Enabled must roll back to FALSE after OnAfterChildrenEnable exception"
+).IsFalse();
+assertions.ThatBool(
+	actual := _EnableVisibilityBranch.ChildA.Enabled OR_ELSE _EnableVisibilityBranch.ChildB.Enabled,
+	message := "Children enabled by the failing branch Enable call must roll back to FALSE"
+).IsFalse();
+
+_EnableRollbackLeaf.Initialize();
+_EnableRollbackLeaf.Disable();
+_EnableRollbackLeaf.ThrowOnEnable := TRUE;
+exceptionEscaped := FALSE;
+
+__TRY
+	_EnableRollbackLeaf.Enable(includeChildren := TRUE);
+__CATCH(exceptionCode)
+	exceptionEscaped := TRUE;
+__ENDTRY
+
+assertions.ThatBool(
+	actual := exceptionEscaped,
+	message := "Leaf OnEnable exception must propagate"
+).IsTrue();
+assertions.ThatBool(
+	actual := _EnableRollbackLeaf.EnabledObservedInOnEnable,
+	message := "Leaf Enabled must be TRUE inside throwing OnEnable"
+).IsTrue();
+assertions.ThatBool(
+	actual := _EnableRollbackLeaf.Enabled,
+	message := "Leaf Enabled must roll back to FALSE after OnEnable exception"
+).IsFalse();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="testEnableBranchRollbackPreservesEnabledChildren" Id="{03c537ad-3658-4ddf-8810-73d8ff9e49c9}">
+      <Declaration><![CDATA[(*
+Checks that branch Enable rollback preserves previously enabled children and respects includeChildren := FALSE.
+assertions — Valid assertion context borrowed from the active case.
+*)
+METHOD PRIVATE testEnableBranchRollbackPreservesEnabledChildren
+VAR_INPUT
+	assertions : REFERENCE TO TOF_Testing.Assertions;
+END_VAR
+VAR
+	exceptionEscaped : BOOL;
+	exceptionCode : __SYSTEM.ExceptionCode;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_EnableRollbackBranch.Initialize();
+_EnableRollbackBranch.Disable();
+_EnableRollbackBranch.Children[0] := _PreEnabledBranchChild;
+_EnableRollbackBranch.ThrowOnAfterEnable := TRUE;
+
+__TRY
+	_EnableRollbackBranch.Enable(includeChildren := TRUE);
+__CATCH(exceptionCode)
+	exceptionEscaped := TRUE;
+__ENDTRY
+
+assertions.ThatBool(
+	actual := exceptionEscaped,
+	message := "Branch Enable exception from OnAfterChildrenEnable must propagate"
+).IsTrue();
+assertions.ThatBool(
+	actual := _EnableRollbackBranch.Enabled,
+	message := "Branch must roll back to Enabled = FALSE"
+).IsFalse();
+assertions.ThatBool(
+	actual := _PreEnabledBranchChild.Enabled,
+	message := "Child that was Enabled before the call must remain Enabled after rollback"
+).IsTrue();
+assertions.ThatInt(
+	actual := _PreEnabledBranchChild.DisableCount,
+	message := "Previously enabled child must not be disabled during rollback"
+).ToBe(expected := 0);
+assertions.ThatBool(
+	actual := _EnableRollbackBranch.ChildB.Enabled,
+	message := "Child enabled by this call must roll back to FALSE"
+).IsFalse();
+assertions.ThatInt(
+	actual := _EnableRollbackBranch.ChildB.EnableCount,
+	message := "Disabled child must have been enabled before OnAfterChildrenEnable failed"
+).ToBe(expected := 1);
+assertions.ThatInt(
+	actual := _EnableRollbackBranch.ChildB.DisableCount,
+	message := "Child enabled by this call must be disabled once during rollback"
+).ToBe(expected := 2);
+
+_EnableNoChildrenBranch.Initialize();
+_EnableNoChildrenBranch.Disable();
+_EnableNoChildrenBranch.ThrowOnAfterEnable := TRUE;
+exceptionEscaped := FALSE;
+
+__TRY
+	_EnableNoChildrenBranch.Enable(includeChildren := FALSE);
+__CATCH(exceptionCode)
+	exceptionEscaped := TRUE;
+__ENDTRY
+
+assertions.ThatBool(
+	actual := exceptionEscaped,
+	message := "Branch Enable with includeChildren := FALSE must propagate exception"
+).IsTrue();
+assertions.ThatBool(
+	actual := _EnableNoChildrenBranch.Enabled,
+	message := "Branch with includeChildren := FALSE must roll back to FALSE"
+).IsFalse();
+assertions.ThatInt(
+	actual := _EnableNoChildrenBranch.ChildA.EnableCount + _EnableNoChildrenBranch.ChildB.EnableCount,
+	message := "Children must not be enabled when includeChildren is FALSE"
+).ToBe(expected := 0);
+assertions.ThatInt(
+	actual := _EnableNoChildrenBranch.ChildA.DisableCount + _EnableNoChildrenBranch.ChildB.DisableCount,
+	message := "Children must not be disabled on rollback when includeChildren is FALSE"
+).ToBe(expected := 2);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="testEnableParentFailureRollback" Id="{525d5674-e572-4f0a-94bc-e0991fdf5329}">
+      <Declaration><![CDATA[(*
+Checks that a parent Enable failure rolls back the enabling leaf or branch and its newly enabled children.
+assertions — Valid assertion context borrowed from the active case.
+*)
+METHOD PRIVATE testEnableParentFailureRollback
+VAR_INPUT
+	assertions : REFERENCE TO TOF_Testing.Assertions;
+END_VAR
+VAR
+	exceptionEscaped : BOOL;
+	exceptionCode : __SYSTEM.ExceptionCode;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_EnableParentFailLeafParent.Initialize();
+_EnableParentFailLeaf.Initialize();
+_EnableParentFailLeaf.Disable();
+_EnableParentFailLeafParent.Disable();
+_EnableParentFailLeafParent.ThrowOnAfterEnable := TRUE;
+
+__TRY
+	_EnableParentFailLeaf.Enable(includeChildren := TRUE);
+__CATCH(exceptionCode)
+	exceptionEscaped := TRUE;
+__ENDTRY
+
+assertions.ThatBool(
+	actual := exceptionEscaped,
+	message := "Parent Enable failure from leaf Enable must propagate"
+).IsTrue();
+assertions.ThatBool(
+	actual := _EnableParentFailLeafParent.Enabled,
+	message := "Failing parent must remain Enabled = FALSE"
+).IsFalse();
+assertions.ThatBool(
+	actual := _EnableParentFailLeaf.Enabled,
+	message := "Leaf must roll back to Enabled = FALSE when parent Enable throws"
+).IsFalse();
+
+_EnableParentFailController.Children[0] := _EnableParentFailBranch;
+_EnableParentFailController.Initialize();
+_EnableParentFailController.Disable();
+_EnableParentFailBranch.Children[0] := _PreEnabledParentFailChild;
+_EnableParentFailController.ThrowOnAfterEnable := TRUE;
+exceptionEscaped := FALSE;
+
+__TRY
+	_EnableParentFailBranch.Enable(includeChildren := TRUE);
+__CATCH(exceptionCode)
+	exceptionEscaped := TRUE;
+__ENDTRY
+
+assertions.ThatBool(
+	actual := exceptionEscaped,
+	message := "Parent Enable failure from branch Enable must propagate"
+).IsTrue();
+assertions.ThatBool(
+	actual := _EnableParentFailController.Enabled,
+	message := "Failing parent controller must remain Enabled = FALSE"
+).IsFalse();
+assertions.ThatBool(
+	actual := _EnableParentFailBranch.Enabled,
+	message := "Child branch must roll back to Enabled = FALSE when parent Enable throws"
+).IsFalse();
+assertions.ThatBool(
+	actual := _EnableParentFailBranch.ChildB.Enabled,
+	message := "Grandchild enabled by child branch must roll back to FALSE when parent Enable throws"
+).IsFalse();
+assertions.ThatBool(
+	actual := _PreEnabledParentFailChild.Enabled,
+	message := "Previously enabled grandchild must remain Enabled after parent Enable failure rollback"
+).IsTrue();
+assertions.ThatInt(
+	actual := _PreEnabledParentFailChild.DisableCount,
+	message := "Previously enabled grandchild must not be disabled during parent failure rollback"
+).ToBe(expected := 0);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="testStoppedOutputLeafExecutionAndRepeatedFault" Id="{6ebfeac7-ca37-4a68-9213-310e3245c11a}">
+      <Declaration><![CDATA[(*
+Checks cyclic OnProcessOutput in STOPPED and repeated output exceptions in STOPPED without losing passes.
+assertions — Valid assertion context borrowed from the active case.
+*)
+METHOD PRIVATE testStoppedOutputLeafExecutionAndRepeatedFault
+VAR_INPUT
+	assertions : REFERENCE TO TOF_Testing.Assertions;
+END_VAR
+VAR
+	initialLeafErrorMessage : TOF_Core.ERROR_MESSAGE;
+	initialControllerErrorMessage : TOF_Core.ERROR_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_StoppedDirectOutputLeaf.Initialize();
+_StoppedDirectOutputLeaf.Stop(reason := "Direct stopped output check");
+_StoppedDirectOutputLeaf.ProcessOutput();
+_StoppedDirectOutputLeaf.ProcessOutput();
+
+assertions.ThatDInt(
+	actual := TO_DINT(_StoppedDirectOutputLeaf.OperationalState),
+	message := "Direct OutputLeafAutomationComponent stays STOPPED"
+).ToBe(expected := TO_DINT(TOF_Automation.OPERATIONAL_STATE.STOPPED));
+assertions.ThatInt(
+	actual := _StoppedDirectOutputLeaf.ProcessOutputCount,
+	message := "Direct OutputLeafAutomationComponent continues receiving OnProcessOutput in STOPPED"
+).ToBe(expected := 2);
+
+_StoppedOutputController.Children[0] := _StoppedOutputBranch;
+_StoppedOutputController.ChildCriticalErrorHandlingPolicy :=
+	TOF_Automation.ChildCriticalErrorHandlingPolicies.SetErrorAndStop;
+_StoppedOutputController.Initialize();
+_StoppedOutputBranch.ChildA.FailOnWorking := TRUE;
+_StoppedOutputController.Execute();
+
+assertions.ThatDInt(
+	actual := TO_DINT(_StoppedOutputBranch.ChildA.OperationalState),
+	message := "Faulted child leaf enters STOPPED"
+).ToBe(expected := TO_DINT(TOF_Automation.OPERATIONAL_STATE.STOPPED));
+assertions.ThatDInt(
+	actual := TO_DINT(_StoppedOutputController.OperationalState),
+	message := "Controller enters STOPPED after critical child fault"
+).ToBe(expected := TO_DINT(TOF_Automation.OPERATIONAL_STATE.STOPPED));
+assertions.ThatDInt(
+	actual := TO_DINT(_StoppedOutputBranch.ChildA.Error.Severity),
+	message := "Faulted child leaf records a CRITICAL primary error"
+).ToBe(expected := TO_DINT(TOF_Core.ERROR_SEVERITY.CRITICAL));
+
+initialLeafErrorMessage := _StoppedOutputBranch.ChildA.Error.TopMessage;
+initialControllerErrorMessage := _StoppedOutputController.Error.TopMessage;
+
+_StoppedOutputBranch.ChildA.FailOnWorking := FALSE;
+_StoppedOutputBranch.ChildA.ThrowOnNextOutput := TRUE;
+_StoppedOutputController.Execute();
+_StoppedOutputBranch.ChildA.ThrowOnNextOutput := TRUE;
+_StoppedOutputController.Execute();
+
+assertions.ThatDInt(
+	actual := TO_DINT(_StoppedOutputBranch.ChildA.OperationalState),
+	message := "Leaf remains STOPPED after repeated OnProcessOutput exceptions"
+).ToBe(expected := TO_DINT(TOF_Automation.OPERATIONAL_STATE.STOPPED));
+assertions.ThatDInt(
+	actual := TO_DINT(_StoppedOutputBranch.OperationalState),
+	message := "Branch remains STOPPED after repeated OnProcessOutput exceptions"
+).ToBe(expected := TO_DINT(TOF_Automation.OPERATIONAL_STATE.STOPPED));
+assertions.ThatDInt(
+	actual := TO_DINT(_StoppedOutputController.OperationalState),
+	message := "Controller remains STOPPED after repeated OnProcessOutput exceptions"
+).ToBe(expected := TO_DINT(TOF_Automation.OPERATIONAL_STATE.STOPPED));
+assertions.ThatInt(
+	actual := _StoppedOutputBranch.ChildA.ProcessOutputCount,
+	message := "Faulting leaf receives OnProcessOutput on every STOPPED cycle"
+).ToBe(expected := 3);
+assertions.ThatInt(
+	actual := _StoppedOutputBranch.ChildB.ProcessOutputCount,
+	message := "Sibling output leaf is not skipped during repeated STOPPED output exceptions"
+).ToBe(expected := 3);
+assertions.ThatInt(
+	actual := _StoppedOutputBranch.AfterOutputCount,
+	message := "Branch output traversal completes on every STOPPED cycle"
+).ToBe(expected := 3);
+assertions.ThatInt(
+	actual := _StoppedOutputController.AfterOutputCount,
+	message := "Controller output traversal is not interrupted by repeated STOPPED output exceptions"
+).ToBe(expected := 3);
+assertions.ThatWideString(
+	actual := _StoppedOutputBranch.ChildA.Error.TopMessage,
+	message := "Repeated STOPPED output exceptions must preserve primary CRITICAL leaf error"
+).ToBe(expected := initialLeafErrorMessage);
+assertions.ThatWideString(
+	actual := _StoppedOutputController.Error.TopMessage,
+	message := "Repeated STOPPED output exceptions must preserve primary controller error"
+).ToBe(expected := initialControllerErrorMessage);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="testDisableHookVisibilityAndNoRollback" Id="{6a80d1c8-e536-4e32-ba08-1f7981bbfbef}">
+      <Declaration><![CDATA[(*
+Checks that Enabled is FALSE inside disable hooks and stays FALSE without rollback on Disable exceptions.
+assertions — Valid assertion context borrowed from the active case.
+*)
+METHOD PRIVATE testDisableHookVisibilityAndNoRollback
+VAR_INPUT
+	assertions : REFERENCE TO TOF_Testing.Assertions;
+END_VAR
+VAR
+	exceptionEscaped : BOOL;
+	exceptionCode : __SYSTEM.ExceptionCode;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_DisableFaultLeaf.Initialize();
+_DisableFaultLeaf.ThrowOnDisable := TRUE;
+
+__TRY
+	_DisableFaultLeaf.Disable();
+__CATCH(exceptionCode)
+	exceptionEscaped := TRUE;
+__ENDTRY
+
+assertions.ThatBool(
+	actual := exceptionEscaped,
+	message := "Leaf OnDisable exception must propagate"
+).IsTrue();
+assertions.ThatBool(
+	actual := _DisableFaultLeaf.EnabledObservedInOnDisable,
+	message := "Leaf Enabled must already be FALSE inside OnDisable"
+).IsFalse();
+assertions.ThatBool(
+	actual := _DisableFaultLeaf.Enabled,
+	message := "Leaf must remain Enabled = FALSE after OnDisable exception"
+).IsFalse();
+
+_DisableVisibilityBranch.Initialize();
+_DisableVisibilityBranch.ThrowOnAfterDisable := TRUE;
+exceptionEscaped := FALSE;
+
+__TRY
+	_DisableVisibilityBranch.Disable();
+__CATCH(exceptionCode)
+	exceptionEscaped := TRUE;
+__ENDTRY
+
+assertions.ThatBool(
+	actual := exceptionEscaped,
+	message := "Branch OnAfterChildrenDisable exception must propagate"
+).IsTrue();
+assertions.ThatBool(
+	actual := _DisableVisibilityBranch.EnabledObservedInBeforeDisable,
+	message := "Branch Enabled must already be FALSE inside OnBeforeChildrenDisable"
+).IsFalse();
+assertions.ThatBool(
+	actual := _DisableVisibilityBranch.ChildA.EnabledObservedInOnDisable
+		OR_ELSE _DisableVisibilityBranch.ChildB.EnabledObservedInOnDisable,
+	message := "Child Enabled must already be FALSE inside child OnDisable"
+).IsFalse();
+assertions.ThatBool(
+	actual := _DisableVisibilityBranch.EnabledObservedInAfterDisable,
+	message := "Branch Enabled must already be FALSE inside OnAfterChildrenDisable"
+).IsFalse();
+assertions.ThatBool(
+	actual := _DisableVisibilityBranch.Enabled,
+	message := "Branch must remain Enabled = FALSE after OnAfterChildrenDisable exception"
+).IsFalse();
+assertions.ThatBool(
+	actual := _DisableVisibilityBranch.ChildA.Enabled OR_ELSE _DisableVisibilityBranch.ChildB.Enabled,
+	message := "Disabled children must remain Enabled = FALSE after OnAfterChildrenDisable exception"
+).IsFalse();
+
+_DisableChildFaultBranch.Initialize();
+_DisableChildFaultBranch.ChildA.ThrowOnDisable := TRUE;
+exceptionEscaped := FALSE;
+
+__TRY
+	_DisableChildFaultBranch.Disable();
+__CATCH(exceptionCode)
+	exceptionEscaped := TRUE;
+__ENDTRY
+
+assertions.ThatBool(
+	actual := exceptionEscaped,
+	message := "Child Disable exception must propagate from branch Disable"
+).IsTrue();
+assertions.ThatBool(
+	actual := _DisableChildFaultBranch.Enabled,
+	message := "Branch must remain Enabled = FALSE even when child Disable throws"
+).IsFalse();
+assertions.ThatBool(
+	actual := _DisableChildFaultBranch.ChildA.Enabled,
+	message := "Faulting child leaf must remain Enabled = FALSE after OnDisable exception"
+).IsFalse();
+assertions.ThatInt(
+	actual := _DisableChildFaultBranch.ChildB.DisableCount,
+	message := "Child Disable exception stops traversal before later children"
+).ToBe(expected := 0);]]></ST>
       </Implementation>
     </Method>
   </POU>

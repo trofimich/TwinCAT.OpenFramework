@@ -286,6 +286,8 @@ Beckhoff documentation; do not override it based on documentation or assumptions
   above 255 characters; preserve existing by-reference API signatures.
 - An out-of-range literal passed to a subrange parameter (`DINT_INDEX`) fails at compile time; to test a runtime guard,
   assign the invalid value to a local of the underlying integer type and pass that local.
+- `TO_STRING` / `TO_WSTRING` return 80 characters for short results and 255 for longer ones, never more; they truncate
+  only beyond 255, so `STRING(255)` / `WSTRING(255)` values convert without loss.
 - Generic FBs (`VAR_GENERIC CONSTANT`):
   - Initialize every declaration in `VAR_GENERIC CONSTANT`, even when all instances pass explicit arguments. Build 4026
     can report zero `FB_init` inputs for a specialization relying on inherited custom inputs; for reusable tests varying

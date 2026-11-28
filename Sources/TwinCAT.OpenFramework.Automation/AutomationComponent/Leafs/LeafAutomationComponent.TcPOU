@@ -72,6 +72,10 @@ METHOD PROTECTED CanRecoverExecutionError : BOOL]]></Declaration>
     <Method Name="Disable" Id="{e7be34cc-e7d9-4568-8b6a-522ee606d568}">
       <Declaration><![CDATA[(*!
 <summary>Disables the leaf component and invokes OnDisable.</summary>
+<description>
+Sets Enabled to FALSE before invoking OnDisable. Hook exceptions propagate to the caller without rolling
+back Enabled.
+</description>
 *)
 METHOD FINAL Disable
 VAR
@@ -86,11 +90,10 @@ END_VAR]]></Declaration>
 END_IF
 
 disabling := TRUE;
+_Enabled := FALSE;
 
 __TRY
 	OnDisable();
-	
-	_Enabled := FALSE;
 	
 	disabling := FALSE;	
 __CATCH(exceptionCode)
@@ -109,8 +112,10 @@ __ENDTRY]]></ST>
       <Declaration><![CDATA[(*!
 <summary>Enables the leaf component and invokes OnEnable.</summary>
 <description>
-Enabling does not automatically reset a STOPPED leaf; a disabled stopped leaf remains STOPPED after Enable
-until explicitly Reset. If the parent is disabled, enables the parent with includeChildren := FALSE.
+Sets Enabled to TRUE before invoking OnEnable. Enabling does not automatically reset a STOPPED leaf; a
+disabled stopped leaf remains STOPPED after Enable until explicitly Reset. If the parent is disabled, enables
+the parent with includeChildren := FALSE. On exception, rolls back Enabled to FALSE and propagates the
+exception.
 </description>
 <param name="includeChildren">Ignored for leaf components as they have no children.</param>
 *)
@@ -130,6 +135,7 @@ END_VAR]]></Declaration>
 END_IF
 
 enabling := TRUE;
+_Enabled := TRUE;
 
 __TRY
 	OnEnable();
@@ -138,10 +144,9 @@ __TRY
 		_Parent.Enable(includeChildren := FALSE);
 	END_IF
 	
-	_Enabled := TRUE;
-	
 	enabling := FALSE;
 __CATCH(exceptionCode)
+	_Enabled := FALSE;
 	enabling := FALSE;
 	
 	TOF_Core.ExceptionManager.ReThrowLastException(
@@ -158,9 +163,11 @@ __ENDTRY]]></ST>
 <summary>Advances cyclic execution for an enabled WORKING or STOPPED leaf.</summary>
 <description>
 In WORKING, checks CanRecoverExecutionError() for a pending non-critical execution error. When ready,
-clears that record and invokes OnRecover before OnWorking. An exception during recovery always records
-a copied CRITICAL error, stops the leaf without consulting ExceptionHandlingPolicy, and skips OnWorking.
-In STOPPED, invokes OnStopped on each Execute call and logs failures.
+clears that record and invokes OnRecover before OnWorking. A non-terminal exception during recovery always
+records a copied CRITICAL error, stops the leaf without consulting ExceptionHandlingPolicy, and skips
+OnWorking. In STOPPED, invokes OnStopped on each Execute call and logs failures. Terminal OOM is not
+handled by OnHandleException or component policy and propagates to the task boundary, skipping later
+phases.
 </description>
 *)
 {attribute 'estimated-stack-usage' := '99'}
@@ -186,7 +193,10 @@ CASE _OperationalState OF
 					_Error.Clear();
 					OnRecover();
 				END_IF
-			__CATCH(exceptionCode)		
+						__CATCH(exceptionCode)		
+				// Terminal OOM bypasses component handling and propagates to the task boundary.
+				TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
 				exception := TOF_Core.ExceptionManager.GetLastException(
 					exceptionCode := exceptionCode,
 					catchPointNamespaceName := NamespaceName,
@@ -207,7 +217,10 @@ CASE _OperationalState OF
 		
 		__TRY
 			OnWorking();
-		__CATCH(exceptionCode)
+				__CATCH(exceptionCode)
+			// Terminal OOM bypasses component handling and propagates to the task boundary.
+			TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
 			exception := TOF_Core.ExceptionManager.GetLastException(
 				exceptionCode := exceptionCode,
 				catchPointNamespaceName := NamespaceName,
@@ -231,7 +244,10 @@ CASE _OperationalState OF
 	OPERATIONAL_STATE.STOPPED:
 		__TRY
 			OnStopped();
-		__CATCH(exceptionCode)
+				__CATCH(exceptionCode)
+			// Terminal OOM bypasses component handling and propagates to the task boundary.
+			TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
 			exception := TOF_Core.ExceptionManager.GetLastException(
 				exceptionCode := exceptionCode,
 				catchPointNamespaceName := NamespaceName,
@@ -273,9 +289,10 @@ END_VAR]]></Declaration>
 <summary>Validates the parent and advances leaf-specific initialization.</summary>
 <description>
 Parent is mandatory and borrowed for the leaf lifetime. Missing Parent fails before OnInitializing,
-even if that hook would complete immediately. FALSE reports pending work or a caught failure; failures
-record a critical error in terminal INVALID. TRUE reports completed initialization, including an already
-stopped leaf. Completed hook effects are not rolled back.
+even if that hook would complete immediately. FALSE reports pending work or a caught non-terminal failure;
+non-terminal failures record a critical error in terminal INVALID. Terminal OOM propagates to the task
+boundary. TRUE reports completed initialization, including an already stopped leaf. Completed hook effects
+are not rolled back.
 </description>
 *)
 METHOD FINAL Initialize : BOOL
@@ -342,6 +359,9 @@ __TRY
 		
 	END_IF	
 __CATCH(exceptionCode)
+	// Terminal OOM bypasses component handling and propagates to the task boundary.
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
 	Initialize := FALSE;
 
 	exception := TOF_Core.ExceptionManager.GetLastException(
@@ -440,8 +460,9 @@ PROPERTY FINAL Parent : IParentAutomationComponent]]></Declaration>
 <summary>Resets the leaf component from an error state and transitions back to WORKING.</summary>
 <description>
 Served only while Enabled and STOPPED. Clears the execution error before invoking OnReset. If OnReset raises
-an exception, the leaf remains STOPPED with a copied CRITICAL error without consulting ExceptionHandlingPolicy.
-Completed hook effects are not rolled back.
+a non-terminal exception, the leaf remains STOPPED with a copied CRITICAL error without consulting
+ExceptionHandlingPolicy. Terminal OOM propagates to the task boundary. Completed hook effects are not
+rolled back.
 </description>
 *)
 METHOD FINAL Reset
@@ -461,6 +482,9 @@ __TRY
 	
 	SetOperationalState(state := OPERATIONAL_STATE.WORKING, reason := "Reset");
 __CATCH(exceptionCode)		
+	// Terminal OOM bypasses component handling and propagates to the task boundary.
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
 	exception := TOF_Core.ExceptionManager.GetLastException(
 		exceptionCode := exceptionCode,
 		catchPointNamespaceName := NamespaceName,

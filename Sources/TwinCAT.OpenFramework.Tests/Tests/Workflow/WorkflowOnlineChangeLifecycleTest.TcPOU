@@ -24,6 +24,7 @@ VAR_STAT
 END_VAR
 VAR
 	_Workflow : WorkflowOnlineChangeWorkflow;
+	_ResetScopeWorkflow : TOF_Workflow.Workflow;
 	_FirstCounter : DINT := 10;
 	_SecondCounter : DINT := 42;
 	_OwnedSource : DINT := 7;
@@ -160,14 +161,163 @@ Assert.ThatBool(
 Assert.ThatBool(
 	actual := compareCondition.Evaluate(activity := assignActivity),
 	message := "CompareVariableCondition must evaluate against the rebound variable after FB_reinit"
-).IsTrue();]]></ST>
+).IsTrue();
+
+testResetScopeRestoreAfterReinit();]]></ST>
       </Implementation>
     </Method>
     <Method Name="OnAfterTest" Id="{4d71f6c2-9fa7-44c5-92b0-73fdd4285cca}">
       <Declaration><![CDATA[(* Releases dynamic workflow children created during the test. *)
 METHOD PROTECTED OnAfterTest]]></Declaration>
       <Implementation>
-        <ST><![CDATA[_Workflow.DisposeDynamicChildren();]]></ST>
+        <ST><![CDATA[_Workflow.DisposeDynamicChildren();
+_ResetScopeWorkflow.DisposeDynamicChildren();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="testResetScopeRestoreAfterReinit" Id="{6cba95c0-1ee7-482d-9105-d36a6efc5a16}">
+      <Declaration><![CDATA[(* Verifies recursive VariableResetScope.Restore across activity and nested conditions after FB_reinit. *)
+METHOD PRIVATE testResetScopeRestoreAfterReinit
+VAR
+	waitPtr : POINTER TO TOF_Workflow.WaitConditionActivity;
+	waitActivity : TOF_Workflow.IWaitConditionActivity;
+	groupElement : TOF_Workflow.IWorkflowElement;
+	firstLeafElement : TOF_Workflow.IWorkflowElement;
+	secondLeafElement : TOF_Workflow.IWorkflowElement;
+	groupCondition : TOF_Workflow.ICompositeCondition;
+	firstLeaf : TOF_Workflow.ICondition;
+	secondLeaf : TOF_Workflow.ICondition;
+	groupScope : TOF_Workflow.IDeclaredVariableContainer;
+	firstScope : TOF_Workflow.IDeclaredVariableContainer;
+	secondScope : TOF_Workflow.IDeclaredVariableContainer;
+	groupLookup : TOF_Workflow.ILocalVariableLookup;
+	firstLookup : TOF_Workflow.ILocalVariableLookup;
+	secondLookup : TOF_Workflow.ILocalVariableLookup;
+	initialAct : DINT := 10;
+	initialGroup : DINT := 20;
+	initialLeaf1 : DINT := 30;
+	initialLeaf2 : DINT := 40;
+	mutatedValue : DINT := 99;
+	actVar : TOF_Core.GENERIC_VALUE;
+	groupVar : TOF_Core.GENERIC_VALUE;
+	leaf1Var : TOF_Core.GENERIC_VALUE;
+	leaf2Var : TOF_Core.GENERIC_VALUE;
+	ready : BOOL;
+	reinitialized : BOOL;
+	stepCount : DINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[waitPtr := __NEW(TOF_Workflow.WaitConditionActivity(workflow := _ResetScopeWorkflow));
+
+IF waitPtr = 0 THEN
+	TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
+
+	RETURN;
+END_IF
+
+waitActivity := waitPtr^;
+_ResetScopeWorkflow.RegisterChild(child := waitActivity);
+
+groupElement := TOF_Workflow.Workflows.CreateElement(
+	typeName := 'TOF_Workflow.CompositeCondition',
+	workflow := _ResetScopeWorkflow
+);
+firstLeafElement := TOF_Workflow.Workflows.CreateElement(
+	typeName := 'TOF_Workflow.TrueCondition',
+	workflow := _ResetScopeWorkflow
+);
+secondLeafElement := TOF_Workflow.Workflows.CreateElement(
+	typeName := 'TOF_Workflow.TrueCondition',
+	workflow := _ResetScopeWorkflow
+);
+
+ready := __QUERYINTERFACE(groupElement, groupCondition)
+	AND_THEN __QUERYINTERFACE(firstLeafElement, firstLeaf)
+	AND_THEN __QUERYINTERFACE(secondLeafElement, secondLeaf)
+	AND_THEN __QUERYINTERFACE(groupElement, groupScope)
+	AND_THEN __QUERYINTERFACE(firstLeafElement, firstScope)
+	AND_THEN __QUERYINTERFACE(secondLeafElement, secondScope)
+	AND_THEN __QUERYINTERFACE(groupElement, groupLookup)
+	AND_THEN __QUERYINTERFACE(firstLeafElement, firstLookup)
+	AND_THEN __QUERYINTERFACE(secondLeafElement, secondLookup);
+Assert.ThatBool(
+	actual := ready,
+	message := "Workflow factory must return composite and leaf conditions for reset-scope test"
+).IsTrue();
+
+IF NOT ready THEN
+	RETURN;
+END_IF
+
+groupCondition.LogicalOperator := TOF_Workflow.LOGICAL_OPERATOR.AND_;
+groupCondition.AddChildCondition(condition := firstLeaf);
+groupCondition.AddChildCondition(condition := secondLeaf);
+waitActivity.Configure(condition := groupCondition);
+
+waitPtr^.DeclareVariable(name := 'ActVar', initialValue := initialAct);
+groupScope.DeclareVariable(name := 'GroupVar', initialValue := initialGroup);
+firstScope.DeclareVariable(name := 'Leaf1Var', initialValue := initialLeaf1);
+secondScope.DeclareVariable(name := 'Leaf2Var', initialValue := initialLeaf2);
+
+_ResetScopeWorkflow.SetRootActivity(rootActivity := waitActivity);
+Assert.ThatBool(
+	actual := _ResetScopeWorkflow.RequestStart(),
+	message := "Reset-scope workflow must start"
+).IsTrue();
+
+WHILE _ResetScopeWorkflow.Busy AND_THEN stepCount < 10 DO
+	stepCount := stepCount + 1;
+	_ResetScopeWorkflow.Execute();
+END_WHILE
+
+Assert.ThatBool(
+	actual := _ResetScopeWorkflow.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED,
+	message := "WaitConditionActivity with TrueConditions must complete"
+).IsTrue();
+
+ready := waitPtr^.TryGetLocalVariable(name := 'ActVar', variable => actVar)
+	AND_THEN groupLookup.TryGetLocalVariable(name := 'GroupVar', variable => groupVar)
+	AND_THEN firstLookup.TryGetLocalVariable(name := 'Leaf1Var', variable => leaf1Var)
+	AND_THEN secondLookup.TryGetLocalVariable(name := 'Leaf2Var', variable => leaf2Var);
+Assert.ThatBool(
+	actual := ready,
+	message := "All declared reset-scope variables must resolve"
+).IsTrue();
+
+IF NOT ready THEN
+	RETURN;
+END_IF
+
+actVar.ChangeValueByAny(value := mutatedValue);
+groupVar.ChangeValueByAny(value := mutatedValue);
+leaf1Var.ChangeValueByAny(value := mutatedValue);
+leaf2Var.ChangeValueByAny(value := mutatedValue);
+
+reinitialized := waitPtr^.FB_reinit() AND_THEN _ResetScopeWorkflow.FB_reinit();
+Assert.ThatBool(
+	actual := reinitialized,
+	message := "Activity and Workflow FB_reinit must return TRUE"
+).IsTrue();
+
+Assert.ThatBool(
+	actual := _ResetScopeWorkflow.RequestReset(),
+	message := "Reset-scope workflow must accept RequestReset after FB_reinit"
+).IsTrue();
+
+stepCount := 0;
+
+WHILE _ResetScopeWorkflow.Busy AND_THEN stepCount < 10 DO
+	stepCount := stepCount + 1;
+	_ResetScopeWorkflow.Execute();
+END_WHILE
+
+Assert.ThatBool(
+	actual := _ResetScopeWorkflow.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY
+		AND_THEN actVar.AsDInt() = 10
+		AND_THEN groupVar.AsDInt() = 20
+		AND_THEN leaf1Var.AsDInt() = 30
+		AND_THEN leaf2Var.AsDInt() = 40,
+	message := "Recursive Restore must restore activity and nested condition declarations after FB_reinit"
+).IsTrue();]]></ST>
       </Implementation>
     </Method>
     <Property Name="ClassName" Id="{e4d3659e-f913-44ea-9e4d-c12a4ce22fa1}">

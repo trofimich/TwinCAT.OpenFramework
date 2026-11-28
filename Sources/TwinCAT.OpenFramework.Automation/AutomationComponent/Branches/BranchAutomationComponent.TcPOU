@@ -124,7 +124,8 @@ PROPERTY FINAL ChildCriticalErrorHandlingPolicy : IChildCriticalErrorHandlingPol
       <Declaration><![CDATA[(*!
 <summary>Disables the branch, its children and invokes disable hooks.</summary>
 <description>
-Hook or child exceptions propagate to the caller without rolling back already disabled children.
+Sets Enabled to FALSE before invoking disable hooks and children. Hook or child exceptions propagate to the
+caller without rolling back Enabled or already disabled children.
 </description>
 *)
 METHOD FINAL Disable
@@ -144,6 +145,7 @@ END_VAR]]></Declaration>
 END_IF
 
 disabling := TRUE;
+_Enabled := FALSE;
 
 __TRY
 	OnBeforeChildrenDisable();
@@ -157,8 +159,6 @@ __TRY
 	END_FOR
 	
 	OnAfterChildrenDisable();
-	
-	_Enabled := FALSE;
 	
 	disabling := FALSE;	
 __CATCH(exceptionCode)
@@ -194,6 +194,9 @@ END_VAR]]></Declaration>
         <ST><![CDATA[__TRY
 	OnBeforeChildrenStopped();
 __CATCH(exceptionCode)
+	// Terminal OOM bypasses component handling and propagates to the task boundary.
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
 	exception := TOF_Core.ExceptionManager.GetLastException(
 		exceptionCode := exceptionCode,
 		catchPointNamespaceName := NamespaceName,
@@ -238,6 +241,9 @@ END_FOR
 __TRY
 	OnAfterChildrenStopped();
 __CATCH(exceptionCode)
+	// Terminal OOM bypasses component handling and propagates to the task boundary.
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
 	exception := TOF_Core.ExceptionManager.GetLastException(
 		exceptionCode := exceptionCode,
 		catchPointNamespaceName := NamespaceName,
@@ -290,6 +296,9 @@ THEN
 	__TRY
 		OnRecover();
 	__CATCH(exceptionCode)		
+		// Terminal OOM bypasses component handling and propagates to the task boundary.
+		TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
 		exception := TOF_Core.ExceptionManager.GetLastException(
 			exceptionCode := exceptionCode,
 			catchPointNamespaceName := NamespaceName,
@@ -315,6 +324,9 @@ END_IF
 __TRY
 	OnBeforeChildrenWorking();
 __CATCH(exceptionCode)
+	// Terminal OOM bypasses component handling and propagates to the task boundary.
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
 	exception := TOF_Core.ExceptionManager.GetLastException(
 		exceptionCode := exceptionCode,
 		catchPointNamespaceName := NamespaceName,
@@ -374,6 +386,9 @@ END_FOR
 __TRY
 	OnAfterChildrenWorking();
 __CATCH(exceptionCode)
+	// Terminal OOM bypasses component handling and propagates to the task boundary.
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
 	exception := TOF_Core.ExceptionManager.GetLastException(
 		exceptionCode := exceptionCode,
 		catchPointNamespaceName := NamespaceName,
@@ -399,9 +414,11 @@ __ENDTRY]]></ST>
       <Declaration><![CDATA[(*!
 <summary>Enables the branch, optionally its children, and invokes enable hooks.</summary>
 <description>
-Enabling does not automatically reset a STOPPED branch or STOPPED children; they remain STOPPED after
-Enable until explicitly Reset. If this branch has a disabled parent, enables the parent with
-includeChildren := FALSE.
+Sets Enabled to TRUE before invoking enable hooks. Enabling does not automatically reset a STOPPED branch or
+STOPPED children; they remain STOPPED after Enable until explicitly Reset. If this branch has a disabled
+parent, enables the parent with includeChildren := FALSE. On exception, rolls back Enabled to FALSE, disables
+only children enabled during this call when includeChildren is TRUE without modifying previously enabled
+children, and propagates the exception.
 </description>
 <param name="includeChildren">When TRUE, recursively enables child components.</param>
 *)
@@ -409,15 +426,27 @@ METHOD FINAL Enable
 VAR_INPUT
 	includeChildren : BOOL := TRUE;
 END_VAR
+VAR CONSTANT
+	STACK_CHILD_FLAGS_CAPACITY : INT := 64;
+END_VAR
 VAR
 	i : INT;
+	childCountValue : INT;
+	wasChildDisabled : BOOL;
+	hasEnabledChildren : BOOL;
 	
 	child : IChildAutomationComponent;
 
 	exceptionCode : __SYSTEM.ExceptionCode;
+	originalException : TOF_Core.IException;
+	rollbackFaulted : BOOL;
 	
 	thisAsChildAutomationComponent : IChildAutomationComponent;
 	parent : IParentAutomationComponent;
+
+	stackEnabledChildren : ARRAY [0..STACK_CHILD_FLAGS_CAPACITY - 1] OF BOOL;
+	heapEnabledChildren : POINTER TO BOOL;
+	enabledChildren : POINTER TO BOOL;
 END_VAR
 VAR_INST
 	enabling : BOOL;
@@ -429,15 +458,47 @@ END_IF
 
 enabling := TRUE;
 
+IF includeChildren THEN
+	childCountValue := ChildCount;
+
+	IF childCountValue > 0 THEN
+		IF childCountValue <= STACK_CHILD_FLAGS_CAPACITY THEN
+			enabledChildren := ADR(stackEnabledChildren[0]);
+		ELSE
+			heapEnabledChildren := __NEW(BOOL, TO_UDINT(childCountValue));
+
+			IF heapEnabledChildren = 0 THEN
+				enabling := FALSE;
+				TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
+			END_IF
+
+			Tc2_System.MEMSET(
+				destAddr := heapEnabledChildren,
+				fillByte := 0,
+				n := TO_UDINT(childCountValue) * SIZEOF(BOOL)
+			);
+			enabledChildren := heapEnabledChildren;
+		END_IF
+	END_IF
+END_IF
+
+_Enabled := TRUE;
+
 __TRY
 	OnBeforeChildrenEnable();
 	
 	IF includeChildren THEN
-		FOR i := 0 TO ChildCount - 1 DO
+		FOR i := 0 TO childCountValue - 1 DO
 			child := TryGetChildByIndex(index := i);
 			
 			IF child <> 0 THEN
+				wasChildDisabled := NOT child.Enabled;
 				child.Enable(includeChildren := includeChildren);
+
+				IF wasChildDisabled AND_THEN enabledChildren <> 0 THEN
+					enabledChildren[i] := TRUE;
+					hasEnabledChildren := TRUE;
+				END_IF
 			END_IF
 		END_FOR	
 	END_IF
@@ -451,12 +512,50 @@ __TRY
 			parent.Enable(includeChildren := FALSE);
 		END_IF
 	END_IF
-	
-	_Enabled := TRUE;
+
+	IF heapEnabledChildren <> 0 THEN
+		__DELETE(heapEnabledChildren);
+	END_IF
 	
 	enabling := FALSE;
 __CATCH(exceptionCode)
+	_Enabled := FALSE;
+
+	IF hasEnabledChildren AND_THEN enabledChildren <> 0 THEN
+		originalException := TOF_Core.ExceptionManager.GetLastException(
+			exceptionCode := exceptionCode,
+			catchPointNamespaceName := NamespaceName,
+			catchPointPOUName := __POUNAME(),
+			catchPointPosition := __POSITION()
+		);
+
+		FOR i := childCountValue - 1 TO 0 BY -1 DO
+			IF enabledChildren[i] THEN
+				child := TryGetChildByIndex(index := i);
+
+				IF child <> 0 AND_THEN child.Enabled THEN
+					__TRY
+						child.Disable();
+					__CATCH
+						rollbackFaulted := TRUE;
+					__ENDTRY
+				END_IF
+			END_IF
+		END_FOR
+	END_IF
+
+	IF heapEnabledChildren <> 0 THEN
+		__DELETE(heapEnabledChildren);
+	END_IF
+
 	enabling := FALSE;
+
+	IF rollbackFaulted
+		AND_THEN originalException <> 0
+		AND_THEN originalException.IsDynamicInstance
+	THEN
+		TOF_Core.ExceptionManager.Throw(exception := originalException);
+	END_IF
 	
 	TOF_Core.ExceptionManager.ReThrowLastException(
 		exceptionCode := exceptionCode,
@@ -474,8 +573,9 @@ __ENDTRY]]></ST>
 Only WORKING and STOPPED are serviced. Cycle-service hooks run even while disabled, before and after
 enabled input, working or stopped, and output phases. They may enable, disable, stop or reset the branch;
 enablement is checked again before work and output. INITIALIZING and INVALID do nothing. The final service
-hook also follows handled stop reactions; an escaping nested failure may abort the call. Use one owner task
-without recursive Execute. Completed callback effects are not rolled back.
+hook also follows handled stop reactions; terminal OOM is not handled by OnHandleException and propagates to
+the task boundary, skipping later phases and OnCycleEnd. Use one owner task without recursive Execute.
+Completed callback effects are not rolled back.
 </description>
 *)
 {attribute 'estimated-stack-usage' := '99'}
@@ -498,6 +598,9 @@ runEnabledPhases := TRUE;
 __TRY
 	OnCycleStart();
 __CATCH(exceptionCode)
+	// Terminal OOM bypasses component handling and propagates to the task boundary.
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
 	exception := TOF_Core.ExceptionManager.GetLastException(
 		exceptionCode := exceptionCode,
 		catchPointNamespaceName := NamespaceName,
@@ -521,6 +624,9 @@ IF runEnabledPhases AND_THEN Enabled THEN
 	__TRY
 		OnBeforeExecute();
 	__CATCH(exceptionCode)
+		// Terminal OOM bypasses component handling and propagates to the task boundary.
+		TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
 		exception := TOF_Core.ExceptionManager.GetLastException(
 			exceptionCode := exceptionCode,
 			catchPointNamespaceName := NamespaceName,
@@ -554,6 +660,9 @@ IF runEnabledPhases AND_THEN Enabled THEN
 		__TRY
 			OnAfterExecute();
 		__CATCH(exceptionCode)
+			// Terminal OOM bypasses component handling and propagates to the task boundary.
+			TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
 			exception := TOF_Core.ExceptionManager.GetLastException(
 				exceptionCode := exceptionCode,
 				catchPointNamespaceName := NamespaceName,
@@ -574,6 +683,9 @@ END_IF
 __TRY
 	OnCycleEnd();
 __CATCH(exceptionCode)
+	// Terminal OOM bypasses component handling and propagates to the task boundary.
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
 	exception := TOF_Core.ExceptionManager.GetLastException(
 		exceptionCode := exceptionCode,
 		catchPointNamespaceName := NamespaceName,
@@ -680,9 +792,10 @@ Keep the composition stable thereafter. A mismatch or duplicate records a critic
 An INVALID child immediately makes this branch INVALID and copies its error when available.
 During initialization, the branch expands its effective initialization timeout to at least the maximum
 InitializationTimeout of its children. OnAfterChildrenInitializing runs only once all children have completed
-initialization. FALSE reports pending work or failure. Caught initialization failures return FALSE and record
-a critical error in terminal INVALID. TRUE reports completed initialization, including an already stopped
-component. Callback effects are not rolled back. Child types require a live constructor-bound parent.
+initialization. FALSE reports pending work or failure. Caught non-terminal initialization failures return
+FALSE and record a critical error in terminal INVALID; terminal OOM propagates to the task boundary. TRUE
+reports completed initialization, including an already stopped component. Callback effects are not rolled back.
+Child types require a live constructor-bound parent.
 </description>
 *)
 METHOD FINAL Initialize : BOOL
@@ -891,6 +1004,9 @@ __TRY
 		END_IF		
 	END_IF	
 __CATCH(exceptionCode)
+	// Terminal OOM bypasses component handling and propagates to the task boundary.
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
 	Initialize := FALSE;
 
 	IF hierarchyError = "" THEN
@@ -1147,13 +1263,13 @@ END_IF]]></ST>
 <summary>Attempts to resume an enabled stopped branch and its enabled children.</summary>
 <description>
 Clears the previous branch error before reset hooks. Disabled children are skipped and remain STOPPED if
-later enabled until explicitly Reset. A failure of the branch's own reset hook (OnBeforeChildrenReset or
-OnAfterChildrenReset) always leaves the branch STOPPED with a copied CRITICAL error without consulting
-ExceptionHandlingPolicy; later children are not reset after OnBeforeChildrenReset fails. Ignore and
-continue allow later children to reset and the branch to enter WORKING even if a child remains stopped.
-Continue copies that error at ERROR severity; ignore leaves it local. Stop leaves the branch STOPPED. Reset
-may be called from a stopped-cycle hook, but reset hooks must not reenter Reset. State or enablement changes
-end traversal; completed effects remain.
+later enabled until explicitly Reset. A non-terminal failure of the branch's own reset hook
+(OnBeforeChildrenReset or OnAfterChildrenReset) always leaves the branch STOPPED with a copied CRITICAL
+error without consulting ExceptionHandlingPolicy; later children are not reset after OnBeforeChildrenReset
+fails. Terminal OOM propagates to the task boundary. Ignore and continue allow later children to reset and
+the branch to enter WORKING even if a child remains stopped. Continue copies that error at ERROR severity;
+ignore leaves it local. Stop leaves the branch STOPPED. Reset may be called from a stopped-cycle hook, but
+reset hooks must not reenter Reset. State or enablement changes end traversal; completed effects remain.
 </description>
 *)
 METHOD FINAL Reset
@@ -1177,6 +1293,9 @@ _Error.Clear();
 __TRY
 	OnBeforeChildrenReset();
 __CATCH(exceptionCode)		
+	// Terminal OOM bypasses component handling and propagates to the task boundary.
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
 	exception := TOF_Core.ExceptionManager.GetLastException(
 		exceptionCode := exceptionCode,
 		catchPointNamespaceName := NamespaceName,
@@ -1231,6 +1350,9 @@ __TRY
 		SetOperationalState(state := OPERATIONAL_STATE.WORKING, reason := "Reset");
 	END_IF
 __CATCH(exceptionCode)		
+	// Terminal OOM bypasses component handling and propagates to the task boundary.
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
 	exception := TOF_Core.ExceptionManager.GetLastException(
 		exceptionCode := exceptionCode,
 		catchPointNamespaceName := NamespaceName,
@@ -1251,7 +1373,8 @@ __ENDTRY]]></ST>
       <Declaration><![CDATA[(*!
 <summary>Transitions a WORKING branch and all WORKING children to OPERATIONAL_STATE.STOPPED.</summary>
 <description>
-Stops the branch and all WORKING children regardless of Enabled. Child Stop failures are logged as critical.
+Stops the branch and all WORKING children regardless of Enabled. Non-terminal child Stop failures are logged
+as critical; terminal OOM propagates to the task boundary.
 </description>
 <param name="reason">Descriptive reason stored in OperationalStateReason.</param>
 *)
@@ -1282,6 +1405,9 @@ FOR i := 0 TO ChildCount - 1 DO
 			child.Stop(reason := TOF_Core.WideStrings.Concat255("Parent (", Name, ") stopped. Reason: ", reason));
 		END_IF			
 	__CATCH(exceptionCode)
+		// Terminal OOM bypasses component handling and propagates to the task boundary.
+		TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
 		exception := TOF_Core.ExceptionManager.GetLastException(
 			exceptionCode := exceptionCode,
 			catchPointNamespaceName := NamespaceName,

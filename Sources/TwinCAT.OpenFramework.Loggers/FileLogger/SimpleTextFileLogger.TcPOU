@@ -16,30 +16,33 @@ callers in multiple tasks, use QueuedLogger and let its owner task service this 
 wrapper with concurrent direct calls. Separate instances writing independently must use separate output files.
 Cyclic Execute is required to advance writing and cleanup. Exception logging accepts IReadOnlyException and
 reads borrowed diagnostics without transferring ownership. Implementations must not retain exception
-references beyond their task cleanup. FAILED is terminal for this instance: no automatic retry or recovery is
-provided. Continue calling Execute after failure to discard queued messages, cancel active tasks and release
-the send buffer once file operations have finished. Pending messages are not retried. The instance must remain
-alive during cleanup. Busy reports pending initialization, messages, file operations or failure cleanup; an
-idle open file alone does not make it TRUE. Busy = FALSE does not mean the file handle is closed. After Stop
-or in FAILED state, or when the per-instance message queue reaches Parameters.MAX_PENDING_LOG_MESSAGES, all
-TryLog methods return FALSE before formatting or queuing new diagnostics. Full-queue rejection preserves
-already accepted messages; the current send batch is separate from this limit. Buffered text preserves the
-optional message number and category prefix; oversized text is truncated to ERROR_MESSAGE capacity with a
-final ellipsis. TryLog methods and Execute do not propagate exceptions. Failed admission returns FALSE;
-Execute failures enter FAILED and require further cleanup calls. The terminal allocation latch is preserved
-for the task boundary. The initial instance starts automatically through Execute. Stop requests draining of
-accepted messages and best-effort file release; continue Execute until STOPPED or until FAILED cleanup
-finishes. Start resumes only STOPPED, retaining the file counter and opening the next generated file when a
-message arrives. New messages are rejected from Stop until Start. Lifecycle calls belong to the same owner
-task as Execute. STOPPED means the close attempt and buffer cleanup finished, not certified physical closure
-after a native close error; the underlying resource manager retains its best-effort policy. Embedded task
-and resource diagnostics use an owned AdsLogger directly, bypassing LogManager filters/counters and avoiding
-feedback into this logger or its QueuedLogger wrapper. maxRecordsPerFile must be positive; zero rejects
-admission and the first Execute enters FAILED before any filesystem operation. The configured timeout
-applies to directory, open, write and close requests, not to the whole logger lifecycle.
+references beyond their task cleanup. FAILED provides no automatic retry or recovery: continue calling Execute
+until cleanup finishes (discarding queued messages, cancelling active tasks and releasing the send buffer once
+file operations complete), then call RequestReset to enter STOPPED and Start to resume. Pending messages are
+not retried. The instance must remain alive during cleanup. Busy reports pending initialization, messages,
+file operations or failure cleanup; an idle open file alone does not make it TRUE. Busy = FALSE does not mean
+the file handle is closed. After Stop or in FAILED state, or when the per-instance message queue reaches
+Parameters.MAX_PENDING_LOG_MESSAGES, all TryLog methods return FALSE before formatting or queuing new
+diagnostics. Full-queue rejection preserves already accepted messages; the current send batch is separate from
+this limit. Buffered text preserves the optional message number and category prefix; oversized text is
+truncated to ERROR_MESSAGE capacity with a final ellipsis. TryLog methods, Execute and RequestReset do not
+propagate exceptions. Failed admission returns FALSE; Execute failures enter FAILED and require further
+cleanup calls. The fatal allocation latch is preserved for the task boundary. The initial instance starts
+automatically through Execute. Stop requests draining of accepted messages and best-effort file release;
+continue Execute until STOPPED or until FAILED cleanup finishes. RequestReset transitions a cleaned-up FAILED
+instance to STOPPED when the fatal allocation latch is clear. Start resumes only STOPPED, retaining the file
+counter and opening the next generated file when a message arrives. New messages are rejected from Stop (and
+after RequestReset while STOPPED) until Start. Lifecycle calls belong to the same owner task as Execute.
+STOPPED means the close attempt and buffer cleanup finished, not certified physical closure after a native
+close error; the underlying resource manager retains its best-effort policy. Embedded task and resource
+diagnostics use an owned AdsLogger directly, bypassing LogManager filters/counters and avoiding feedback into
+this logger or its QueuedLogger wrapper. maxRecordsPerFile must be positive; zero rejects admission and the
+first Execute enters FAILED before any filesystem operation. The configured timeout applies to directory,
+open, write and close requests, not to the whole logger lifecycle.
 </description>
 *)
 
+{attribute 'no_assign'}
 {attribute 'no_explicit_call' := 'do not call this function block directly'}
 FUNCTION_BLOCK SimpleTextFileLogger EXTENDS TOF_Core.Object IMPLEMENTS TOF_Core.ILogger
 VAR_STAT
@@ -71,7 +74,7 @@ VAR
 	
 	_MaxRecordsPerFile : UINT := 100;
 	
-	_Queue : ARRAY [0..Parameters.MAX_PENDING_LOG_MESSAGES - 1] OF TOF_Core.ERROR_MESSAGE;
+	_Queue : ARRAY [0..Parameters.MAX_PENDING_LOG_MESSAGES] OF TOF_Core.ERROR_MESSAGE;
 	_ReadIndex : UDINT;
 	_WriteIndex : UDINT;
 	_QueueCount : UDINT;
@@ -232,11 +235,12 @@ PROPERTY DirectoryPathType : Tc2_System.E_OpenPath]]></Declaration>
     </Property>
     <Property Name="ErrorMessage" Id="{5a7d9063-33f0-46e9-a8be-787b9c0b94fb}">
       <Declaration><![CDATA[(*!
-<summary>Borrows the retained terminal failure diagnostic.</summary>
+<summary>Borrows the retained failure diagnostic.</summary>
 <description>
-Meaningful after State becomes FAILED; cleanup preserves the original diagnostic. The reference remains
-valid while this instance lives. Treat it as read-only: ST reference assignment can otherwise mutate it.
-Read only from the logger owner task or with external synchronization; no cross-task snapshot is provided.
+Meaningful after State becomes FAILED; failure cleanup preserves the original diagnostic until RequestReset
+clears it. The reference remains valid while this instance lives. Treat it as read-only: ST reference
+assignment can otherwise mutate it. Read only from the logger owner task or with external synchronization; no
+cross-task snapshot is provided.
 </description>
 *)
 {attribute 'monitoring' := 'call'}
@@ -250,18 +254,19 @@ PROPERTY ErrorMessage : REFERENCE TO TOF_Core.ERROR_MESSAGE]]></Declaration>
     </Property>
     <Method Name="Execute" Id="{17cdfc70-e5ab-42fe-ab86-0d76e3d26166}">
       <Declaration><![CDATA[(*!
-<summary>Advances initialization, writing, requested normal stopping or cleanup after terminal failure.</summary>
+<summary>Advances initialization, writing, requested normal stopping or cleanup after failure.</summary>
 <description>
 Does not propagate exceptions. On the first failure, enters FAILED and attempts to store the diagnostic. If
 diagnostic extraction fails, stores a fixed fallback message without allocating an exception. Subsequent calls
 discard queued messages and advance cancellation without starting new writes. The send buffer is released only
 after its task and file operation have finished and the manager is no longer running. Cleanup exceptions are
 caught; cleanup remains pending for a later call without replacing the original ErrorMessage or recovering the
-logger. Fatal allocation state remains latched for the task boundary. After Stop, initialization and already
-accepted messages finish normally, including file rotation. Once all writes complete, STOPPING advances
-resource release without scheduling further messages. Only then are the manager and write task reset and the
-send buffer released before entering STOPPED. A failure during draining uses the existing FAILED path and may
-discard unwritten messages. Execute does nothing in STOPPED; Start is required to resume.
+logger. Once cleanup finishes, RequestReset can transition FAILED to STOPPED. Fatal allocation state remains
+latched for the task boundary. After Stop, initialization and already accepted messages finish normally,
+including file rotation. Once all writes complete, STOPPING advances resource release without scheduling
+further messages. Only then are the manager and write task reset and the send buffer released before entering
+STOPPED. A failure during draining uses the existing FAILED path and may discard unwritten messages. Execute
+does nothing in STOPPED; Start is required to resume.
 </description>
 *)
 METHOD Execute
@@ -684,6 +689,65 @@ _WriteBytesTask.BytesCountToWrite := TO_UDINT(_SendBuffer.Length);
 _FileContentManager.Enqueue(fileHandleTask := _WriteBytesTask);]]></ST>
       </Implementation>
     </Method>
+    <Method Name="RequestReset" Id="{5ab6a0db-e4de-465a-8a8d-d1ad0214946f}">
+      <Declaration><![CDATA[(*!
+<summary>Transitions a cleaned-up FAILED logger to STOPPED so Start can resume logging.</summary>
+<description>
+Call from the owner task. Succeeds only when State is FAILED, failure cleanup has completed (no pending
+messages, active internal file tasks or native file operations remain), and the fatal allocation latch
+(DynamicMemoryManager.HasAllocationFailed) is clear. Clears retained failure diagnostics, resets internal
+file tasks and enters STOPPED without starting automatically or retrying discarded messages. Returns FALSE
+without changing state or diagnostics in any other state, while cleanup is still pending or when the fatal
+allocation latch is set. Does not perform I/O or propagate exceptions.
+</description>
+*)
+METHOD RequestReset : BOOL]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[__TRY
+
+	IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
+		RETURN;
+	END_IF
+
+	IF _State <> SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED
+		OR_ELSE _CleanupPending
+		OR_ELSE _QueueCount > TOF_Core.UnsignedInt32.ZERO
+		OR_ELSE _CreateDirectoryIfNotExists.State.Running
+		OR_ELSE _FileContentManager.State.Running
+		OR_ELSE _WriteBytesTask.State.Running
+		OR_ELSE _WriteBytesTask.FileOperationInProgress
+	THEN
+		RETURN;
+	END_IF
+
+	IF NOT _CreateDirectoryIfNotExists.Reset()
+		OR_ELSE NOT _FileContentManager.Reset()
+		OR_ELSE NOT _WriteBytesTask.Reset()
+	THEN
+		RETURN;
+	END_IF
+
+	IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
+		RETURN;
+	END_IF
+
+	_FileContentManager.FilePath := '';
+	_FileContentManager.StopWhenNoPendingTasks := FALSE;
+	_WriteBytesTask.SourceBuffer := TOF_Core.Memory.NULL_ADDRESS;
+	_WriteBytesTask.BytesCountToWrite := TOF_Core.UnsignedInt32.ZERO;
+	_SendBuffer.Clear(releaseDynamicMemory := TRUE);
+	_RecordsPerFile := 0;
+	_ErrorMessage := "";
+	_StopRequested := TRUE;
+	_State := SIMPLE_TEXT_FILE_LOGGER_STATE.STOPPED;
+
+	RequestReset := TRUE;
+
+__CATCH
+	RequestReset := FALSE;
+__ENDTRY]]></ST>
+      </Implementation>
+    </Method>
     <Property Name="SelfSize" Id="{b9231c56-1285-4e63-ad5b-c9e11184018f}">
       <Declaration><![CDATA[(*!
 <summary>Reports the size of the concrete logger instance in bytes.</summary>
@@ -702,14 +766,15 @@ PROPERTY SelfSize : ULINT]]></Declaration>
     </Property>
     <Method Name="Start" Id="{7a4c4b20-0e3b-4d62-90a5-8d62f5053426}">
       <Declaration><![CDATA[(*!
-<summary>Resumes a normally stopped logger and permits new messages.</summary>
+<summary>Resumes a stopped logger and permits new messages.</summary>
 <description>
 Call from the owner task. Returns TRUE only from STOPPED; INITIAL already starts automatically, and
-initializing, logging, stopping or FAILED instances return FALSE without changing state. Does not perform I/O
-or propagate exceptions. Subsequent Execute calls check the directory again. The next accepted message opens
-the next generated file using the retained counter, rather than reopening the previous file. This uses the
-existing naming policy, not exclusive creation or global name uniqueness. Does not recover a FAILED instance
-or certify that an earlier best-effort close succeeded.
+initializing, logging, stopping or FAILED instances return FALSE without changing state. To recover from
+FAILED, finish cleanup through cyclic Execute and call RequestReset to enter STOPPED first. Does not perform
+I/O or propagate exceptions. Subsequent Execute calls check the directory again. The next accepted message
+opens the next generated file using the retained counter, rather than reopening the previous file. This uses
+the existing naming policy, not exclusive creation or global name uniqueness. Does not certify that an earlier
+best-effort close succeeded.
 </description>
 *)
 METHOD Start : BOOL]]></Declaration>
@@ -725,13 +790,13 @@ Start := TRUE;]]></ST>
     </Method>
     <Property Name="State" Id="{3a575e6f-bb16-4315-8c99-6e30e5beab57}">
       <Declaration><![CDATA[(*!
-<summary>Reports initialization, logging, normal stopping, stopped or terminal failure state.</summary>
+<summary>Reports initialization, logging, normal stopping, stopped or failure state.</summary>
 <description>
 After Stop, the current initialization/logging state persists while accepted messages drain; STOPPING then
 denotes final file release. STOPPED permits Start and has no pending writes or buffer cleanup, but does not
 certify physical closure after a native close error. FAILED does not recover automatically and rejects new
-diagnostics. It does not by itself certify that pending file operations have finished or buffered memory has
-been released.
+diagnostics; once cleanup finishes, RequestReset transitions to STOPPED so Start can resume. FAILED alone
+does not certify that pending file operations have finished or buffered memory has been released.
 </description>
 *)
 {attribute 'monitoring' := 'call'}

@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="TryCatchActivity" Id="{a1c6778a-1c1f-42dd-a420-c513f7979378}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -8,19 +8,33 @@ License: https://opensource.org/license/mit
 *)
 
 (*!
-<summary>Executes TryActivity and recovers via an optional CatchActivity when TryActivity raises an exception.</summary>
+<summary>Executes TryActivity and recovers via an optional CatchActivity after TryActivity stops cleanly.</summary>
 <description>
-When TryActivity throws a non-terminal exception and CatchActivity is configured, synchronous diagnostics are
-passed to CatchActivity.CaptureException before starting CatchActivity. Terminal allocation failures and
-exceptions when CatchActivity is 0 (or thrown by CatchActivity itself) propagate to the parent. Resetting
-resets both TryActivity and CatchActivity back to PASSIVE_READY and clears CurrentActivity. Catch startup
-does not automatically reset the try branch.
+Executes in three phases tracked by <c>TRY_CATCH_PHASE</c>:
+<ol>
+<li><c>RUNNING_TRY</c>: starts and advances <c>TryActivity</c>. Completion completes the composite.</li>
+<li><c>ABORTING_TRY</c>: entered when <c>TryActivity</c> raises a non-terminal exception while
+<c>CatchActivity</c> is configured. The caught diagnostic state is copied into an internal <c>ERROR</c>
+snapshot (so no cycle-scoped <c>IException</c> reference crosses task cleanup), <c>TryActivity</c> is cancelled
+once when allowed by transition rules and driven cooperatively until passive (<c>PASSIVE_CANCELLED</c>,
+<c>PASSIVE_FAILED</c>, or <c>PASSIVE_READY</c>) with <c>Busy = FALSE</c>, and only then does the composite invoke
+<c>CatchActivity.CaptureError</c> and start <c>CatchActivity</c>. While in <c>ABORTING_TRY</c>,
+<c>CurrentActivity</c> remains <c>TryActivity</c>.</li>
+<li><c>RUNNING_CATCH</c>: drives <c>CatchActivity</c> to completion or propagates any exception it raises.</li>
+</ol>
 <note type="information">
-Catch starts without waiting for asynchronous cleanup in the failed branch. Use independent resources or
-coordinate cleanup completion before catch reuses a shared resource. Earlier effects can still be present.
+Catch starts only after <c>TryActivity</c> reaches a passive non-busy state; no stopping timeout is imposed.
+Prior physical or external side effects from <c>TryActivity</c> are not rolled back automatically and remain the
+responsibility of <c>CatchActivity</c>. If stopping <c>TryActivity</c> raises an exception during
+<c>ABORTING_TRY</c>, <c>CatchActivity</c> does not start and a standard exception ("Try failed to stop")
+preserving the initial failure context propagates to the parent.
 </note>
-After the composite finishes, <c>RequestReset</c> provides the ordinary path for driving pending cancellation
-and reset work before a fresh run.
+When <c>CatchActivity</c> is 0, exceptions from <c>TryActivity</c> propagate immediately and the composite's
+failing lifecycle drains any remaining busy work in <c>TryActivity</c>. Cancelling while in <c>ABORTING_TRY</c>
+waits for <c>TryActivity</c> to stop, discards the pending error, and completes cancellation without starting
+<c>CatchActivity</c>. Suspending while in <c>ABORTING_TRY</c> waits for <c>TryActivity</c> to stop and suspends
+before starting <c>CatchActivity</c>, which then starts upon resume. Terminal allocation failures propagate at
+all task boundaries.
 </description>
 *)
 
@@ -38,11 +52,21 @@ VAR
 	_CatchActivity : ICatchActivity;
 
 	_CurrentActivity : IActivity;
+
+	{attribute 'hide'}
+	_Phase : TRY_CATCH_PHASE := TRY_CATCH_PHASE.RUNNING_TRY;
+
+	{attribute 'hide'}
+	_TryCancelRequested : BOOL;
+
+	{attribute 'hide'}
+	_PendingError : TOF_Core.ERROR;
 END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
     </Implementation>
     <Folder Name="Overriden methods" Id="{5198ec74-8b1a-4d40-bf51-2490efda6192}" />
+    <Folder Name="Service methods" Id="{7e4f8c12-3b54-4c6a-9d18-2f7b1a4e0c91}" />
     <Property Name="CatchActivity" Id="{d45db91b-6e3c-4d25-88ad-eccd861a1235}">
       <Declaration><![CDATA[(*!
 <summary>Returns the optional recovery activity executed when TryActivity raises an exception.</summary>
@@ -119,6 +143,10 @@ END_IF]]></ST>
     <Property Name="CurrentActivity" Id="{882195bd-d9d1-4458-ab34-d7d9d29e51f1}">
       <Declaration><![CDATA[(*!
 <summary>Returns the currently active branch (TryActivity or CatchActivity), or 0 when idle.</summary>
+<description>
+Remains <c>TryActivity</c> during <c>ABORTING_TRY</c> while stopping work completes, switches to
+<c>CatchActivity</c> when entering <c>RUNNING_CATCH</c>, and is cleared on reset.
+</description>
 *)
 {attribute 'monitoring' := 'call'}
 PROPERTY FINAL CurrentActivity : IActivity]]></Declaration>
@@ -178,7 +206,12 @@ PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
     </Property>
     <Method Name="OnResetting" Id="{5b92043f-7a56-4812-8b93-2f93c74a1504}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(*!
-<summary>Resets TryActivity and CatchActivity back to PASSIVE_READY and clears CurrentActivity.</summary>
+<summary>Resets TryActivity and CatchActivity to PASSIVE_READY and clears phase, pending error, and CurrentActivity.</summary>
+<description>
+Drives any active or stopped child branches back to <c>PASSIVE_READY</c>, clears stored phase and stop-cancel
+state as well as any retained <c>ERROR</c> snapshot, resets the phase to <c>RUNNING_TRY</c>, and clears
+<c>CurrentActivity</c>.
+</description>
 <param name="startResetting">TRUE on the initial call from RequestReset.</param>
 *)
 METHOD PROTECTED OnResetting : ACTIVITY_RESETTING_STATE
@@ -200,13 +233,22 @@ IF _CatchActivity <> 0 AND_THEN _CatchActivity.State <> WORKFLOW_ELEMENT_STATE.P
 	END_IF
 END_IF
 
+clearPendingState();
 _CurrentActivity := 0;
 OnResetting := ACTIVITY_RESETTING_STATE.WORK_RESET;]]></ST>
       </Implementation>
     </Method>
     <Method Name="OnRunning" Id="{ca2f10c4-f86d-4e87-bfe8-d64bbb3b6bc6}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(*!
-<summary>Runs TryActivity and transitions to CatchActivity if TryActivity raises a non-terminal exception.</summary>
+<summary>Executes TryActivity, waits for it to stop after an exception, and then runs CatchActivity.</summary>
+<description>
+In <c>RUNNING_TRY</c>, starts or executes <c>TryActivity</c>. If it raises a non-terminal exception and
+<c>CatchActivity</c> is configured, snapshots the failure into <c>ERROR</c>, transitions to
+<c>ABORTING_TRY</c> without calling <c>CatchActivity</c>, and drives <c>TryActivity</c> to a passive
+non-busy state before calling <c>CatchActivity.CaptureError</c> and starting <c>RUNNING_CATCH</c>. Exceptions
+during <c>ABORTING_TRY</c>, terminal allocation failures, and exceptions when <c>CatchActivity</c> is 0 or
+within <c>RUNNING_CATCH</c> propagate to the parent.
+</description>
 <param name="startRunning">TRUE on the initial call of a fresh start.</param>
 <param name="startResuming">TRUE on the initial call when resuming from suspension.</param>
 <param name="haltReason">Receives the active child's HaltReason when halted.</param>
@@ -220,9 +262,9 @@ VAR_OUTPUT
 	haltReason : WSTRING(255);
 END_VAR
 VAR
-
 	exceptionCode : __SYSTEM.ExceptionCode;
-	exception : TOF_Core.IException;
+	stopExceptionCode : __SYSTEM.ExceptionCode;
+	tryStopped : BOOL;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF _TryActivity = 0 THEN
@@ -236,83 +278,91 @@ END_VAR]]></Declaration>
 END_IF
 
 IF startRunning OR_ELSE (startResuming AND_THEN _CurrentActivity = 0) THEN
+	clearPendingState();
 	_CurrentActivity := _TryActivity;
 END_IF
 
-IF _CurrentActivity = _TryActivity THEN
-	__TRY
-		IF startRunning OR_ELSE startResuming THEN
-			_CurrentActivity.RequestStart();
-		ELSE
-			_CurrentActivity.Execute();
-		END_IF
+CASE _Phase OF
+	TRY_CATCH_PHASE.RUNNING_TRY:
+		__TRY
+			OnRunning := runActiveBranch(
+				startBranch := startRunning OR_ELSE startResuming,
+				haltReason => haltReason
+			);
+		__CATCH(exceptionCode)
+			TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 
-		OnRunning := MapChildRunningState(childState := _CurrentActivity.State);
+			IF _CatchActivity = 0 THEN
+				TOF_Core.ExceptionManager.ReThrowLastException(
+					exceptionCode := exceptionCode,
+					catchPointNamespaceName := NamespaceName,
+					catchPointPOUName := __POUNAME(),
+					catchPointPosition := __POSITION()
+				);
+			END_IF
 
-		IF OnRunning = ACTIVITY_RUNNING_STATE.WORK_HALTED THEN
-			haltReason := _CurrentActivity.HaltReason;
-		END_IF
-	__CATCH(exceptionCode)
-		TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
-
-		IF _CatchActivity = 0 THEN
-			TOF_Core.ExceptionManager.ReThrowLastException(
+			capturePendingError(
 				exceptionCode := exceptionCode,
-				catchPointNamespaceName := NamespaceName,
 				catchPointPOUName := __POUNAME(),
 				catchPointPosition := __POSITION()
 			);
-		END_IF
 
-		exception := TOF_Core.ExceptionManager.GetLastException(
-			exceptionCode := exceptionCode,
-			catchPointNamespaceName := NamespaceName,
-			catchPointPOUName := __POUNAME(),
-			catchPointPosition := __POSITION()
-		);
+			_Phase := TRY_CATCH_PHASE.ABORTING_TRY;
+			_TryCancelRequested := FALSE;
+			_CurrentActivity := _TryActivity;
 
-		// Keep the native wrapper stable while CaptureException may handle another exception.
+			__TRY
+				tryStopped := stepAbortingTry(allowExecute := FALSE);
+			__CATCH(stopExceptionCode)
+				throwTryStopFailure(
+					stopExceptionCode := stopExceptionCode,
+					catchPointPOUName := __POUNAME(),
+					catchPointPosition := __POSITION()
+				);
+			__ENDTRY
 
-		IF NOT exception.IsDynamicInstance THEN
-			__QUERYINTERFACE(exception.Clone(), exception);
-		END_IF
-
-		__TRY
-			_CatchActivity.CaptureException(exception := exception);
-		__CATCH
-			TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
-			TOF_Core.ExceptionManager.Throw(exception := exception);
+			IF tryStopped THEN
+				OnRunning := startCatchBranch(haltReason => haltReason);
+			ELSE
+				OnRunning := ACTIVITY_RUNNING_STATE.WORK_IN_PROGRESS;
+			END_IF
 		__ENDTRY
 
-		TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+	TRY_CATCH_PHASE.ABORTING_TRY:
+		__TRY
+			tryStopped := stepAbortingTry(allowExecute := TRUE);
+		__CATCH(stopExceptionCode)
+			throwTryStopFailure(
+				stopExceptionCode := stopExceptionCode,
+				catchPointPOUName := __POUNAME(),
+				catchPointPosition := __POSITION()
+			);
+		__ENDTRY
 
-		_CurrentActivity := _CatchActivity;
-		_CurrentActivity.RequestStart();
-
-		OnRunning := MapChildRunningState(childState := _CurrentActivity.State);
-
-		IF OnRunning = ACTIVITY_RUNNING_STATE.WORK_HALTED THEN
-			haltReason := _CurrentActivity.HaltReason;
+		IF tryStopped THEN
+			OnRunning := startCatchBranch(haltReason => haltReason);
+		ELSE
+			OnRunning := ACTIVITY_RUNNING_STATE.WORK_IN_PROGRESS;
 		END_IF
-	__ENDTRY
-ELSIF _CurrentActivity <> 0 AND_THEN _CatchActivity <> 0 AND_THEN _CurrentActivity.SelfAddress = _CatchActivity.SelfAddress THEN
-	IF startResuming THEN
-		_CurrentActivity.RequestStart();
-	ELSE
-		_CurrentActivity.Execute();
-	END_IF
 
-	OnRunning := MapChildRunningState(childState := _CurrentActivity.State);
-
-	IF OnRunning = ACTIVITY_RUNNING_STATE.WORK_HALTED THEN
-		haltReason := _CurrentActivity.HaltReason;
-	END_IF
-END_IF]]></ST>
+	TRY_CATCH_PHASE.RUNNING_CATCH:
+		OnRunning := runActiveBranch(
+			startBranch := startResuming,
+			haltReason => haltReason
+		);
+END_CASE]]></ST>
       </Implementation>
     </Method>
     <Method Name="OnStopping" Id="{3ff4c539-5cf6-4ae8-9712-0a7f4b6fdb99}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(*!
-<summary>Stops the currently active try or catch branch on cancel or suspend.</summary>
+<summary>Stops the active phase safely across RUNNING_TRY, ABORTING_TRY, and RUNNING_CATCH.</summary>
+<description>
+In <c>RUNNING_TRY</c> and <c>RUNNING_CATCH</c>, delegates cancellation or suspension to the active branch.
+In <c>ABORTING_TRY</c>, drives <c>TryActivity</c> until stopped without starting <c>CatchActivity</c>:
+cancelling discards the pending error, clears <c>CurrentActivity</c>, and completes stopping; suspending
+completes once <c>TryActivity</c> is passive so <c>CatchActivity</c> starts only after resume. Exceptions
+during <c>ABORTING_TRY</c> propagate as "Try failed to stop" with initial diagnostic context.
+</description>
 <param name="startCancelling">TRUE on the initial call from RequestCancel.</param>
 <param name="startSuspending">TRUE on the initial call from RequestSuspend.</param>
 <param name="haltReason">Receives the active branch's HaltReason if it halts while stopping.</param>
@@ -324,21 +374,318 @@ VAR_INPUT
 END_VAR
 VAR_OUTPUT
 	haltReason : WSTRING(255);
+END_VAR
+VAR
+	stopExceptionCode : __SYSTEM.ExceptionCode;
+	tryStopped : BOOL;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF _CurrentActivity = 0 THEN
+	clearPendingState();
 	OnStopping := ACTIVITY_STOPPING_STATE.WORK_STOPPED;
 	RETURN;
 END_IF
 
-IF NOT _CurrentActivity.Busy THEN
+IF _Phase = TRY_CATCH_PHASE.ABORTING_TRY THEN
+	__TRY
+		tryStopped := stepAbortingTry(allowExecute := TRUE);
+	__CATCH(stopExceptionCode)
+		throwTryStopFailure(
+			stopExceptionCode := stopExceptionCode,
+			catchPointPOUName := __POUNAME(),
+			catchPointPosition := __POSITION()
+		);
+	__ENDTRY
+
+	IF NOT tryStopped THEN
+		OnStopping := ACTIVITY_STOPPING_STATE.WORK_IN_PROGRESS;
+		RETURN;
+	END_IF
+
+	IF State = WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING THEN
+		clearPendingState();
+		_CurrentActivity := 0;
+	ELSE
+		_TryCancelRequested := FALSE;
+	END_IF
+
+	OnStopping := ACTIVITY_STOPPING_STATE.WORK_STOPPED;
+	RETURN;
+END_IF
+
+OnStopping := stopActiveBranch(
+	startCancelling := startCancelling,
+	startSuspending := startSuspending,
+	haltReason => haltReason
+);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="capturePendingError" Id="{b14d28b6-1c1c-4a34-8d19-28b929d9a4c1}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Snapshots the last caught exception into _PendingError so no transient reference outlives task cleanup.
+
+exceptionCode — System exception code caught from TryActivity.
+catchPointPOUName — POU name where the exception was caught.
+catchPointPosition — Source position where the exception was caught.
+*)
+METHOD PRIVATE capturePendingError
+VAR_INPUT
+	exceptionCode : __SYSTEM.ExceptionCode;
+	catchPointPOUName : STRING(255);
+	catchPointPosition : STRING(255);
+END_VAR
+VAR
+	exception : TOF_Core.IException;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_PendingError.Clear();
+
+__TRY
+	exception := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := catchPointPOUName,
+		catchPointPosition := catchPointPosition
+	);
+
+	IF exception <> 0 THEN
+		TOF_Core.ExceptionManager.CopyToError(
+			exception := exception,
+			targetError := _PendingError,
+			severity := TOF_Core.ERROR_SEVERITY.ERROR
+		);
+	END_IF
+__CATCH
+	_PendingError.Clear();
+__ENDTRY
+
+TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
+IF NOT _PendingError.HasError THEN
+	_PendingError.SetMessage(message := "Try branch failed");
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="checkAbortingTryState" Id="{d92f907a-63d1-4a2b-8284-30f4c09ad4c2}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Checks whether TryActivity has stopped cleanly or become stuck in an unexpected passive non-cancellable state.
+*)
+METHOD PRIVATE checkAbortingTryState : BOOL]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF isTryBranchStopped() THEN
+	checkAbortingTryState := TRUE;
+	RETURN;
+END_IF
+
+IF NOT _TryActivity.Busy
+	AND_THEN (
+		_TryCancelRequested
+		OR_ELSE NOT Workflows.ValidateTransition(
+			currentState := _TryActivity.State,
+			newState := WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING
+		)
+	)
+THEN
+	WorkflowExceptions.ThrowInvalidNestedWorkflowState(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		nestedActivityState := _TryActivity.State
+	);
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="clearPendingState" Id="{2f5f72e1-4c9f-4e64-9e7c-414b7ec3d101}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Resets pending error, stop-cancel request tracking, and execution phase to initial RUNNING_TRY defaults.
+*)
+METHOD PRIVATE clearPendingState]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_PendingError.Clear();
+_TryCancelRequested := FALSE;
+_Phase := TRY_CATCH_PHASE.RUNNING_TRY;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="isTryBranchStopped" Id="{6440c6a5-61b4-40f9-9431-8b25bc020e71}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Returns TRUE once TryActivity is non-busy in a stopped passive state compatible with starting CatchActivity.
+*)
+METHOD PRIVATE isTryBranchStopped : BOOL]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _TryActivity.Busy THEN
+	RETURN;
+END_IF
+
+CASE _TryActivity.State OF
+	WORKFLOW_ELEMENT_STATE.PASSIVE_CANCELLED,
+	WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED,
+	WORKFLOW_ELEMENT_STATE.PASSIVE_READY:
+		isTryBranchStopped := TRUE;
+END_CASE]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="runActiveBranch" Id="{9083a615-5a32-454b-9e08-79e544bc7803}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Starts or advances _CurrentActivity during RUNNING_TRY or RUNNING_CATCH and maps its execution state.
+
+startBranch — TRUE to call RequestStart; FALSE to call Execute.
+haltReason — Receives _CurrentActivity.HaltReason when the branch halts.
+*)
+METHOD PRIVATE runActiveBranch : ACTIVITY_RUNNING_STATE
+VAR_INPUT
+	startBranch : BOOL;
+END_VAR
+VAR_OUTPUT
+	haltReason : WSTRING(255);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF startBranch THEN
+	_CurrentActivity.RequestStart();
+ELSE
+	_CurrentActivity.Execute();
+END_IF
+
+runActiveBranch := MapChildRunningState(childState := _CurrentActivity.State);
+
+IF runActiveBranch = ACTIVITY_RUNNING_STATE.WORK_HALTED THEN
+	haltReason := _CurrentActivity.HaltReason;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="startCatchBranch" Id="{a4e2632b-2cb8-42c2-9ea3-41fb9be71e94}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Transfers the snapshotted Try error to CatchActivity, switches phase to RUNNING_CATCH, and starts CatchActivity.
+
+haltReason — Receives CatchActivity.HaltReason if CatchActivity halts during RequestStart.
+*)
+METHOD PRIVATE startCatchBranch : ACTIVITY_RUNNING_STATE
+VAR_OUTPUT
+	haltReason : WSTRING(255);
+END_VAR
+VAR
+	capturedError : TOF_Core.ERROR;
+	captureExceptionCode : __SYSTEM.ExceptionCode;
+	captureException : TOF_Core.IException;
+	generalException : TOF_Core.IGeneralException;
+	combinedMessage : TOF_Core.ERROR_MESSAGE;
+	initialMessage : TOF_Core.ERROR_MESSAGE;
+	captureErrorCode : UDINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[capturedError := _PendingError;
+clearPendingState();
+
+__TRY
+	_CatchActivity.CaptureError(error := capturedError);
+__CATCH(captureExceptionCode)
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
+	combinedMessage := "CatchActivity.CaptureError failed";
+
+	__TRY
+		captureException := TOF_Core.ExceptionManager.GetLastException(
+			exceptionCode := captureExceptionCode,
+			catchPointNamespaceName := NamespaceName,
+			catchPointPOUName := __POUNAME(),
+			catchPointPosition := __POSITION()
+		);
+	__CATCH
+		captureException := 0;
+	__ENDTRY
+
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
+	IF capturedError.HasError THEN
+		initialMessage := capturedError.TopMessage;
+		TOF_Core.WideStrings.TryAppendFit(targetString := combinedMessage, sourceString := "; initial error: ");
+		TOF_Core.WideStrings.TryAppendFit(targetString := combinedMessage, sourceString := initialMessage);
+	END_IF
+
+	IF captureException <> 0 AND_THEN __QUERYINTERFACE(captureException, generalException) THEN
+		captureErrorCode := generalException.ErrorCode;
+	END_IF
+
+	TOF_Core.Exceptions.ThrowStandard(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := combinedMessage,
+		errorCode := captureErrorCode,
+		innerException := captureException
+	);
+__ENDTRY
+
+TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
+_Phase := TRY_CATCH_PHASE.RUNNING_CATCH;
+_CurrentActivity := _CatchActivity;
+_CurrentActivity.RequestStart();
+
+startCatchBranch := MapChildRunningState(childState := _CurrentActivity.State);
+
+IF startCatchBranch = ACTIVITY_RUNNING_STATE.WORK_HALTED THEN
+	haltReason := _CurrentActivity.HaltReason;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="stepAbortingTry" Id="{3f6f7d90-2b08-4f63-9cf4-59e0e32fb9f1}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Performs one cooperative stop step on TryActivity during ABORTING_TRY and returns TRUE when stopped cleanly.
+
+allowExecute — FALSE on the initial exception-catch cycle to avoid executing TryActivity twice in one cycle.
+*)
+METHOD PRIVATE stepAbortingTry : BOOL
+VAR_INPUT
+	allowExecute : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF checkAbortingTryState() THEN
+	stepAbortingTry := TRUE;
+	RETURN;
+END_IF
+
+IF NOT _TryCancelRequested
+	AND_THEN Workflows.ValidateTransition(
+		currentState := _TryActivity.State,
+		newState := WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING
+	)
+THEN
+	_TryCancelRequested := TRUE;
+	_TryActivity.RequestCancel(reason := "Try branch failed");
+ELSIF allowExecute AND_THEN _TryActivity.Busy THEN
+	_TryActivity.Execute();
+END_IF
+
+stepAbortingTry := checkAbortingTryState();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="stopActiveBranch" Id="{d7a645a9-9439-4c88-8b2f-b653c3d8a0d2}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Stops _CurrentActivity during RUNNING_TRY or RUNNING_CATCH and maps the resulting child state.
+
+startCancelling — TRUE on the initial cancel call.
+startSuspending — TRUE on the initial suspend call.
+haltReason — Receives _CurrentActivity.HaltReason if the branch halts while stopping.
+*)
+METHOD PRIVATE stopActiveBranch : ACTIVITY_STOPPING_STATE
+VAR_INPUT
+	startCancelling : BOOL;
+	startSuspending : BOOL;
+END_VAR
+VAR_OUTPUT
+	haltReason : WSTRING(255);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF NOT _CurrentActivity.Busy THEN
 	IF startCancelling AND_THEN _CurrentActivity.State = WORKFLOW_ELEMENT_STATE.PASSIVE_SUSPENDED THEN
 		_CurrentActivity.RequestCancel(reason := _CancelReason);
 	END_IF
 
-	OnStopping := MapChildStoppingState(childState := _CurrentActivity.State);
+	stopActiveBranch := MapChildStoppingState(childState := _CurrentActivity.State);
 
-	IF OnStopping = ACTIVITY_STOPPING_STATE.WORK_HALTED THEN
+	IF stopActiveBranch = ACTIVITY_STOPPING_STATE.WORK_HALTED THEN
 		haltReason := _CurrentActivity.HaltReason;
 	END_IF
 
@@ -353,11 +700,74 @@ ELSE
 	_CurrentActivity.Execute();
 END_IF
 
-OnStopping := MapChildStoppingState(childState := _CurrentActivity.State);
+stopActiveBranch := MapChildStoppingState(childState := _CurrentActivity.State);
 
-IF OnStopping = ACTIVITY_STOPPING_STATE.WORK_HALTED THEN
+IF stopActiveBranch = ACTIVITY_STOPPING_STATE.WORK_HALTED THEN
 	haltReason := _CurrentActivity.HaltReason;
 END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="throwTryStopFailure" Id="{4d12a7e8-73fb-4425-a9e0-9f469a4a12b1}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Clears the pending error and throws "Try failed to stop" while preserving initial and stop failure context.
+
+stopExceptionCode — System exception code raised while stopping TryActivity.
+catchPointPOUName — POU name where the stop failure was caught.
+catchPointPosition — Source position where the stop failure was caught.
+*)
+METHOD PRIVATE throwTryStopFailure
+VAR_INPUT
+	stopExceptionCode : __SYSTEM.ExceptionCode;
+	catchPointPOUName : STRING(255);
+	catchPointPosition : STRING(255);
+END_VAR
+VAR
+	stopException : TOF_Core.IException;
+	generalException : TOF_Core.IGeneralException;
+	combinedMessage : TOF_Core.ERROR_MESSAGE;
+	initialMessage : TOF_Core.ERROR_MESSAGE;
+	stopErrorCode : UDINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[combinedMessage := "Try failed to stop";
+
+IF _PendingError.HasError THEN
+	initialMessage := _PendingError.TopMessage;
+	TOF_Core.WideStrings.TryAppendFit(targetString := combinedMessage, sourceString := "; initial error: ");
+	TOF_Core.WideStrings.TryAppendFit(targetString := combinedMessage, sourceString := initialMessage);
+END_IF
+
+clearPendingState();
+_CurrentActivity := 0;
+
+TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
+__TRY
+	stopException := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := stopExceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := catchPointPOUName,
+		catchPointPosition := catchPointPosition
+	);
+__CATCH
+	stopException := 0;
+__ENDTRY
+
+TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
+IF stopException <> 0 AND_THEN __QUERYINTERFACE(stopException, generalException) THEN
+	stopErrorCode := generalException.ErrorCode;
+END_IF
+
+TOF_Core.Exceptions.ThrowStandard(
+	sourceNamespaceName := NamespaceName,
+	sourceClassName := ClassName,
+	sourcePOUName := catchPointPOUName,
+	sourcePosition := catchPointPosition,
+	message := combinedMessage,
+	errorCode := stopErrorCode,
+	innerException := stopException
+);]]></ST>
       </Implementation>
     </Method>
     <Property Name="SelfSize" Id="{e3dcfcd8-e5b6-434c-b73b-40d8ae840636}">

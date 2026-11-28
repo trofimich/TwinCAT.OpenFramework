@@ -9,10 +9,10 @@ workflow drive that task. Keep that task alive and give the activity exclusive c
 of its lifecycle during the run. For fixed per-scan control with a few local states,
 keep the logic in the owning PLC task or automation component.
 
-A catch activity copies an error and may run recovery. It does not undo earlier
-physical writes, task effects, or callback changes. Design the recovery step around
-the effects that may already have occurred. The owning task still advances execution
-and provides the task-boundary exception cleanup.
+A catch activity receives a copied `ERROR` snapshot via `CaptureError` and may run recovery only after the failing
+`TryActivity` stops into a passive non-busy state (`ABORTING_TRY`). It does not impose a stopping timeout and does
+not undo earlier physical writes, task effects, or callback changes. Design the recovery step around the effects that
+may already have occurred. The owning task still advances execution and provides the task-boundary exception cleanup.
 
 This example creates a sequence containing one delay step. The sequence controls the
 order in which its child steps run, and the `Workflow` owns and frees the memory of both
