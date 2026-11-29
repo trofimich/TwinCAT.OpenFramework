@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="AutomationComponentTestFixture" Id="{629a491a-087b-44d3-9b6d-780820810907}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -220,6 +220,9 @@ END_VAR]]></Declaration>
 
 	AUTOMATION_COMPONENT_TEST_SCENARIO.DISABLED_CHILD_STOP_RESET_AND_HMI_COMMAND_CONSUMPTION:
 		testDisabledChildStopResetAndHmiCommandConsumption(assertions := assertions);
+
+	AUTOMATION_COMPONENT_TEST_SCENARIO.NUMBERED_HMI_COMMAND_ACKNOWLEDGEMENT:
+		testNumberedHmiCommandAcknowledgement(assertions := assertions);
 
 	AUTOMATION_COMPONENT_TEST_SCENARIO.ORDINARY_EXCEPTION_POLICY_CONTROLS:
 		testOrdinaryExceptionPolicyControls(assertions := assertions);
@@ -1462,6 +1465,19 @@ END_VAR]]></Declaration>
         <ST><![CDATA[_ResetPolicyLeaf.Initialize();
 _ResetPolicyLeaf.ExceptionHandlingPolicy := TOF_Core.ExceptionHandlingPolicies.SetErrorAndContinue;
 _ResetPolicyLeaf.Stop(reason := "Policy test stop");
+_ResetPolicyLeaf.RefreshOperationalStateReason(reason := "Operator stop confirmed");
+_ResetPolicyLeaf.ExecuteWithStoppedHookFailure();
+
+assertions.ThatBool(
+	actual := NOT _ResetPolicyLeaf.HasError
+		AND_THEN _ResetPolicyLeaf.OperationalState = TOF_Automation.OPERATIONAL_STATE.STOPPED,
+	message := "A stopped-hook exception must leave a clean STOPPED leaf without a stored error"
+).IsTrue();
+assertions.ThatWideString(
+	actual := _ResetPolicyLeaf.OperationalStateReason,
+	message := "A same-state reason update must be visible after a stopped-hook exception"
+).ToBe(expected := "Operator stop confirmed");
+
 _ResetPolicyLeaf.ThrowOnReset := TRUE;
 _ResetPolicyLeaf.Reset();
 assertions.ThatDInt(
@@ -1473,6 +1489,19 @@ assertions.ThatBool(
 		AND_THEN _ResetPolicyLeaf.Error.Severity = TOF_Core.ERROR_SEVERITY.CRITICAL,
 	message := "Failed leaf OnReset must record a critical error"
 ).IsTrue();
+_ResetPolicyLeaf.ExecuteWithStoppedHookFailure();
+assertions.ThatInt(
+	actual := _ResetPolicyLeaf.StopCount,
+	message := "Both injected failures must enter OnStopped"
+).ToBe(expected := 2);
+assertions.ThatWideString(
+	actual := _ResetPolicyLeaf.OperationalStateReason,
+	message := "A failed Reset must retain the reason for being stopped"
+).ToBe(expected := "Operator stop confirmed");
+assertions.ThatWideString(
+	actual := _ResetPolicyLeaf.Error.TopMessage,
+	message := "A later stopped-hook exception must leave the reset diagnostic intact"
+).ToBe(expected := "Injected OnReset failure.");
 
 _BeforeResetPolicyBranch.Initialize();
 _BeforeResetPolicyBranch.ExceptionHandlingPolicy := TOF_Core.ExceptionHandlingPolicies.SetErrorAndContinue;
@@ -1507,6 +1536,10 @@ assertions.ThatBool(
 		AND_THEN _AfterResetPolicyBranch.Error.Severity = TOF_Core.ERROR_SEVERITY.CRITICAL,
 	message := "Failed OnAfterChildrenReset must record a critical error"
 ).IsTrue();
+assertions.ThatWideString(
+	actual := _AfterResetPolicyBranch.OperationalStateReason,
+	message := "A failed branch Reset must retain the reason for being stopped"
+).ToBe(expected := "Policy test stop");
 
 _RecoverPolicyLeaf.Initialize();
 _RecoverPolicyLeaf.ExceptionHandlingPolicy := TOF_Core.ExceptionHandlingPolicies.SetErrorAndContinue;
@@ -1748,6 +1781,88 @@ assertions.ThatInt(
 	actual := _CmdHmiController.Child.EnableCount,
 	message := "Consumed HMI Enable command must not repeat on subsequent cycles"
 ).ToBe(expected := 1);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="testNumberedHmiCommandAcknowledgement" Id="{ecbc1277-dbb8-4bb7-b1ec-ed30de7e5930}">
+      <Declaration><![CDATA[(* Checks publication and acknowledgement of a numbered command that throws. *)
+METHOD PRIVATE testNumberedHmiCommandAcknowledgement
+VAR_INPUT
+	assertions : REFERENCE TO TOF_Testing.Assertions;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_CmdHmiController.ConfigurePlugins(plugins := _CmdHmiPlugins);
+assertions.ThatBool(
+	actual := _CmdHmiController.Initialize(),
+	message := "The HMI test controller must initialize"
+).IsTrue();
+_CmdHmiController.Disable();
+_CmdHmiController.Child.ThrowOnEnable := TRUE;
+_CmdHmiPlugin.RequestedCommand.Enable := TRUE;
+_CmdHmiController.Execute();
+
+assertions.ThatBool(
+	actual := _CmdHmiPlugin.AckId = UDINT#0 AND_THEN _CmdHmiController.Child.EnableCount = 0,
+	message := "Writing payload before publishing the request ID must not dispatch Enable"
+).IsTrue();
+
+_CmdHmiPlugin.RequestId := UDINT#11;
+_CmdHmiController.Execute();
+
+assertions.ThatInt(
+	actual := _CmdHmiController.Child.EnableCount,
+	message := "The first numbered command must enter the failing Enable hook exactly once"
+).ToBe(expected := 1);
+assertions.ThatBool(
+	actual := _CmdHmiPlugin.AckId = UDINT#11,
+	message := "A numbered command must be acknowledged after an ordinary exception"
+).IsTrue();
+assertions.ThatBool(
+	actual := NOT _CmdHmiController.Enabled AND_THEN _CmdHmiController.HasError,
+	message := "Failed Enable must be rolled back and reported by controller cycle service"
+).IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="RunNextNumberedHmiCommand" Id="{c7f85177-76f5-4bcf-93f2-ace91330503e}">
+      <Declaration><![CDATA[(* Confirms that a new ID is dispatched on the PLC cycle after a failed command. *)
+METHOD RunNextNumberedHmiCommand
+VAR_INPUT
+	assertions : REFERENCE TO TOF_Testing.Assertions;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_CmdHmiController.Child.ThrowOnEnable := FALSE;
+_CmdHmiPlugin.RequestId := UDINT#12;
+_CmdHmiController.Execute();
+
+assertions.ThatBool(
+	actual := _CmdHmiPlugin.AckId = UDINT#12 AND_THEN _CmdHmiController.Enabled,
+	message := "A new numbered Enable must succeed and be acknowledged on the next cycle"
+).IsTrue();
+assertions.ThatInt(
+	actual := _CmdHmiController.Child.EnableCount,
+	message := "The second numbered command must enter Enable once"
+).ToBe(expected := 2);
+
+// Re-arm the component so it would accept a duplicate if the HMI dispatched it.
+_CmdHmiController.Disable();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="VerifyNumberedHmiCommandStaysAcknowledged" Id="{61a17818-0e5e-4702-8d49-6aa2202cdb4b}">
+      <Declaration><![CDATA[(* Leaves the acknowledged ID published and checks that no command is repeated. *)
+METHOD VerifyNumberedHmiCommandStaysAcknowledged
+VAR_INPUT
+	assertions : REFERENCE TO TOF_Testing.Assertions;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_CmdHmiController.Execute();
+
+assertions.ThatBool(
+	actual := _CmdHmiPlugin.AckId = UDINT#12 AND_THEN NOT _CmdHmiController.Enabled,
+	message := "The acknowledgement must survive and a published ID must not enable the component again"
+).IsTrue();
+assertions.ThatInt(
+	actual := _CmdHmiController.Child.EnableCount,
+	message := "A published ID equal to AckId must not enter Enable again"
+).ToBe(expected := 2);]]></ST>
       </Implementation>
     </Method>
     <Method Name="AdvanceInitializationTimeout" Id="{ede64760-260a-40c3-b31e-921bc93c684e}">

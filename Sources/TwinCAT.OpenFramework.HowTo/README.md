@@ -22,6 +22,8 @@ to the request bit in Watch. The program clears the bit itself. Avoid forcing it
 | [BorrowedListExample](Collections/BorrowedListExample.TcPOU) | Change `_SourceValue` from 42 to 7. | `_Value` becomes 7 on the next scan. The list still contains the same entry, which refers to the program variable. |
 | [ExceptionSnapshotExample](Exceptions/ExceptionSnapshotExample.TcPOU) | Set `_RunRequested`. | `_Error.TopMessage` contains “Example operation failed” and remains available after the scan that caught the exception. |
 | [JsonConfigurationExample](JSON/JsonConfigurationExample.TcPOU) | Set `_InputValue` to 7 and set `_RunRequested`. | On `_Succeeded`, the JSON in `_Document` has a numeric field named `value` equal to 7, and `_OutputValue` is 7. On failure inspect `_Error.TopMessage`. |
+| [StaticWorkflowExample](Workflow/StaticWorkflowExample.TcPOU) | Set `_StartRequested`. After `_Counter` reaches 1, set `_ResetRequested`, wait for 0 and start again. | The program builds the graph during initialization. Each run waits for one second, then writes 1. If the build fails, inspect `_BuildError.TopMessage`. |
+| [SimpleTaskExample](Tasks/SimpleTaskExample.TcPOU) | Set _StartRequested, then change _Source and request another run. | _Completed and _Succeeded become TRUE. _Result contains the submitted value. [CopyValueTask](Tasks/CopyValueTask.TcPOU) implements only OnRunning for its lifecycle. |
 | [CyclicTimerTaskExample](Tasks/CyclicTimerTaskExample.TcPOU) | Set `_StartRequested` and wait for `_Completed`. Repeat with `_Interval = T#30S` and set `_CancelRequested` while running. | On expiry `_WorkDone` is TRUE. After cancellation `_Completed` is TRUE, `_WorkDone` is FALSE and `_StopMessage` explains why. |
 | [SequentialTaskQueueExample](Tasks/SequentialTaskQueueExample.TcPOU) | Set `_StartRequested`. Watch `_FirstTimer.State.Value`, `_SecondTimer.State.Value` and `_Queue.PendingTaskCount`. Repeat after `_Completed`. | The first timer runs for 3 s while the second stays `READY`. The second then runs for 6 s. The pending count drops from 2 to 1 to 0. When `_Completed` is TRUE, expect `_WorkDone = TRUE`. |
 | [CheckDirectoryExample](FileSystem/CheckDirectoryExample.TcPOU) | Set `_DirectoryPath` to an existing directory on the PLC target and set `_CheckRequested`. Then repeat with the path of an existing regular file. | When both `_Completed` and `_Succeeded` are TRUE, `_DirectoryExists` is TRUE for the directory and FALSE for the file. If the check fails, read `_StopMessage`. |
@@ -42,6 +44,9 @@ the queue. If the batch fails, inspect `_StopMessage` after `_Completed` becomes
 
 The timer and file examples start a new operation only while idle. Each calls Execute on the running
 task once per scan until it stops. In TextFileExample the manager drives its child and closes the file.
+Set _CancelRequested while the file manager is running. Observe _CancelAccepted, then wait for _Completed.
+Compare _OriginalStopMessage and _StopMessage. If the run was already stopping, _CancelRefusal explains
+why the original result remains in effect. Use a PLC trace to observe operations that finish between Watch updates.
 For online change and independent verification of closure see [FileSystem online change](../../Guides/FileSystemOnlineChange.md).
 
 ## Write and organize tests

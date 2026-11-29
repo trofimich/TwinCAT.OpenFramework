@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="Task" Id="{4f3cf4ac-1772-4e42-a725-ba88b4bb1e14}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -8,17 +8,17 @@ License: https://opensource.org/license/mit
 *)
 
 (*!
-<summary>Runs a reusable cooperative operation through acquisition, processing, stopping and release.</summary>
+<summary>Runs a reusable cooperative operation through processing and stopping.</summary>
 <description>
 One owner drives the task through Start, cyclic Execute and Reset; no worker thread or PLC scheduler task is
 created. Keep callbacks short and avoid concurrent or recursive Execute.
-<h2>Stopping and resource release</h2>
-The task borrows its resource manager. Keep it alive and stable during the run. Every stop reason goes
-through <c>OnStopping</c> before resource release. Normal work completion advances stopping in the same
-<c>Execute</c> call without waiting or repeating work. Callbacks must not drive the task recursively.
+<h2>Processing and stopping</h2>
+Override <c>OnRunning</c> to advance work. Override <c>OnStopping</c> when termination needs additional steps.
+The task records the first stop reason on entry to STOPPING. Normal completion advances stopping once in the
+same Execute. A work exception or an accepted Cancel leaves the first stopping step for the next Execute.
 <c>OnAfterStop</c> may call <c>Reset</c>.
 <h2>Diagnostics and the task boundary</h2>
-Ordinary work and resource exceptions are converted into stop diagnostics where handled. If obtaining their
+Ordinary work exceptions are converted into stop diagnostics where handled. If obtaining their
 messages fails, phase-specific fallback text preserves the intended failure transition. Preparation and
 reset use the same fallback policy for refusal. The first
 stopping exception is submitted to the log; later stopping exceptions retry without repeated log attempts.
@@ -43,9 +43,7 @@ VAR
 	{attribute 'hide'} 
 	_StateChanged : BOOL;	
 	{attribute 'hide'} 
-	_RunningSubstate : TASK_RUNNING_SUBSTATE;
-	{attribute 'hide'} 
-	_ResourceOperationStarted : BOOL;
+	_RunningSubstate : TASK_RUNNING_SUBSTATE := TASK_RUNNING_SUBSTATE.PROCESSING;
 	// Tracks whether a stopping exception has been submitted to the log in this run.
 	{attribute 'hide'}
 	_StoppingExceptionReportAttempted : BOOL;
@@ -74,17 +72,16 @@ END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
     </Implementation>
-    <Folder Name="Members to override" Id="{e6ebeb0e-7c81-4b67-af2e-12cd935145f5}" />
-    <Folder Name="Service members" Id="{fcccf993-7a8e-4ed0-ab1b-398389fd2b3c}" />
+    <Folder Name="Methods to override" Id="{e6ebeb0e-7c81-4b67-af2e-12cd935145f5}" />
+    <Folder Name="Service methods" Id="{fcccf993-7a8e-4ed0-ab1b-398389fd2b3c}" />
     <Method Name="Cancel" Id="{70542690-0d14-4f0e-bd58-570de50ff500}">
       <Declaration><![CDATA[(*!
 <summary>Requests cooperative cancellation of a running task.</summary>
 <description>
-Accepted only while RUNNING, with no pending cancellation and before RESOURCE_RELEASING. Records
-EXTERNAL_CANCEL as the original reason and enters STOPPING before invoking OnCancelRequest once. A first
-Cancel during STOPPING replaces the original result with EXTERNAL_CANCEL. TRUE means accepted, not completed;
-continue Execute until STOPPED. Repeated or ineligible requests return FALSE with refuseReason. Callback
-exceptions are logged without withdrawing the request.
+Accepted only in RUNNING / PROCESSING, including before the first Execute. Records EXTERNAL_CANCEL and enters
+STOPPING before invoking OnCancelRequest once. Continue Execute until STOPPED. A later request returns FALSE
+with refuseReason and preserves both the original reason and message. Callback exceptions are logged without
+withdrawing the request.
 </description>
 <param name="refuseReason">Reason for refusal; meaningful when the method returns FALSE.</param>
 *)
@@ -104,18 +101,13 @@ END_VAR]]></Declaration>
 	RETURN;
 END_IF
 
-IF _OriginalStopReason = TASK_STOP_REASON.EXTERNAL_CANCEL
-	OR_ELSE _RunningSubstate = TASK_RUNNING_SUBSTATE.RESOURCE_RELEASING
-THEN
-	refuseReason := "Cancellation already requested or resource release has begun";
+IF _RunningSubstate <> TASK_RUNNING_SUBSTATE.PROCESSING THEN
+	refuseReason := "Task is already stopping";
 	RETURN;
 END_IF
 
-_OriginalStopReason := TASK_STOP_REASON.EXTERNAL_CANCEL;
-_OriginalStopReasonMessage := "Cancelled by external logic";
-
-setRunningSubstate(runningSubState := TASK_RUNNING_SUBSTATE.STOPPING);
-
+_TemporaryErrorMessage := "Cancelled by external logic";
+enterStopping(stopReason := TASK_STOP_REASON.EXTERNAL_CANCEL, stopReasonMessage := _TemporaryErrorMessage);
 safeCallOnCancelRequest();
 
 Cancel := TRUE;	
@@ -126,12 +118,9 @@ Cancel := TRUE;
       <Declaration><![CDATA[(*!
 <summary>Advances the running task and clears its transition indicator.</summary>
 <description>
-Clears State.StateChanged on every call, including READY and STOPPED calls. While RUNNING, advances
-acquisition, work or release without a blocking wait. A normal terminal work result also advances stopping
-once in the same call. A caught acquire/process exception defers stopping until the next Execute. Readiness
-selects release for a later Execute, or stops immediately without a resource. The owner determines call
-frequency and must keep calling during cleanup. No automatic scheduling or general callback reentrancy
-protection is provided.
+Clears State.StateChanged on every call, including READY and STOPPED calls. While RUNNING, advances one work
+or stopping step. A normal terminal work result also advances stopping once in the same call. A caught work
+exception defers stopping until the next Execute. Call cyclically through STOPPED and avoid reentrant calls.
 </description>
 *)
 METHOD FINAL Execute ]]></Declaration>
@@ -150,7 +139,7 @@ END_IF]]></ST>
 Copies a nonempty name into task-owned storage. For an empty name, stores Object.GetDefaultName using ClassName
 and the instance address. Overridden ClassName must be ready during base initialization, use initialized static
 storage without derived instance dependencies, and neither raise exceptions nor recursively read Name.
-Does not start work or acquire resources. Start and Reset preserve the name. Skipped during online change copy
+Does not start work. Start and Reset preserve the name. Skipped during online change copy
 code so the copied name remains unchanged.
 </description>
 <param name="name">Diagnostic name to copy, or empty to request the default name.</param>
@@ -206,10 +195,8 @@ FB_reinit := TRUE;]]></ST>
       <Declaration><![CDATA[(*!
 <summary>Final termination result; meaningful as a final result only in STOPPED.</summary>
 <description>
-STOPPED means execution has ended, not that physical resource release succeeded. Resource-release exceptions
-produce FAILURE without an automatic release retry. Best-effort errors handled and logged by the resource
-manager do not by themselves change this result. Reset restores the default reason and clears the message.
-This is a live view.
+A terminal stopping error publishes FAILURE and its own message. Otherwise the final reason equals
+OriginalStopReason. Reset restores the default reason and clears the message. This is a live view.
 </description>
 *)
 
@@ -222,7 +209,7 @@ PROPERTY FINAL FinalStopReason : REFERENCE TO TaskStopReason]]></Declaration>
         </Implementation>
       </Get>
     </Property>
-    <Method Name="GetProcessingStateByStopReason" Id="{2c7b7363-a7d0-4c80-8f77-2fdbbb832cf9}" FolderPath="Service members\">
+    <Method Name="GetProcessingStateByStopReason" Id="{2c7b7363-a7d0-4c80-8f77-2fdbbb832cf9}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*!
 <summary>Maps a completed task's stop reason to a processing result.</summary>
 <description>
@@ -249,7 +236,7 @@ END_VAR]]></Declaration>
 END_CASE ]]></ST>
       </Implementation>
     </Method>
-    <Method Name="GetStopReasonByProcessingState" Id="{c77bcf33-94ab-426f-a1b5-c4dac370b49f}" FolderPath="Service members\">
+    <Method Name="GetStopReasonByProcessingState" Id="{c77bcf33-94ab-426f-a1b5-c4dac370b49f}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*!
 <summary>Maps a terminal processing result to the reason for stopping.</summary>
 <description>
@@ -291,133 +278,79 @@ END_CASE
  ]]></ST>
       </Implementation>
     </Method>
-    <Method Name="handleRunning" Id="{0c0b3c2d-2039-40cf-90c1-1bc48ceedfa2}" FolderPath="Service members\">
-      <Declaration><![CDATA[(*
-Advances work and permits immediate stopping after a normal terminal result.
-
-Every terminal work result and acquire/process exception enters STOPPING. Normal results call OnStopping once
-immediately; exceptions leave its first call for the next Execute to avoid advancing a failed child twice in
-one call. When OnRunning returns ERROR, its failure message (or a default task-failure message when empty) is
-submitted to the diagnostic log before entering STOPPING. OnStopping must complete before release or STOPPED;
-its exceptions keep STOPPING without replacing the original reason. The first stopping exception is submitted
-to the log; later ones retry without another log attempt. Release exceptions terminate the attempt with final
-FAILURE and no retry. A caught exception uses named, phase-specific fallback text if its message is empty or
-formatting fails; fixed phase text remains if fallback formatting also fails. Terminal allocation failure
-remains latched for the owner's fatal boundary. Callbacks must not recursively drive this task; OnAfterStop may
-Reset after finalization.
-*)
+    <Method Name="handleRunning" Id="{0c0b3c2d-2039-40cf-90c1-1bc48ceedfa2}">
+      <Declaration><![CDATA[(* Advances at most one work step and one stopping step. A thrown work step defers stopping. *)
 METHOD PRIVATE handleRunning
 VAR
-	readyToRelease : BOOL;
-	taskProcessingState : TASK_PROCESSING_STATE;
+	processingState : TASK_PROCESSING_STATE;
+	stopReason : TASK_STOP_REASON;
+	message : TOF_Core.ERROR_MESSAGE;
 	exceptionCode : __SYSTEM.ExceptionCode;
 	exception : TOF_Core.IException;
 	phaseFailureMessage : WSTRING(40);
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[__TRY
+	IF _RunningSubstate = TASK_RUNNING_SUBSTATE.PROCESSING THEN
+		OnRunning(processingState => processingState, stopReasonMessage := message);
 
-	CASE _RunningSubstate OF
-		TASK_RUNNING_SUBSTATE.RESOURCE_ACQUIRING:
-
-			IF NOT _ResourceOperationStarted THEN
-				_ResourceOperationStarted := TRUE;
-
-				ResourceManager.StartAcquire();
-			END_IF
-
-			ResourceManager.Execute();
-
-			IF ResourceManager.ResourceAcquired THEN
-				setRunningSubstate(runningSubState := TASK_RUNNING_SUBSTATE.PROCESSING);
-			END_IF
-
-		TASK_RUNNING_SUBSTATE.PROCESSING:
-			OnRunning(processingState => taskProcessingState, stopReasonMessage := _OriginalStopReasonMessage);
-
-			IF taskProcessingState <> TASK_PROCESSING_STATE.BUSY THEN
-				_OriginalStopReason := GetStopReasonByProcessingState(taskpPocessingState := taskProcessingState);
-
-				IF _OriginalStopReason = TASK_STOP_REASON.FAILURE THEN
-					IF _OriginalStopReasonMessage <> TOF_Core.WideStrings.Empty THEN
-						_TemporaryErrorMessage := _OriginalStopReasonMessage;
-					ELSE
-						_TemporaryErrorMessage := TOF_Core.WideStrings.Concat255("Task '", Name, "' processing failed");
-					END_IF
-
-					TryLogDiagnosticMessage(
-						message := _TemporaryErrorMessage,
-						category := TOF_Core.LOG_CATEGORY.ERROR,
-						topic1 := "Task",
-						topic2 := "Execute"
-					);
-				END_IF
-
-				setRunningSubstate(runningSubState := TASK_RUNNING_SUBSTATE.STOPPING);
-			END_IF
-
-		TASK_RUNNING_SUBSTATE.RESOURCE_RELEASING:
-
-			IF NOT _ResourceOperationStarted THEN
-				_ResourceOperationStarted := TRUE;
-
-				ResourceManager.StartRelease();
-			END_IF
-
-			ResourceManager.Execute();
-
-			IF NOT ResourceManager.ResourceAcquired THEN
-				setStoppedState(finalStopReason := _OriginalStopReason, finalStopReasonMessage := _OriginalStopReasonMessage);
-				safeCallOnAfterStop();
-			END_IF
-
-	END_CASE
-
-	IF _State = TASK_STATE.RUNNING AND_THEN _RunningSubstate = TASK_RUNNING_SUBSTATE.STOPPING THEN
-		OnStopping(readyToRelease => readyToRelease);
-
-		IF readyToRelease THEN
-
-			IF ReleaseResourceRequired THEN
-				setRunningSubstate(runningSubState := TASK_RUNNING_SUBSTATE.RESOURCE_RELEASING);
-			ELSE
-				setStoppedState(finalStopReason := _OriginalStopReason, finalStopReasonMessage := _OriginalStopReasonMessage);
-				safeCallOnAfterStop();
-			END_IF
-
+		IF processingState = TASK_PROCESSING_STATE.BUSY THEN
+			RETURN;
 		END_IF
 
+		stopReason := GetStopReasonByProcessingState(taskpPocessingState := processingState);
+		enterStopping(stopReason := stopReason, stopReasonMessage := message);
+
+		IF stopReason = TASK_STOP_REASON.FAILURE THEN
+			IF message = TOF_Core.WideStrings.Empty THEN
+				message := TOF_Core.WideStrings.Concat255("Task '", Name, "' processing failed");
+			END_IF
+
+			TryLogDiagnosticMessage(
+				message := message,
+				category := TOF_Core.LOG_CATEGORY.ERROR,
+				topic1 := "Task",
+				topic2 := "Execute"
+			);
+		END_IF
 	END_IF
+
+	message := TOF_Core.WideStrings.Empty;
+	CASE OnStopping(stopReasonMessage := message) OF
+		TASK_STOPPING_RESULT.DONE:
+			setStoppedState(finalStopReason := _OriginalStopReason, finalStopReasonMessage := _OriginalStopReasonMessage);
+			safeCallOnAfterStop();
+
+		TASK_STOPPING_RESULT.ERROR:
+			IF message = TOF_Core.WideStrings.Empty THEN
+				message := TOF_Core.WideStrings.Concat255("Task '", Name, "' stopping failed");
+			END_IF
+
+			TryLogDiagnosticMessage(
+				message := message,
+				category := TOF_Core.LOG_CATEGORY.ERROR,
+				topic1 := "Task",
+				topic2 := "Execute"
+			);
+			setStoppedState(finalStopReason := TASK_STOP_REASON.FAILURE, finalStopReasonMessage := message);
+			safeCallOnAfterStop();
+	END_CASE
 
 __CATCH(exceptionCode)
 	IF _RunningSubstate = TASK_RUNNING_SUBSTATE.STOPPING THEN
-
 		IF _StoppingExceptionReportAttempted THEN
-			// Continue the interrupted hook on a later Execute without repeated logging.
 			RETURN;
 		END_IF
 
 		_StoppingExceptionReportAttempted := TRUE;
+		phaseFailureMessage := "stopping failed";
+	ELSE
+		phaseFailureMessage := "processing failed";
 	END_IF
 
-	CASE _RunningSubstate OF
-		TASK_RUNNING_SUBSTATE.RESOURCE_ACQUIRING:
-			phaseFailureMessage := "resource acquisition failed";
-
-		TASK_RUNNING_SUBSTATE.PROCESSING:
-			phaseFailureMessage := "processing failed";
-
-		TASK_RUNNING_SUBSTATE.STOPPING:
-			phaseFailureMessage := "stopping failed";
-
-		TASK_RUNNING_SUBSTATE.RESOURCE_RELEASING:
-			phaseFailureMessage := "release failed";
-	END_CASE
-
-	_TemporaryErrorMessage := phaseFailureMessage;
-
+	message := phaseFailureMessage;
 	__TRY
-		_TemporaryErrorMessage := TOF_Core.WideStrings.Concat255("Task '", Name, "' ", phaseFailureMessage);
+		message := TOF_Core.WideStrings.Concat255("Task '", Name, "' ", phaseFailureMessage);
 		exception := TOF_Core.ExceptionManager.GetLastException(
 			exceptionCode := exceptionCode,
 			catchPointNamespaceName := NamespaceName,
@@ -426,38 +359,23 @@ __CATCH(exceptionCode)
 		);
 		_TemporaryErrorMessage := exception.GetMessage();
 
-		IF _TemporaryErrorMessage = TOF_Core.WideStrings.Empty THEN
-			_TemporaryErrorMessage := phaseFailureMessage;
-			_TemporaryErrorMessage := TOF_Core.WideStrings.Concat255("Task '", Name, "' ", phaseFailureMessage);
+		IF _TemporaryErrorMessage <> TOF_Core.WideStrings.Empty THEN
+			message := _TemporaryErrorMessage;
 		END_IF
-
 	__CATCH
-		// Keep the named or fixed phase fallback and any terminal allocation-failure latch.
+		// Keep the phase fallback and any terminal allocation-failure latch.
 	__ENDTRY
 
+	IF _RunningSubstate = TASK_RUNNING_SUBSTATE.PROCESSING THEN
+		enterStopping(stopReason := TASK_STOP_REASON.FAILURE, stopReasonMessage := message);
+	END_IF
+
 	TryLogDiagnosticMessage(
-		message := _TemporaryErrorMessage,
+		message := message,
 		category := TOF_Core.LOG_CATEGORY.ERROR,
 		topic1 := "Task",
 		topic2 := "Execute"
 	);
-
-	CASE _RunningSubstate OF
-		TASK_RUNNING_SUBSTATE.RESOURCE_RELEASING:
-			setStoppedState(finalStopReason := TASK_STOP_REASON.FAILURE, finalStopReasonMessage := _TemporaryErrorMessage);
-			safeCallOnAfterStop();
-
-		TASK_RUNNING_SUBSTATE.STOPPING:
-			// Retry stopping later; never release after an interrupted hook.
-			RETURN;
-
-		ELSE
-			_OriginalStopReason := TASK_STOP_REASON.FAILURE;
-			_OriginalStopReasonMessage := _TemporaryErrorMessage;
-
-			setRunningSubstate(runningSubState := TASK_RUNNING_SUBSTATE.STOPPING);
-	END_CASE
-
 __ENDTRY]]></ST>
       </Implementation>
     </Method>
@@ -482,12 +400,11 @@ PROPERTY FINAL Name : REFERENCE TO WSTRING]]></Declaration>
         </Implementation>
       </Get>
     </Property>
-    <Method Name="OnAfterStop" Id="{86e85a1b-93eb-4520-a6b2-faaa5a3db20e}" FolderPath="Members to override\">
+    <Method Name="OnAfterStop" Id="{86e85a1b-93eb-4520-a6b2-faaa5a3db20e}" FolderPath="Methods to override\">
       <Declaration><![CDATA[(*!
 <summary>Notifies descendants after final termination has been recorded.</summary>
 <description>
-Called after transition to STOPPED and assignment of FinalStopReason, following the release attempt when
-required. Use for short notifications or bookkeeping for any stop reason. Callback exceptions are logged and
+Called once after transition to STOPPED and assignment of FinalStopReason. Use for short notifications or bookkeeping for any stop reason. Callback exceptions are logged and
 do not replace the recorded result. Reset from this hook can change the visible state and clear results before
 Execute returns; it does not schedule another run. General recursive lifecycle control is not guaranteed.
 </description>
@@ -498,11 +415,11 @@ METHOD PROTECTED OnAfterStop
         <ST><![CDATA[]]></ST>
       </Implementation>
     </Method>
-    <Method Name="OnBeforeStart" Id="{5fb86c1f-5c4e-4feb-b7c4-caeef1bc2031}" FolderPath="Members to override\">
+    <Method Name="OnBeforeStart" Id="{5fb86c1f-5c4e-4feb-b7c4-caeef1bc2031}" FolderPath="Methods to override\">
       <Declaration><![CDATA[(*!
 <summary>Prepares a READY task synchronously before starting.</summary>
 <description>
-Called by Start before RUNNING and resource acquisition. Validate or prepare one run without waiting in a
+Called by Start before RUNNING. Validate or prepare one run without waiting in a
 loop. A callback exception refuses Start and supplies refuseReason, using fixed fallback text if obtaining the
 exception message fails. Preparation already performed is not rolled back. The base does nothing.
 </description>
@@ -512,7 +429,7 @@ METHOD PROTECTED OnBeforeStart]]></Declaration>
         <ST><![CDATA[]]></ST>
       </Implementation>
     </Method>
-    <Method Name="OnCancelRequest" Id="{ec05160b-b364-40ca-9992-6a0764b0e3eb}" FolderPath="Members to override\">
+    <Method Name="OnCancelRequest" Id="{ec05160b-b364-40ca-9992-6a0764b0e3eb}" FolderPath="Methods to override\">
       <Declaration><![CDATA[(*!
 <summary>Initiates an accepted cancellation once.</summary>
 <description>
@@ -527,7 +444,7 @@ METHOD PROTECTED OnCancelRequest]]></Declaration>
         <ST><![CDATA[]]></ST>
       </Implementation>
     </Method>
-    <Method Name="OnReset" Id="{a7e8974b-7e43-4ce5-8790-6b98c2babadd}" FolderPath="Members to override\">
+    <Method Name="OnReset" Id="{a7e8974b-7e43-4ce5-8790-6b98c2babadd}" FolderPath="Methods to override\">
       <Declaration><![CDATA[(*!
 <summary>Resets descendant state before returning a stopped task to READY.</summary>
 <description>
@@ -542,18 +459,18 @@ METHOD PROTECTED OnReset ]]></Declaration>
         <ST><![CDATA[]]></ST>
       </Implementation>
     </Method>
-    <Method Name="OnRunning" Id="{fa525f37-9567-4dcb-9fc7-ad672f39a641}" FolderPath="Members to override\">
+    <Method Name="OnRunning" Id="{fa525f37-9567-4dcb-9fc7-ad672f39a641}" FolderPath="Methods to override\">
       <Declaration><![CDATA[(*!
-<summary>Advances one step of the operation after resource acquisition.</summary>
+<summary>Advances one step of the operation.</summary>
 <description>
-Called only in PROCESSING. Return BUSY to continue, DONE to complete, ABORTED for internal abort or ERROR for
-failure. A normal terminal result enters STOPPING and calls OnStopping once in the same Execute. The stop
-message is the task's live per-run buffer and is not cleared before every callback. Exceptions enter the
-task's failure and cleanup path; completed side effects are not rolled back. Keep execution bounded and do not
-block waiting for an asynchronous result.
+Override this hook to implement a task. It runs on each Execute while PROCESSING. Return BUSY to continue on
+the next Execute, DONE for success, ABORTED to halt the operation, or ERROR for failure. A terminal result
+starts stopping in the same Execute. A thrown exception records FAILURE and defers stopping to the next
+Execute. When all work is complete before returning a terminal result, the default OnStopping finishes the
+run immediately. Keep each call bounded and do not call Start, Execute, Cancel or Reset recursively.
 </description>
-<param name="processingState">Result of this processing step; the default value is BUSY.</param>
-<param name="stopReasonMessage">Optional diagnostic message retained for termination; not an owned buffer.</param>
+<param name="processingState">Result of this step. The default is BUSY.</param>
+<param name="stopReasonMessage">Optional terminal diagnostic. Set it in the call returning the terminal result.</param>
 *)
 METHOD PROTECTED ABSTRACT OnRunning
 VAR_OUTPUT
@@ -566,37 +483,36 @@ END_VAR]]></Declaration>
         <ST><![CDATA[]]></ST>
       </Implementation>
     </Method>
-    <Method Name="OnStopping" Id="{2ad060bf-91d2-42fc-8f3b-934bf7b4d05f}" FolderPath="Members to override\">
+    <Method Name="OnStopping" Id="{2ad060bf-91d2-42fc-8f3b-934bf7b4d05f}" FolderPath="Methods to override\">
       <Declaration><![CDATA[(*!
-<summary>Finishes active work before resource release for every stop reason.</summary>
+<summary>Advances one stopping step after the original reason has been recorded.</summary>
 <description>
-Called in STOPPING after success, internal abort, failure or external cancellation. A normal terminal work
-result invokes this hook in the same Execute; a caught work/acquire exception defers it to the next call.
-Ordinary OnRunning and acquisition no longer execute. Set readyToRelease on every call; FALSE requires another
-Execute. Finish pending I/O and acquisition without starting new work. TRUE permits release on the next
-Execute, or immediate STOPPED when no resource is acquired. The base returns TRUE. An exception keeps STOPPING
-and retries on a later Execute without changing the original result. Only the first stopping exception is
-submitted to the log in a run; later ones are suppressed. Partial hook effects are not rolled back. Make
-interrupted progress resumable. No timeout or physical abort is implied. Descendants must preserve inherited
-stopping work and combine readiness.
+Override when ending a run requires additional work. Return BUSY while a submitted action still needs service,
+DONE when stopping is complete, or ERROR with a message when the attempt ends in failure. The base returns
+DONE. ERROR publishes a separate final FAILURE and preserves OriginalStopReason and its message. Preserve
+inherited stopping steps. If an inherited hook returns ERROR, retain its diagnostic and finish any remaining
+mandatory cleanup before returning your terminal result. Avoid starting ordinary work during stopping.
+A thrown exception leaves this hook eligible for the next Execute and is submitted to the log once per run.
+Partial effects remain visible. For an action that cannot safely be repeated, handle its exception locally and
+return ERROR with the diagnostic after securing the relevant state.
 </description>
-<param name="readyToRelease">TRUE when active work no longer prevents release or termination.</param>
+<param name="stopReasonMessage">Receives the terminal stopping diagnostic for ERROR.</param>
 *)
-METHOD PROTECTED OnStopping
-VAR_OUTPUT
-	readyToRelease : BOOL;
+METHOD PROTECTED OnStopping : TASK_STOPPING_RESULT
+VAR_IN_OUT
+	stopReasonMessage : TOF_Core.ERROR_MESSAGE;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[readyToRelease := TRUE;]]></ST>
+        <ST><![CDATA[OnStopping := TASK_STOPPING_RESULT.DONE;]]></ST>
       </Implementation>
     </Method>
     <Property Name="OriginalStopReason" Id="{584c09b9-cc15-4863-851e-295e1f3855a3}">
       <Declaration><![CDATA[(*!
 <summary>Reason recorded for stopping: completion, internal abort, cancellation or failure.</summary>
 <description>
-Established when stopping begins and preserved during resource release, along with its message. Release
-exceptions affect FinalStopReason and its message. The initial WORK_DONE value does not indicate completed
-work. Reset restores the default reason and clears the message. This is a live view.
+Captured on entry to STOPPING and preserved with its message through termination. A terminal stopping error
+publishes a separate FinalStopReason and message. The initial WORK_DONE value does not indicate completion.
+Reset restores the default reason and clears the message. This is a live view.
 </description>
 *)
 
@@ -606,27 +522,6 @@ PROPERTY FINAL OriginalStopReason : REFERENCE TO TaskStopReason]]></Declaration>
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
           <ST><![CDATA[OriginalStopReason REF= _OriginalStopReasonObject;]]></ST>
-        </Implementation>
-      </Get>
-    </Property>
-    <Property Name="ReleaseResourceRequired" Id="{f0fd2b26-a815-4a05-9799-39dece9b0738}" FolderPath="Service members\">
-      <Declaration><![CDATA[(*!
-<summary>Reports whether the current manager has an acquired resource.</summary>
-<description>
-TRUE only for a nonzero ResourceManager reporting ResourceAcquired. Does not initiate cleanup or determine
-whether acquisition is still pending. Both getters must be non-throwing and free of side effects.
-</description>
-*)
-{attribute 'monitoring' := 'call'}
-PROPERTY PROTECTED FINAL ReleaseResourceRequired : BOOL]]></Declaration>
-      <Get Name="Get" Id="{146f8d24-87e8-452d-aa8d-94dc970b416d}">
-        <Declaration><![CDATA[VAR
-	currentResourceManager : TOF_Core.IResourceManager;
-END_VAR]]></Declaration>
-        <Implementation>
-          <ST><![CDATA[currentResourceManager := ResourceManager;
-
-ReleaseResourceRequired := currentResourceManager <> 0 AND_THEN currentResourceManager.ResourceAcquired;]]></ST>
         </Implementation>
       </Get>
     </Property>
@@ -671,34 +566,11 @@ IF safeCallOnReset(refuseReason := refuseReason) THEN
 END_IF]]></ST>
       </Implementation>
     </Method>
-    <Property Name="ResourceManager" Id="{d940cf50-89bd-4d74-bb1c-dbd9609c4f14}">
-      <Declaration><![CDATA[(*!
-<summary>Provides the borrowed manager used for resource acquisition and release.</summary>
-<description>
-The base returns zero. Keep a nonzero manager alive and stable throughout the run; only the task drives its
-StartAcquire, StartRelease and Execute methods. Start skips acquisition when already acquired, but normal
-stopping still releases an acquired resource. During OnStopping, descendants must complete pending acquisition
-as required by the manager before permitting release for any stop reason. Release exceptions terminate the
-attempt with final FAILURE and no automatic retry. ResourceManager and ResourceAcquired getters must not throw
-or have side effects.
-</description>
-*)
-
-{attribute 'monitoring' := 'call'}
-PROPERTY ResourceManager : TOF_Core.IResourceManager]]></Declaration>
-      <Get Name="Get" Id="{eb1a2806-2821-4891-9a94-be06e63069cb}">
-        <Declaration><![CDATA[]]></Declaration>
-        <Implementation>
-          <ST><![CDATA[]]></ST>
-        </Implementation>
-      </Get>
-    </Property>
     <Property Name="RunningSubstate" Id="{66935ac7-34a7-4c86-b67d-8cd08feeed21}">
       <Declaration><![CDATA[(*!
 <summary>Provides a live read-only view of the current execution phase.</summary>
 <description>
 Meaningful only while State.Running is TRUE. The view borrows this task's fields and must not outlive it.
-Observing a phase does not authorize external callers to drive the resource manager.
 </description>
 *)
 {attribute 'monitoring' := 'call'}
@@ -710,7 +582,7 @@ PROPERTY FINAL RunningSubstate : REFERENCE TO TaskRunningSubstate]]></Declaratio
         </Implementation>
       </Get>
     </Property>
-    <Method Name="safeCallOnAfterStop" Id="{0c327d25-c1a4-490a-bffb-4b7b77fe9c81}" FolderPath="Service members\">
+    <Method Name="safeCallOnAfterStop" Id="{0c327d25-c1a4-490a-bffb-4b7b77fe9c81}">
       <Declaration><![CDATA[(*
 Invokes the termination hook and attempts to log a callback exception.
 
@@ -742,7 +614,7 @@ __CATCH(exceptionCode)
 __ENDTRY]]></ST>
       </Implementation>
     </Method>
-    <Method Name="safeCallOnBeforeStart" Id="{4d5ec1be-1747-41c1-b234-c3cc18f33f59}" FolderPath="Service members\">
+    <Method Name="safeCallOnBeforeStart" Id="{4d5ec1be-1747-41c1-b234-c3cc18f33f59}">
       <Declaration><![CDATA[(*
 Invokes start preparation and converts a callback exception to refusal.
 
@@ -782,7 +654,7 @@ __CATCH(exceptionCode)
 __ENDTRY]]></ST>
       </Implementation>
     </Method>
-    <Method Name="safeCallOnCancelRequest" Id="{905ed24a-5192-4ad8-85ce-047a09b432af}" FolderPath="Service members\">
+    <Method Name="safeCallOnCancelRequest" Id="{905ed24a-5192-4ad8-85ce-047a09b432af}">
       <Declaration><![CDATA[(*
 Invokes the cancellation notification and attempts to log a callback exception.
 
@@ -814,7 +686,7 @@ __CATCH(exceptionCode)
 __ENDTRY]]></ST>
       </Implementation>
     </Method>
-    <Method Name="safeCallOnReset" Id="{15a9e5da-1c2d-41c3-b3ce-bb3ffe792a82}" FolderPath="Service members\">
+    <Method Name="safeCallOnReset" Id="{15a9e5da-1c2d-41c3-b3ce-bb3ffe792a82}">
       <Declaration><![CDATA[(*
 Invokes reset preparation and converts a callback exception to refusal.
 
@@ -854,13 +726,12 @@ __CATCH(exceptionCode)
 __ENDTRY]]></ST>
       </Implementation>
     </Method>
-    <Method Name="setIdleState" Id="{d671c618-6e83-4250-9051-fb8450c86902}" FolderPath="Service members\">
+    <Method Name="setIdleState" Id="{d671c618-6e83-4250-9051-fb8450c86902}">
       <Declaration><![CDATA[(*
 Enters READY and clears per-run task state.
 
 Used after successful reset preparation. Attempts transition logging, sets StateChanged when the lifecycle
-state changes, clears the resource-operation marker, and resets both stop reasons and messages. Does not
-release resources or invoke reset hooks.
+state changes, and resets both stop reasons and messages. Does not invoke reset hooks.
 *)
 METHOD PRIVATE FINAL setIdleState
 VAR CONSTANT
@@ -894,7 +765,6 @@ END_VAR]]></Declaration>
 END_IF
 
 _RunningSubstate := TASK_RUNNING_SUBSTATE.PROCESSING;
-_ResourceOperationStarted := FALSE;
 
 _OriginalStopReason := TASK_STOP_REASON.WORK_DONE;
 _OriginalStopReasonMessage := "";
@@ -903,32 +773,22 @@ _FinalStopReason := TASK_STOP_REASON.WORK_DONE;
 _FinalStopReasonMessage := "";]]></ST>
       </Implementation>
     </Method>
-    <Method Name="setRunningState" Id="{1d4e1480-16f7-42b7-b601-af024b62cfc3}" FolderPath="Service members\">
+    <Method Name="setRunningState" Id="{1d4e1480-16f7-42b7-b601-af024b62cfc3}">
       <Declaration><![CDATA[(*
 Prepares the first execution phase and enters RUNNING.
 
-Reads the stable resource manager before publishing RUNNING. Selects acquisition only for a nonzero manager
-without an acquired resource, otherwise PROCESSING. Clears stop diagnostics, the resource-operation marker and
-the stopping-exception report marker; attempts transition logging. Does not invoke StartAcquire or OnRunning;
-Execute advances them.
+Selects PROCESSING, clears stop diagnostics and the stopping-exception report marker, and attempts transition
+logging. The first call to OnRunning is deferred to Execute.
 *)
 METHOD PRIVATE FINAL setRunningState
 VAR
-	resourceManagerForStart : TOF_Core.IResourceManager;
-
 	formattedLogMessage : WSTRING(255);
 END_VAR
 VAR CONSTANT
 	NEW_STATE : TASK_STATE := TASK_STATE.RUNNING;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[resourceManagerForStart := ResourceManager;
-
-IF resourceManagerForStart <> 0 AND_THEN NOT resourceManagerForStart.ResourceAcquired THEN
-	setRunningSubstate(runningSubState := TASK_RUNNING_SUBSTATE.RESOURCE_ACQUIRING);
-ELSE
-	setRunningSubstate(runningSubState := TASK_RUNNING_SUBSTATE.PROCESSING);
-END_IF
+        <ST><![CDATA[_RunningSubstate := TASK_RUNNING_SUBSTATE.PROCESSING;
 
 IF _State <> NEW_STATE THEN
 	formattedLogMessage := TOF_Core.WideStrings.Concat255(
@@ -950,7 +810,6 @@ IF _State <> NEW_STATE THEN
 	);
 END_IF
 
-_ResourceOperationStarted := FALSE;
 _StoppingExceptionReportAttempted := FALSE;
 
 _OriginalStopReason := TASK_STOP_REASON.WORK_DONE;
@@ -965,33 +824,30 @@ IF _State <> NEW_STATE THEN
 END_IF]]></ST>
       </Implementation>
     </Method>
-    <Method Name="setRunningSubstate" Id="{d7f6ee1f-b4e3-4b35-9d2a-d0008766d37e}" FolderPath="Service members\">
-      <Declaration><![CDATA[(*
-Selects a running phase and resets its one-time resource request marker.
-
-Does not format diagnostics, change the lifecycle state or StateChanged, or invoke the resource manager.
-
-runningSubState — Phase to execute on the next applicable dispatch.
-*)
-METHOD PRIVATE setRunningSubstate
+    <Method Name="enterStopping" Id="{d7f6ee1f-b4e3-4b35-9d2a-d0008766d37e}">
+      <Declaration><![CDATA[(* Captures the first cause before any stopping or cancellation callback observes the phase. *)
+METHOD PRIVATE enterStopping
 VAR_INPUT
-	runningSubState : TASK_RUNNING_SUBSTATE;
+	stopReason : TASK_STOP_REASON;
 END_VAR
-]]></Declaration>
+VAR_IN_OUT CONSTANT
+	stopReasonMessage : TOF_Core.ERROR_MESSAGE;
+END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[_RunningSubstate := runningSubState;
-_ResourceOperationStarted := FALSE;]]></ST>
+        <ST><![CDATA[_OriginalStopReason := stopReason;
+_OriginalStopReasonMessage := stopReasonMessage;
+_RunningSubstate := TASK_RUNNING_SUBSTATE.STOPPING;]]></ST>
       </Implementation>
     </Method>
-    <Method Name="setStoppedState" Id="{8d421360-d406-412c-baae-5d7b7f498ca6}" FolderPath="Service members\">
+    <Method Name="setStoppedState" Id="{8d421360-d406-412c-baae-5d7b7f498ca6}">
       <Declaration><![CDATA[(*
 Records the final result and enters STOPPED.
 
 Attempts transition logging and sets StateChanged on a lifecycle transition. Copies a nonempty supplied
 message, otherwise uses the original message or a default for the final reason. Preserves the original reason
-and does not itself invoke OnAfterStop. STOPPED does not prove physical resource release.
+and does not itself invoke OnAfterStop.
 
-finalStopReason — Final lifecycle result, including any release failure.
+finalStopReason — Final lifecycle result, including a terminal stopping error.
 finalStopReasonMessage — Borrowed diagnostic text copied during this call; may alias the task's original message.
 *)
 METHOD PRIVATE FINAL setStoppedState
@@ -1062,7 +918,7 @@ END_IF]]></ST>
       <Declaration><![CDATA[(*!
 <summary>Starts a prepared task in READY.</summary>
 <description>
-Returns TRUE after OnBeforeStart succeeds and RUNNING is established; work and acquisition are advanced by
+Returns TRUE after OnBeforeStart succeeds and RUNNING is established; work is advanced by
 subsequent Execute calls. An ineligible state or a caught preparation failure returns FALSE with refuseReason.
 Callback effects are not rolled back. Failure to obtain a callback exception's message uses fixed refusal
 text; terminal allocation failure still requires the caller's task-boundary check.
@@ -1136,7 +992,7 @@ PROPERTY FINAL DiagnosticLogger : TOF_Core.ILogger]]></Declaration>
         </Implementation>
       </Set>
     </Property>
-    <Method Name="TryLogDiagnosticMessage" Id="{e6d60818-db10-42b7-a497-97d729ef44c3}">
+    <Method Name="TryLogDiagnosticMessage" Id="{e6d60818-db10-42b7-a497-97d729ef44c3}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*!
 <summary>Reports an internal message through the configured diagnostic route.</summary>
 <description>
@@ -1184,7 +1040,7 @@ __CATCH
 __ENDTRY]]></ST>
       </Implementation>
     </Method>
-    <Method Name="TryLogDiagnosticException" Id="{f710c784-6374-4482-917a-d135dc3d17cd}">
+    <Method Name="TryLogDiagnosticException" Id="{f710c784-6374-4482-917a-d135dc3d17cd}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*!
 <summary>Reports an internal exception through the configured diagnostic route.</summary>
 <description>

@@ -10,26 +10,31 @@ License: https://opensource.org/license/mit
 (*
 Provides controlled processing and delayed stopping for the workflow task adapter.
 
-The test owns this task and any injected resource manager. Cancel with an injected manager only after
-acquisition completes. No native I/O or terminal allocation injection is performed. Observations are task-local.
+The test owns and observes this task. Its admission flag models explicit recovery by the resource owner.
 *)
 
 {attribute 'no_explicit_call' := 'do not call this function block directly'}
 {attribute 'no_assign'}
-FUNCTION_BLOCK WorkflowContractTask EXTENDS TOF_Tasks.Task
+FUNCTION_BLOCK WorkflowContractTask EXTENDS TOF_Tasks.Task IMPLEMENTS TOF_Tasks.ITaskRunAdmission
 VAR_INPUT
 	// Result returned by each processing callback.
 	processingResult : TOF_Tasks.TASK_PROCESSING_STATE;
-	// Number of stopping callbacks required before resource release.
+	// Number of stopping callbacks required before returning a terminal result.
 	requiredStopCalls : DINT := 1;
-	// Optional persistent synthetic resource manager; stable until task stopping completes.
-	resource : TOF_Core.IResourceManager;
+	failStopping : BOOL;
+	resetAfterStop : BOOL;
+	// Controlled by the test as the resource owner.
+	runAdmissionBlocked : BOOL;
 END_VAR
 VAR_OUTPUT
 	// Number of processing callbacks since reset.
 	processingCount : DINT;
 	// Number of stopping callbacks since reset.
 	stopCount : DINT;
+	// Lifetime callback counts, preserved across task Reset.
+	startCount : DINT;
+	cancelCount : DINT;
+	resetCount : DINT;
 END_VAR
 VAR_STAT
 	// Initialized static metadata available during inherited base initialization.
@@ -38,6 +43,7 @@ END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
     </Implementation>
+    <Folder Name="Overriden methods" Id="{70ceae95-3bb5-4f12-80f0-ca11df26a13c}" />
     <Property Name="ClassName" Id="{847b111e-0e3a-457b-a6a6-e4a01735bed7}">
       <Declaration><![CDATA[(* Returns the initialized static name of this concrete fixture. *)
 {attribute 'monitoring' := 'call'}
@@ -71,17 +77,37 @@ PROPERTY SelfSize : ULINT]]></Declaration>
         </Implementation>
       </Get>
     </Property>
-    <Property Name="ResourceManager" Id="{33c85b69-99e6-4ef9-bea1-21d07ee5d07c}">
-      <Declaration><![CDATA[(* Returns the optional synthetic resource borrowed by this test task. *)
-PROPERTY ResourceManager : TOF_Core.IResourceManager]]></Declaration>
-      <Get Name="Get" Id="{113c53ff-fbb5-4fa7-b8d9-cf343ece447e}">
-        <Declaration><![CDATA[]]></Declaration>
-        <Implementation>
-          <ST><![CDATA[ResourceManager := resource;]]></ST>
-        </Implementation>
-      </Get>
-    </Property>
-    <Method Name="OnRunning" Id="{c4b59eba-6d76-4917-b188-98a85f4f2382}">
+    <Method Name="CanStartRun" Id="dc9c8058-d2f8-43d5-aea5-af087eceeeea">
+      <Declaration><![CDATA[(* Reports the provider-controlled test admission decision. *)
+METHOD CanStartRun : BOOL
+VAR_OUTPUT
+	refuseReason : TOF_Core.ERROR_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[CanStartRun := NOT runAdmissionBlocked;
+
+IF runAdmissionBlocked THEN
+	refuseReason := "Resource owner has not confirmed recovery";
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="OnBeforeStart" Id="30bd72b1-18ae-4b9b-bd2f-15c34d8b9605" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(* Counts accepted start preparations independently of task processing. *)
+METHOD PROTECTED OnBeforeStart]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[SUPER^.OnBeforeStart();
+startCount := startCount + 1;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="OnCancelRequest" Id="06f415ae-8edf-4399-8a91-7336b051a35b" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(* Counts accepted cancellation requests. *)
+METHOD PROTECTED OnCancelRequest]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[SUPER^.OnCancelRequest();
+cancelCount := cancelCount + 1;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="OnRunning" Id="{c4b59eba-6d76-4917-b188-98a85f4f2382}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(*
 Records a processing callback and returns its configured outcome.
 processingState — Receives the configured synthetic outcome.
@@ -105,31 +131,46 @@ ELSIF processingResult = TOF_Tasks.TASK_PROCESSING_STATE.ABORTED THEN
 END_IF]]></ST>
       </Implementation>
     </Method>
-    <Method Name="OnStopping" Id="{3df800bd-d02a-483f-a27c-011b4520aa01}">
-      <Declaration><![CDATA[(*
-Waits for the configured number of stopping callbacks without repeating work.
-readyToRelease — Combines inherited readiness with the configured synthetic stopping delay.
-*)
-METHOD PROTECTED OnStopping
-VAR_OUTPUT
-	readyToRelease : BOOL;
-END_VAR
-VAR
-	baseReady : BOOL;
+    <Method Name="OnStopping" Id="{3df800bd-d02a-483f-a27c-011b4520aa01}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(* Waits for the configured stopping steps and can publish a terminal diagnostic. *)
+METHOD PROTECTED OnStopping : TOF_Tasks.TASK_STOPPING_RESULT
+VAR_IN_OUT
+	stopReasonMessage : TOF_Core.ERROR_MESSAGE;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[SUPER^.OnStopping(readyToRelease => baseReady);
+        <ST><![CDATA[stopCount := stopCount + 1;
 
-stopCount := stopCount + 1;
-readyToRelease := baseReady AND_THEN stopCount >= requiredStopCalls;]]></ST>
+IF stopCount < requiredStopCalls THEN
+	RETURN;
+END_IF
+
+IF failStopping THEN
+	runAdmissionBlocked := TRUE;
+	stopReasonMessage := "Synthetic close failed";
+	OnStopping := TOF_Tasks.TASK_STOPPING_RESULT.ERROR;
+ELSE
+	OnStopping := SUPER^.OnStopping(stopReasonMessage := stopReasonMessage);
+END_IF]]></ST>
       </Implementation>
     </Method>
-    <Method Name="OnReset" Id="{ef0f6ab4-d209-4495-b284-f88cd4589aa3}">
-      <Declaration><![CDATA[(* Clears per-run counters while preserving the configured failure and resource inputs. *)
+    <Method Name="OnAfterStop" Id="{683b2450-0cd4-4637-bc85-4fc8eb9e9542}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(* Optionally erases the terminal result before the next owner observation. *)
+METHOD PROTECTED OnAfterStop]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[SUPER^.OnAfterStop();
+
+IF resetAfterStop THEN
+	Reset();
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="OnReset" Id="{ef0f6ab4-d209-4495-b284-f88cd4589aa3}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(* Clears per-run counters while preserving the configured fault and admission settings. *)
 METHOD PROTECTED OnReset]]></Declaration>
       <Implementation>
         <ST><![CDATA[SUPER^.OnReset();
 
+resetCount := resetCount + 1;
 processingCount := 0;
 stopCount := 0;]]></ST>
       </Implementation>

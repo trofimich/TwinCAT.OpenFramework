@@ -1,0 +1,193 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="FileChildStoppingFailureTest" Id="{90915933-e2ba-4457-892c-70e0fb45e1ca}" SpecialFunc="None">
+    <Declaration><![CDATA[(*
+SPDX-FileCopyrightText: © 2026 Oleksandr Tiutyk <trofimich@gmail.com>
+SPDX-License-Identifier: MIT
+License: https://opensource.org/license/mit
+*)
+
+(*
+Checks that a manager preserves a child stopping failure and closes the file after the child drains.
+Uses a real open and close with a synthetic child failure. Log records observe reported attempts.
+*)
+
+{attribute 'no_explicit_call' := 'do not call this function block directly'}
+FUNCTION_BLOCK FileChildStoppingFailureTest EXTENDS FileContentScenarioTest
+VAR_STAT
+	{attribute 'hide'}
+	_ClassName : STRING := __POUNAME();
+END_VAR
+VAR
+	_Child : FileStoppingFailureTask(name := "File child failing on stop");
+	_Waiting : TOF_FileSystem.ReadString255FromFile(name := "Read must stay queued");
+	{attribute 'no_copy'}
+	_Log : REFERENCE TO LoggerCaptureBackend;
+
+	_CancelRequested : BOOL;
+	_PendingCleanupObserved : BOOL;
+END_VAR]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[]]></ST>
+    </Implementation>
+    <Folder Name="Overriden methods" Id="{9717bc00-4ea2-46c1-b954-290ec0853de9}" />
+    <Method Name="FB_init" Id="{7e98d7d1-84a8-47e8-98fb-c8cbeadce9c0}">
+      <Declaration><![CDATA[// Borrows the group's shared log capture for the duration of this leaf's run.
+METHOD FB_init : BOOL
+VAR_INPUT
+	bInitRetains: BOOL; // TRUE: the retain variables are initialized (reset warm / reset cold)
+	bInCopyCode: BOOL; // TRUE: the instance will be copied to the copy code afterward (online change)
+	name : WSTRING;
+	parent : TOF_Testing.ITestElement;
+	directory : REFERENCE TO FileTestDirectory;
+	scenarioTimeout : TIME;
+	diagnosticLogger : REFERENCE TO LoggerCaptureBackend;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Log REF= diagnosticLogger;
+FB_init := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="ResetScenario" Id="{ef114d60-c122-4fd0-96b4-8567b660db01}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[// Rearms the children and the per-run observations.
+METHOD PROTECTED ResetScenario : BOOL]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_CancelRequested := FALSE;
+_PendingCleanupObserved := FALSE;
+_Log.ResetCapture();
+_Manager.DiagnosticLogger := _Log;
+
+ResetScenario := _Child.Reset() AND_THEN _Waiting.Reset();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="AdvanceScenario" Id="{10b14942-4822-4f8d-95e4-697b9d94de4c}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[// Drives the file manager and observes child drainage before close.
+METHOD PROTECTED AdvanceScenario : BOOL]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _Manager.State.Ready THEN
+	_Directory.ExpectFirstFile();
+	ConfigureFile(filePath := _Directory.FirstFilePath, modeFlags := _UpdateTextMode);
+	_Manager.Enqueue(fileHandleTask := _Child);
+	_Manager.Enqueue(fileHandleTask := _Waiting);
+
+	IF NOT _Manager.Start() THEN
+		_ScenarioFailure := "File manager refused Start before the child stopping check";
+		RETURN;
+	END_IF
+END_IF
+
+_Manager.Execute();
+
+IF NOT _CancelRequested AND_THEN _Child.State.Running THEN
+	CheckScenario(
+		condition := _Manager.FileHandle <> 0 AND_THEN _Child.FileHandle = _Manager.FileHandle,
+		message := "Active child must have the manager's open handle before Cancel"
+	);
+	_CancelRequested := _Manager.Cancel();
+	CheckScenario(condition := _CancelRequested, message := "Manager must accept Cancel with an active child");
+	RETURN;
+END_IF
+
+CheckScenario(condition := _Waiting.State.Ready, message := "The next file task must stay READY");
+
+IF _CancelRequested AND_THEN _Child.State.Running THEN
+	_PendingCleanupObserved := TRUE;
+	CheckScenario(
+		condition := _Child.RunningSubstate.Stopping AND_THEN _Manager.State.Running
+			AND_THEN _Manager.RunningSubstate.Stopping
+			AND_THEN _Manager.FileHandle <> 0 AND_THEN _Child.FileHandle = _Manager.FileHandle,
+		message := "Manager must retain the handle while the child is stopping"
+	);
+	CheckScenario(
+		condition := countCloseAttemptLogs() = 0,
+		message := "Close attempt must not be logged while the child is stopping"
+	);
+END_IF
+
+IF NOT _Manager.State.Stopped THEN
+	RETURN;
+END_IF
+
+CheckScenario(
+	condition := _CancelRequested AND_THEN _PendingCleanupObserved,
+	message := "The test must observe pending child cleanup after cancellation"
+);
+CheckScenario(
+	condition := _Manager.OriginalStopReason.ExternalCancel
+		AND_THEN _Manager.OriginalStopReason.Message = "Cancelled by external logic",
+	message := "Manager must preserve its original cancellation reason and text"
+);
+CheckScenario(
+	condition := _Child.State.Stopped AND_THEN _Child.FinalStopReason.Failure
+		AND_THEN _Child.FinalStopReason.Message = "File child stopping failed",
+	message := "The child must reach its injected terminal stopping failure"
+);
+CheckScenario(
+	condition := _Manager.FinalStopReason.Failure
+		AND_THEN _Manager.FinalStopReason.Message = "File child stopping failed",
+	message := "Manager must publish the child diagnostic after cleanup"
+);
+CheckScenario(
+	condition := _Manager.FileHandle = 0 AND_THEN _Child.FileHandle = 0,
+	message := "Manager and child must no longer expose a logical handle"
+);
+
+// Observe one more call in STOPPED for duplicate attempt logging.
+_Manager.Execute();
+CheckScenario(condition := countCloseAttemptLogs() = 1, message := "Exactly one close attempt must be logged");
+
+AdvanceScenario := _ScenarioFailure = "";]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="countCloseAttemptLogs" Id="{854e1fd2-f221-48f6-8e85-35a4492e45c4}">
+      <Declaration><![CDATA[// Counts reported close attempts in this scenario's captured log.
+METHOD PRIVATE countCloseAttemptLogs : UINT
+VAR
+	i : UINT;
+	entry : LOGGER_CAPTURED_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[FOR i := 1 TO _Log.CapturedCount DO
+	entry := _Log.RecordAt(index := i - 1);
+
+	IF TOF_Core.WideStrings.Contains(stringToSearchIn := entry.Message, stringToFind := "Attempt to close file") THEN
+		countCloseAttemptLogs := countCloseAttemptLogs + 1;
+	END_IF
+END_FOR]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="ClassName" Id="{a79bd94d-ee7e-44ef-9577-8abd0bf2b625}">
+      <Declaration><![CDATA[// Borrows the initialized concrete test type name.
+{attribute 'monitoring' := 'call'}
+PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{36ab39a8-d1a9-4541-abf9-73024fe944a0}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[ClassName REF= _ClassName;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="NamespaceName" Id="{b258e895-14c8-4a90-88ba-dc4bc9af7514}">
+      <Declaration><![CDATA[// Borrows the namespace of the test project.
+{attribute 'monitoring' := 'call'}
+PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{9c659e26-6aa7-4356-aef5-54e8d94810f9}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[NamespaceName REF= CurrentNamespace.Name;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="SelfSize" Id="{960554ca-a762-4864-bfff-a07ba1f86ca7}">
+      <Declaration><![CDATA[// Reports the complete size of this fixture instance.
+{attribute 'monitoring' := 'call'}
+PROPERTY SelfSize : ULINT]]></Declaration>
+      <Get Name="Get" Id="{b6c1742e-f628-4679-a7ba-0f15f15da43b}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[SelfSize := XSIZEOF(THIS^);]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+  </POU>
+</TcPlcObject>

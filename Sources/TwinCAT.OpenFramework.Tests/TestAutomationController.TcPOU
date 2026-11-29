@@ -10,11 +10,12 @@ License: https://opensource.org/license/mit
 (*
 Runs the OpenFramework test tree and the independent runner contract suite.
 
-RepeatMainTestsRequest rearms the main tree on the controller task after a completed run. The same test instances
-run again and the independent runner contract suite keeps its result. For ADS, start from a fresh application
-initialization and leave the repeat request unset while reading the result. The main runner logs to ADS and
-retains JUnit XML for a completed run. Instances must not be copied because their test fixtures and reporter
-contain non-copyable state.
+Both suites run once after application initialization when _AutoStartTests is TRUE. Startup results are
+available in the log and Watch. Only RequestFullTestRun assigns a RunId and makes a run available to ADS
+readers. A short shared critical section protects run selection and copies from the single published JUnit
+buffer. RepeatMainTestsRequest starts a diagnostic main-only repeat and invalidates the previous full result.
+Instances must not be copied because the controller owns an independent suite and contains non-copyable
+fixtures and reporter state.
 *)
 
 {attribute 'no_assign'}
@@ -29,14 +30,26 @@ VAR_INPUT
 	*)
 	RepeatMainTestsRequest : BOOL;
 END_VAR
+VAR CONSTANT
+	// Set FALSE to wait for an explicit ADS start after application initialization.
+	_AutoStartTests : BOOL := TRUE;
+END_VAR
 VAR_STAT
 	// Class name shared by all instances of this function block.
 	{attribute 'hide'} 
 	_ClassName : STRING := __POUNAME();
 END_VAR
 VAR
-	// Checks the testing framework with a separate driver and independent expectations.
-	_TestRunnerTest : TestRunnerContractTest;
+	// Each full run owns a fresh independent suite with fresh scenario fixtures.
+	_TestRunnerTest : POINTER TO TestRunnerContractTest;
+	_ContractTestsFinished : BOOL;
+	_ContractFailureCount : DINT;
+	_ContractFailureMessage : STRING(255);
+
+	_RunLock : Tc2_System.FB_IecCriticalSection;
+	_RunState : TEST_RUN_PUBLICATION_STATE;
+	_RunIdHigh : ULINT;
+	_RunIdLow : ULINT;
 
 	// Owns the I/O symbols and the fixture borrowed by the test runner.
 	_IOModelsTest : IOModelsTestFixture;
@@ -50,6 +63,7 @@ END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
     </Implementation>
+    <Folder Name="Overriden methods" Id="{ead01f13-53fd-40ee-9d90-b09fd42c0e5e}" />
     <Property Name="Children" Id="{808e2bb2-4cf4-4bed-af77-c4b90dfaf272}">
       <Declaration><![CDATA[PROPERTY Children : REFERENCE TO ARRAY [0.._ChildCount - 1] OF TOF_Automation.IChildAutomationComponent]]></Declaration>
       <Get Name="Get" Id="{68e5d592-b357-4d3f-a459-568d988331ee}">
@@ -81,16 +95,16 @@ PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
     </Property>
     <Property Name="TestsFinished" Id="{cfd506fc-fda1-47ad-a0b3-d40c3424c589}">
       <Declaration><![CDATA[(*
-Reports whether both suites have a final result.
+Reports local test completion for Watch and the isolated test driver.
 
-TRUE includes failed scenarios and an aborted main run.
+TRUE includes failed scenarios and an aborted main run. ADS result consumers use ReadFullTestRun.
 *)
 {attribute 'monitoring' := 'call'}
 PROPERTY TestsFinished : BOOL]]></Declaration>
       <Get Name="Get" Id="{b8c11147-9db6-4eac-90ab-bf9e58a1d549}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[TestsFinished := _JsonConfigurationRunner.IsFinished AND_THEN _TestRunnerTest.IsFinished;]]></ST>
+          <ST><![CDATA[TestsFinished := _JsonConfigurationRunner.IsFinished AND_THEN _ContractTestsFinished;]]></ST>
         </Implementation>
       </Get>
     </Property>
@@ -120,7 +134,7 @@ PROPERTY ContractTestFailures : DINT]]></Declaration>
       <Get Name="Get" Id="{400fd0e4-e384-483d-940f-45fc8731641d}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[ContractTestFailures := _TestRunnerTest.FailedTests;]]></ST>
+          <ST><![CDATA[ContractTestFailures := _ContractFailureCount;]]></ST>
         </Implementation>
       </Get>
     </Property>
@@ -158,9 +172,7 @@ PROPERTY ContractTestDiagnostic : STRING(255)]]></Declaration>
       <Get Name="Get" Id="{09e2865d-8be2-484d-a7c1-79c87ee37ea7}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[IF _TestRunnerTest.IsFinished THEN
-	ContractTestDiagnostic := _TestRunnerTest.FirstFailureMessage;
-END_IF]]></ST>
+          <ST><![CDATA[ContractTestDiagnostic := _ContractFailureMessage;]]></ST>
         </Implementation>
       </Get>
     </Property>
@@ -168,8 +180,8 @@ END_IF]]></ST>
       <Declaration><![CDATA[(*
 Reports the main JUnit document's byte count without its terminating zero.
 
-Read after TestsFinished. A zero result means there is no completed document for the current main run.
-Read the chunks before a repeat request or application reset.
+Used for one protected ADS response after validating the selected run. A zero result means that
+the main suite did not publish a completed document.
 *)
 {attribute 'monitoring' := 'call'}
 PROPERTY MainJUnitContentLength : UDINT]]></Declaration>
@@ -184,29 +196,285 @@ END_IF]]></ST>
         </Implementation>
       </Get>
     </Property>
-    <Method Name="ReadMainJUnitChunk" Id="{d51dcf79-96ea-423a-bfb3-e17eff77b6c1}">
-      <Declaration><![CDATA[(*
-Returns up to 1023 bytes of the completed main JUnit document to the ADS client.
-
-Read after TestsFinished and before a repeat or application reset. Returns an empty string if no current
-document is ready or the offset is outside it. Chunk copies use PLC memory and return ASCII text to ADS.
-
-offset — Zero-based byte offset in the document.
-*)
+    <Method Name="RequestFullTestRun" Id="{e98e12d7-38ec-4d56-b879-11cfabe7ed47}">
+      <Declaration><![CDATA[(* Queues a full run and acknowledges its nonzero caller-supplied 128-bit RunId.
+An identical queued, running or published ID is acknowledged without starting either suite again.
+Returns NOT_READY while the startup run owns the runners. *)
 {attribute 'TcRpcEnable' := '1'}
-METHOD PUBLIC ReadMainJUnitChunk : STRING(1023)
+METHOD PUBLIC RequestFullTestRun : BYTE
 VAR_INPUT
-	offset : UDINT;
+	runIdHigh : ULINT;
+	runIdLow : ULINT;
+END_VAR
+VAR_OUTPUT
+	acceptedHigh : ULINT;
+	acceptedLow : ULINT;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[ReadMainJUnitChunk := '';
+        <ST><![CDATA[acceptedHigh := 0;
+acceptedLow := 0;
+RequestFullTestRun := TO_BYTE(TEST_RUN_RPC_STATUS.RETRY);
 
-IF offset < MainJUnitContentLength THEN
-	ReadMainJUnitChunk := _MainTestReporter.ReadJUnitChunk(offset := offset);
+IF NOT _RunLock.Enter() THEN
+	RETURN;
+END_IF
+
+__TRY
+	IF runIdHigh = 0 AND_THEN runIdLow = 0 THEN
+		RequestFullTestRun := TO_BYTE(TEST_RUN_RPC_STATUS.INVALID_REQUEST);
+	ELSIF runIdHigh = _RunIdHigh AND_THEN runIdLow = _RunIdLow
+		AND_THEN (_RunState = TEST_RUN_PUBLICATION_STATE.QUEUED
+			OR_ELSE _RunState = TEST_RUN_PUBLICATION_STATE.RUNNING
+			OR_ELSE _RunState = TEST_RUN_PUBLICATION_STATE.COMPLETED)
+	THEN
+		RequestFullTestRun := TO_BYTE(TEST_RUN_RPC_STATUS.ACCEPTED);
+	ELSIF _RunState = TEST_RUN_PUBLICATION_STATE.QUEUED
+		OR_ELSE _RunState = TEST_RUN_PUBLICATION_STATE.RUNNING
+		OR_ELSE _RunState = TEST_RUN_PUBLICATION_STATE.DIAGNOSTIC_REPEAT
+	THEN
+		RequestFullTestRun := TO_BYTE(TEST_RUN_RPC_STATUS.BUSY);
+	ELSIF _RunState = TEST_RUN_PUBLICATION_STATE.OFFLINE
+		OR_ELSE _RunState = TEST_RUN_PUBLICATION_STATE.STARTUP_RUNNING
+		OR_ELSE OperationalState <> TOF_Automation.OPERATIONAL_STATE.WORKING
+	THEN
+		RequestFullTestRun := TO_BYTE(TEST_RUN_RPC_STATUS.NOT_READY);
+	ELSIF (runIdHigh = _RunIdHigh AND_THEN runIdLow = _RunIdLow)
+		OR_ELSE (_JsonConfigurationRunner.IsFinished AND_THEN _JsonConfigurationRunner.ExitCode < 0)
+	THEN
+		RequestFullTestRun := TO_BYTE(TEST_RUN_RPC_STATUS.UNAVAILABLE);
+	ELSE
+		// Invalidate the old result before either runner or its reporter can be changed.
+		_RunState := TEST_RUN_PUBLICATION_STATE.QUEUED;
+		_RunIdHigh := runIdHigh;
+		_RunIdLow := runIdLow;
+		RequestFullTestRun := TO_BYTE(TEST_RUN_RPC_STATUS.ACCEPTED);
+	END_IF
+
+	IF RequestFullTestRun = TO_BYTE(TEST_RUN_RPC_STATUS.ACCEPTED) THEN
+		acceptedHigh := _RunIdHigh;
+		acceptedLow := _RunIdLow;
+	END_IF
+__CATCH
+	RequestFullTestRun := TO_BYTE(TEST_RUN_RPC_STATUS.UNAVAILABLE);
+	acceptedHigh := 0;
+	acceptedLow := 0;
+__FINALLY
+	_RunLock.Leave();
+__ENDTRY]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="ReadFullTestRun" Id="{76308e3c-662a-417a-93de-535bcae8d995}">
+      <Declaration><![CDATA[(* Returns one consistent summary only when the requested run is published. *)
+{attribute 'TcRpcEnable' := '1'}
+METHOD PUBLIC ReadFullTestRun : BYTE
+VAR_INPUT
+	runIdHigh : ULINT;
+	runIdLow : ULINT;
+END_VAR
+VAR_OUTPUT
+	mainExitCode : DINT;
+	contractFailures : DINT;
+	junitLength : UDINT;
+	mainDiagnostic : TOF_Core.ERROR_MESSAGE;
+	contractDiagnostic : STRING(255);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[mainExitCode := 0;
+contractFailures := 0;
+junitLength := 0;
+mainDiagnostic := "";
+contractDiagnostic := '';
+ReadFullTestRun := TO_BYTE(TEST_RUN_RPC_STATUS.RETRY);
+
+IF NOT _RunLock.Enter() THEN
+	RETURN;
+END_IF
+
+__TRY
+	ReadFullTestRun := TO_BYTE(getRunReadStatus(runIdHigh := runIdHigh, runIdLow := runIdLow));
+
+	IF ReadFullTestRun = TO_BYTE(TEST_RUN_RPC_STATUS.READY) THEN
+		mainExitCode := MainTestExitCode;
+		contractFailures := ContractTestFailures;
+		junitLength := MainJUnitContentLength;
+		mainDiagnostic := MainTestDiagnostic;
+		contractDiagnostic := ContractTestDiagnostic;
+	END_IF
+__CATCH
+	ReadFullTestRun := TO_BYTE(TEST_RUN_RPC_STATUS.UNAVAILABLE);
+	mainExitCode := 0;
+	contractFailures := 0;
+	junitLength := 0;
+	mainDiagnostic := "";
+	contractDiagnostic := '';
+__FINALLY
+	_RunLock.Leave();
+__ENDTRY]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="ReadRunJUnitChunk" Id="{d51dcf79-96ea-423a-bfb3-e17eff77b6c1}">
+      <Declaration><![CDATA[(* Checks the published RunId and copies up to 1023 ASCII bytes in the same critical section. *)
+{attribute 'TcRpcEnable' := '1'}
+METHOD PUBLIC ReadRunJUnitChunk : BYTE
+VAR_INPUT
+	runIdHigh : ULINT;
+	runIdLow : ULINT;
+	offset : UDINT;
+END_VAR
+VAR_OUTPUT
+	content : STRING(1023);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[content := '';
+ReadRunJUnitChunk := TO_BYTE(TEST_RUN_RPC_STATUS.RETRY);
+
+IF NOT _RunLock.Enter() THEN
+	RETURN;
+END_IF
+
+__TRY
+	ReadRunJUnitChunk := TO_BYTE(getRunReadStatus(runIdHigh := runIdHigh, runIdLow := runIdLow));
+
+	IF ReadRunJUnitChunk = TO_BYTE(TEST_RUN_RPC_STATUS.READY) THEN
+		IF offset < MainJUnitContentLength THEN
+			content := _MainTestReporter.ReadJUnitChunk(offset := offset);
+		END_IF
+
+		IF content = '' THEN
+			ReadRunJUnitChunk := TO_BYTE(TEST_RUN_RPC_STATUS.UNAVAILABLE);
+		END_IF
+	END_IF
+__CATCH
+	ReadRunJUnitChunk := TO_BYTE(TEST_RUN_RPC_STATUS.UNAVAILABLE);
+	content := '';
+__FINALLY
+	_RunLock.Leave();
+__ENDTRY]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="getRunReadStatus" Id="{9e8685d5-cc45-4a0e-8832-a5dbeea54b8e}">
+      <Declaration><![CDATA[(* Call under RunLock. Determines publication status without accessing runners or buffers. *)
+METHOD PRIVATE getRunReadStatus : TEST_RUN_RPC_STATUS
+VAR_INPUT
+	runIdHigh : ULINT;
+	runIdLow : ULINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[getRunReadStatus := TEST_RUN_RPC_STATUS.UNAVAILABLE;
+
+IF runIdHigh <> _RunIdHigh OR_ELSE runIdLow <> _RunIdLow THEN
+	RETURN;
+END_IF
+
+CASE _RunState OF
+	TEST_RUN_PUBLICATION_STATE.QUEUED,
+	TEST_RUN_PUBLICATION_STATE.RUNNING:
+		getRunReadStatus := TEST_RUN_RPC_STATUS.PENDING;
+
+	TEST_RUN_PUBLICATION_STATE.COMPLETED:
+		getRunReadStatus := TEST_RUN_RPC_STATUS.READY;
+END_CASE]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="prepareRunCycle" Id="{f4976e64-5242-4b70-ad93-a49b3bdbf0f3}">
+      <Declaration><![CDATA[(* Selects one action without holding the lock across task work or test callbacks. *)
+METHOD PRIVATE prepareRunCycle : BOOL
+VAR_OUTPUT
+	startFullRun : BOOL;
+	startDiagnosticRepeat : BOOL;
+END_VAR
+VAR
+	repeatRequested : BOOL;
+	exceptionCode : __SYSTEM.ExceptionCode;
+	failed : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[startFullRun := FALSE;
+startDiagnosticRepeat := FALSE;
+
+IF NOT _RunLock.Enter() THEN
+	RETURN;
+END_IF
+
+__TRY
+	repeatRequested := RepeatMainTestsRequest;
+	RepeatMainTestsRequest := FALSE;
+
+	IF _RunState = TEST_RUN_PUBLICATION_STATE.OFFLINE THEN
+		IF _AutoStartTests THEN
+			_RunState := TEST_RUN_PUBLICATION_STATE.STARTUP_RUNNING;
+			startFullRun := TRUE;
+		ELSE
+			_RunState := TEST_RUN_PUBLICATION_STATE.IDLE;
+		END_IF
+	ELSIF _RunState = TEST_RUN_PUBLICATION_STATE.QUEUED THEN
+		_RunState := TEST_RUN_PUBLICATION_STATE.RUNNING;
+		startFullRun := TRUE;
+	ELSIF repeatRequested
+		AND_THEN (_RunState = TEST_RUN_PUBLICATION_STATE.COMPLETED OR_ELSE _RunState = TEST_RUN_PUBLICATION_STATE.IDLE)
+		AND_THEN _JsonConfigurationRunner.IsFinished
+		AND_THEN _JsonConfigurationRunner.ExitCode >= 0
+	THEN
+		_RunState := TEST_RUN_PUBLICATION_STATE.DIAGNOSTIC_REPEAT;
+		startDiagnosticRepeat := TRUE;
+	END_IF
+
+	prepareRunCycle := _RunState = TEST_RUN_PUBLICATION_STATE.RUNNING
+		OR_ELSE _RunState = TEST_RUN_PUBLICATION_STATE.STARTUP_RUNNING
+		OR_ELSE _RunState = TEST_RUN_PUBLICATION_STATE.DIAGNOSTIC_REPEAT;
+__CATCH(exceptionCode)
+	failed := TRUE;
+__FINALLY
+	_RunLock.Leave();
+__ENDTRY
+
+IF failed THEN
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+	TOF_Core.ExceptionManager.ReThrowLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
 END_IF]]></ST>
       </Implementation>
     </Method>
-    <Method Name="OnAfterChildrenInitializing" Id="{7eb0201c-467e-450b-88ec-fbe32ba9c9b2}">
+    <Method Name="completeRun" Id="{b50280a3-0c42-49aa-92f4-d82b5e7bddb3}">
+      <Declaration><![CDATA[(* Publishes an ADS-requested run and releases the runners after a local run.
+The published values stay immutable while the state is COMPLETED. *)
+METHOD PRIVATE completeRun]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF NOT _RunLock.Enter() THEN
+	RETURN;
+END_IF
+
+CASE _RunState OF
+	TEST_RUN_PUBLICATION_STATE.RUNNING:
+		_RunState := TEST_RUN_PUBLICATION_STATE.COMPLETED;
+
+	TEST_RUN_PUBLICATION_STATE.STARTUP_RUNNING,
+	TEST_RUN_PUBLICATION_STATE.DIAGNOSTIC_REPEAT:
+		_RunState := TEST_RUN_PUBLICATION_STATE.IDLE;
+END_CASE
+
+_RunLock.Leave();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="FB_exit" Id="{b23b40d7-1755-464f-9117-c69dfceb7023}">
+      <Declaration><![CDATA[(* Releases the independent suite during non-relocating teardown of the stopped test application. *)
+METHOD FB_exit : BOOL
+VAR_INPUT
+	bInCopyCode: BOOL; // TRUE: the instance will be copied to the copy code afterward (online change)
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF NOT bInCopyCode AND_THEN _TestRunnerTest <> 0 THEN
+	__DELETE(_TestRunnerTest);
+END_IF
+
+FB_exit := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="OnAfterChildrenInitializing" Id="{7eb0201c-467e-450b-88ec-fbe32ba9c9b2}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(*
 Attaches the controller-owned reporter before the main runner starts.
 
@@ -218,14 +486,15 @@ METHOD PROTECTED OnAfterChildrenInitializing : BOOL]]></Declaration>
 OnAfterChildrenInitializing := TRUE;]]></ST>
       </Implementation>
     </Method>
-    <Method Name="OnBeforeChildrenWorking" Id="{f0394797-3eeb-44c9-847b-75920f0bbead}">
+    <Method Name="OnBeforeChildrenWorking" Id="{f0394797-3eeb-44c9-847b-75920f0bbead}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(*
 Advances filesystem test-root preparation, the independent contract suite, and the general test tree.
 
 One controller task owns FileTestRoot. Suites observe its readiness instead of issuing competing root-create
 requests. The independent suite has its own assertions and result reporting. AutomationRunner cleans task
 memory after both test paths. Keep calling the controller so root and scenario cleanup can finish.
-Consumes the repeat request before advancing the main runner and keeps the existing test instances.
+Handles startup, queued ADS starts and diagnostic repeats before advancing either suite. The independent suite
+uses a fresh instance for each full run. The main tree retains its instances and uses its Reset contract.
 *)
 METHOD PROTECTED OnBeforeChildrenWorking
 VAR
@@ -233,23 +502,52 @@ VAR
 	exception : TOF_Core.IException;
 	lastExMessage : TOF_Core.ERROR_MESSAGE;
 	logMessage : STRING(255);
+	startFullRun : BOOL;
+	startDiagnosticRepeat : BOOL;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[FileTestRoot.Execute();
-_TestRunnerTest.Execute();
 
-__TRY
-	IF RepeatMainTestsRequest THEN
-		RepeatMainTestsRequest := FALSE;
+IF NOT prepareRunCycle(startFullRun => startFullRun, startDiagnosticRepeat => startDiagnosticRepeat) THEN
+	RETURN;
+END_IF
 
-		IF _JsonConfigurationRunner.IsFinished
-			AND_THEN _JsonConfigurationRunner.ExitCode >= TOF_Core.SignedInt32.ZERO
-		THEN
-			_JsonConfigurationRunner.Reset();
-		END_IF
+IF startFullRun THEN
+	_ContractTestsFinished := FALSE;
+	_ContractFailureCount := 0;
+	_ContractFailureMessage := '';
+
+	IF _TestRunnerTest <> 0 THEN
+		__DELETE(_TestRunnerTest);
 	END_IF
 
+	_TestRunnerTest := __NEW(TestRunnerContractTest);
+
+	IF _TestRunnerTest = 0 THEN
+		TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
+		RETURN;
+	END_IF
+END_IF
+
+IF startFullRun OR_ELSE startDiagnosticRepeat THEN
+	_JsonConfigurationRunner.Reset();
+END_IF
+
+IF NOT _ContractTestsFinished THEN
+	_TestRunnerTest^.Execute();
+
+	IF _TestRunnerTest^.IsFinished THEN
+		_ContractFailureCount := _TestRunnerTest^.FailedTests;
+		_ContractFailureMessage := _TestRunnerTest^.FirstFailureMessage;
+		_ContractTestsFinished := TRUE;
+	END_IF
+END_IF
+
+__TRY
 	_JsonConfigurationRunner.Execute(cleanupTaskMemory := FALSE);
+	IF TestsFinished THEN
+		completeRun();
+	END_IF
 __CATCH(exceptionCode)
 	exception := TOF_Core.ExceptionManager.GetLastException(
 		exceptionCode := exceptionCode,

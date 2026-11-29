@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Text;
 using System.Xml;
 using System.Xml.Linq;
@@ -9,12 +10,19 @@ using TwinCAT.TypeSystem;
 const string controllerPath = "MAIN.TestAutomationUnit";
 const int port = 864;
 const int junitChunkSize = 1023;
+const int mainDiagnosticSize = 500;
+const int contractDiagnosticSize = 255;
 
-if (!TryParseArguments(args, out int timeoutSeconds, out string? junitPath))
+if (!TryParseArguments(args, out Guid runId, out bool startRun, out int timeoutSeconds, out string? junitPath))
 {
-    Console.Error.WriteLine("Usage: OpenFramework.TestCli [timeout-seconds: 1..86400] [--junit <path>]");
+    Console.Error.WriteLine(
+        "Usage: OpenFramework.TestCli --run-id <uuid> [--start] [timeout-seconds: 1..86400] [--junit <path>]");
     return 2;
 }
+
+byte[] runIdBytes = runId.ToByteArray(bigEndian: true);
+ulong runIdHigh = BinaryPrimitives.ReadUInt64BigEndian(runIdBytes);
+ulong runIdLow = BinaryPrimitives.ReadUInt64BigEndian(runIdBytes.AsSpan(sizeof(ulong)));
 
 using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds));
 using var client = new AdsClient();
@@ -43,19 +51,21 @@ try
         throw new InvalidOperationException($"Could not resolve {controllerPath}.");
     }
 
-    var testsFinished = GetProperty(controller, "TestsFinished");
-    while (!await Read<bool>(testsFinished))
-        await Task.Delay(250, deadline.Token);
+    if (startRun)
+    {
+        operation = $"start test run {runId}";
+        await RequestRun(controller);
+        Console.WriteLine($"PLC accepted run {runId}.");
+    }
 
-    int mainExit = await Read<int>(GetProperty(controller, "MainTestExitCode"));
-    int contractFailures = await Read<int>(GetProperty(controller, "ContractTestFailures"));
-    Console.WriteLine($"Main tree exit code: {mainExit}. Failed runner contract scenarios: {contractFailures}.");
+    operation = $"read test run {runId}";
+    var (mainExit, contractFailures, junitLength, mainDiagnostic, contractDiagnostic) = await ReadRunSummary(controller);
+    Console.WriteLine($"Run {runId}. Main tree exit code: {mainExit}. Failed runner contract scenarios: {contractFailures}.");
 
-    if (mainExit != 0)
-        await PrintDiagnostic(controller, "MainTestDiagnostic");
-    string? contractDiagnostic = contractFailures > 0
-        ? await PrintDiagnostic(controller, "ContractTestDiagnostic")
-        : null;
+    if (mainExit != 0 && !string.IsNullOrWhiteSpace(mainDiagnostic))
+        Console.Error.WriteLine(mainDiagnostic);
+    if (contractFailures > 0 && !string.IsNullOrWhiteSpace(contractDiagnostic))
+        Console.Error.WriteLine(contractDiagnostic);
 
     if (mainExit < 0)
     {
@@ -66,10 +76,7 @@ try
     if (junitPath is not null)
     {
         operation = $"export the JUnit report to '{junitPath}'";
-        if (contractFailures > 0 && contractDiagnostic is null)
-            throw new InvalidOperationException("The runner contract failure diagnostic could not be read.");
-
-        XDocument report = await ReadJUnitReport(controller, mainExit, contractFailures, contractDiagnostic);
+        XDocument report = await ReadJUnitReport(controller, junitLength, mainExit, contractFailures, contractDiagnostic);
         await PublishJUnitReport(report, junitPath, deadline.Token);
         Console.WriteLine($"JUnit report written to '{junitPath}'.");
     }
@@ -91,8 +98,10 @@ catch (Exception ex)
     return 2;
 }
 
-static bool TryParseArguments(string[] arguments, out int timeout, out string? outputPath)
+static bool TryParseArguments(string[] arguments, out Guid id, out bool start, out int timeout, out string? outputPath)
 {
+    id = Guid.Empty;
+    start = false;
     timeout = 180;
     outputPath = null;
     bool timeoutSpecified = false;
@@ -108,6 +117,19 @@ static bool TryParseArguments(string[] arguments, out int timeout, out string? o
 
             outputPath = arguments[index];
         }
+        else if (argument == "--run-id")
+        {
+            if (id != Guid.Empty || ++index == arguments.Length ||
+                !Guid.TryParseExact(arguments[index], "D", out id) || id == Guid.Empty)
+                return false;
+        }
+        else if (argument == "--start")
+        {
+            if (start)
+                return false;
+
+            start = true;
+        }
         else
         {
             if (timeoutSpecified || !int.TryParse(argument, out timeout) || timeout is < 1 or > 86400)
@@ -117,60 +139,100 @@ static bool TryParseArguments(string[] arguments, out int timeout, out string? o
         }
     }
 
-    return true;
+    return id != Guid.Empty;
 }
 
-static IValueSymbol GetProperty(ISymbol controller, string propertyName)
+async Task RequestRun(ISymbol controller)
 {
-    if (controller.SubSymbols.TryGetInstance(propertyName, out var symbol)
-        && symbol is IValueSymbol property)
-        return property;
-
-    throw new InvalidOperationException($"Could not resolve {controller.InstancePath}.{propertyName}.");
-}
-
-async Task<T> Read<T>(IValueSymbol property)
-{
-    var result = await property.ReadValueAsync(deadline.Token);
-    if (!result.Succeeded || result.Value is not T value)
-        throw new InvalidOperationException(
-            $"Could not read {property.InstancePath} as {typeof(T).Name} (ADS: {result.ErrorCode}).");
-
-    return value;
-}
-
-async Task<string?> PrintDiagnostic(ISymbol controller, string propertyName)
-{
-    try
+    while (true)
     {
-        string diagnostic = await Read<string>(GetProperty(controller, propertyName));
-        if (!string.IsNullOrWhiteSpace(diagnostic))
-            Console.Error.WriteLine(diagnostic);
-        return diagnostic;
-    }
-    catch (Exception ex) when (!deadline.IsCancellationRequested)
-    {
-        Console.Error.WriteLine($"Could not read {propertyName}: {ex.Message}");
-        return null;
+        var (status, outputs) = await CallRunRpc(controller, "RequestFullTestRun", [runIdHigh, runIdLow]);
+        if (status is RunRpcStatus.NotReady or RunRpcStatus.Retry)
+        {
+            await Task.Delay(250, deadline.Token);
+            continue;
+        }
+
+        if (status != RunRpcStatus.Accepted)
+            throw new InvalidOperationException($"PLC refused run {runId} ({status}).");
+
+        if (outputs is not [ulong acceptedHigh, ulong acceptedLow] ||
+            acceptedHigh != runIdHigh || acceptedLow != runIdLow)
+            throw new InvalidDataException("The acknowledgement did not contain the requested run ID.");
+
+        return;
     }
 }
 
-async Task<XDocument> ReadJUnitReport(ISymbol controller, int mainExit, int contractFailures, string? contractDiagnostic)
+async Task<(int MainExit, int ContractFailures, uint JunitLength, string MainDiagnostic, string ContractDiagnostic)>
+    ReadRunSummary(ISymbol controller)
 {
-    uint contentLength = await Read<uint>(GetProperty(controller, "MainJUnitContentLength"));
+    AnyTypeSpecifier[] summaryTypes =
+    [
+        new(typeof(int)),
+        new(typeof(int)),
+        new(typeof(uint)),
+        new(typeof(string), mainDiagnosticSize, Encoding.Unicode),
+        new(typeof(string), contractDiagnosticSize, Encoding.ASCII)
+    ];
+
+    while (true)
+    {
+        var (status, outputs) = await CallRunRpc(controller, "ReadFullTestRun", [runIdHigh, runIdLow], summaryTypes);
+        if (status is RunRpcStatus.Pending or RunRpcStatus.Retry)
+        {
+            await Task.Delay(250, deadline.Token);
+            continue;
+        }
+
+        if (status != RunRpcStatus.Ready)
+            throw new InvalidOperationException($"Run {runId} is unavailable ({status}).");
+
+        if (outputs is not [int mainExit, int contractFailures, uint junitLength, string mainDiagnostic, string contractDiagnostic]
+            || contractFailures < 0)
+            throw new InvalidDataException("The PLC returned an invalid test run summary.");
+
+        return (mainExit, contractFailures, junitLength, mainDiagnostic, contractDiagnostic);
+    }
+}
+
+async Task<(RunRpcStatus Status, object[]? Outputs)> CallRunRpc(
+    ISymbol controller, string method, object[] inputs, AnyTypeSpecifier[]? outputTypes = null)
+{
+    var result = await client.InvokeRpcMethodAsync(
+        controller.InstancePath, method, inputs, outputTypes, null, deadline.Token);
+
+    if (!result.Succeeded || result.ReturnValue is not byte status || status > (byte)RunRpcStatus.Retry)
+        throw new InvalidOperationException($"RPC {method} failed or returned an invalid status (ADS: {result.ErrorCode}).");
+
+    return ((RunRpcStatus)status, result.OutValues);
+}
+
+async Task<XDocument> ReadJUnitReport(
+    ISymbol controller, uint contentLength, int mainExit, int contractFailures, string contractDiagnostic)
+{
     if (contentLength == 0)
         throw new InvalidOperationException("The PLC JUnit report is unavailable.");
 
     var content = new StringBuilder();
-    var chunkType = new AnyTypeSpecifier(typeof(string), junitChunkSize, Encoding.ASCII);
+    AnyTypeSpecifier[] chunkTypes = [new(typeof(string), junitChunkSize, Encoding.ASCII)];
     for (uint offset = 0; offset < contentLength;)
     {
         uint expectedLength = Math.Min((uint)junitChunkSize, contentLength - offset);
-        var result = await client.InvokeRpcMethodAsync(
-            controller.InstancePath, "ReadMainJUnitChunk", [offset], null, chunkType, deadline.Token);
-        var chunk = result.ReturnValue as string;
-        if (!result.Succeeded || chunk is null || chunk.Length != expectedLength)
-            throw new InvalidOperationException($"Could not read JUnit XML at byte {offset} (ADS: {result.ErrorCode}).");
+        var (status, outputs) = await CallRunRpc(
+            controller, "ReadRunJUnitChunk", [runIdHigh, runIdLow, offset], chunkTypes);
+
+        if (status == RunRpcStatus.Retry)
+        {
+            await Task.Delay(250, deadline.Token);
+            continue;
+        }
+
+        if (status != RunRpcStatus.Ready)
+            throw new InvalidOperationException($"Run {runId} became unavailable at JUnit byte {offset} ({status}).");
+
+        if (outputs is not [string chunk] || chunk.Length != expectedLength)
+            throw new InvalidDataException($"The PLC returned an invalid JUnit chunk at byte {offset}.");
 
         content.Append(chunk);
         offset += expectedLength;
@@ -237,4 +299,16 @@ static async Task PublishJUnitReport(XDocument report, string outputPath, Cancel
         File.Delete(temporaryPath);
         throw;
     }
+}
+
+enum RunRpcStatus : byte
+{
+    Unavailable = 0,
+    Accepted = 1,
+    Pending = 2,
+    Ready = 3,
+    Busy = 4,
+    NotReady = 5,
+    InvalidRequest = 6,
+    Retry = 7
 }

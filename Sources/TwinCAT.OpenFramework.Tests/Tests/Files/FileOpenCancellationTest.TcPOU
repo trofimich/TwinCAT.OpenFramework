@@ -1,0 +1,179 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="FileOpenCancellationTest" Id="{0eca3872-c1c1-401a-b044-76612a67af0a}" SpecialFunc="None">
+    <Declaration><![CDATA[(*
+SPDX-FileCopyrightText: © 2026 Oleksandr Tiutyk <trofimich@gmail.com>
+SPDX-License-Identifier: MIT
+License: https://opensource.org/license/mit
+*)
+
+// Cancel before open or after its submission, before the native response is visible.
+
+{attribute 'no_explicit_call' := 'do not call this function block directly'}
+FUNCTION_BLOCK FileOpenCancellationTest EXTENDS FileContentScenarioTest
+VAR_STAT
+	_ClassName : STRING := __POUNAME();
+END_VAR
+VAR
+	{attribute 'no_copy'}
+	_Log : REFERENCE TO LoggerCaptureBackend;
+	_CancelBeforeOpen : BOOL;
+	_OpenMissingFile : BOOL;
+	_Waiting : TOF_FileSystem.WriteString255ToFile(name := "Write must stay queued");
+END_VAR]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[]]></ST>
+    </Implementation>
+    <Folder Name="Overriden methods" Id="{ba8cf74e-cdf1-4d2a-a3e0-4ab35f2acaf6}" />
+    <Method Name="FB_init" Id="{86484796-e0b3-4ade-bd83-ea7eed4f4b7d}">
+      <Declaration><![CDATA[METHOD FB_init : BOOL
+VAR_INPUT
+	bInitRetains: BOOL; // TRUE: the retain variables are initialized (reset warm / reset cold)
+	bInCopyCode: BOOL; // TRUE: the instance will be copied to the copy code afterward (online change)
+	name : WSTRING;
+	parent : TOF_Testing.ITestElement;
+	directory : REFERENCE TO FileTestDirectory;
+	scenarioTimeout : TIME;
+	diagnosticLogger : REFERENCE TO LoggerCaptureBackend;
+	cancelBeforeOpen : BOOL;
+	openMissingFile : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Log REF= diagnosticLogger;
+
+IF NOT bInCopyCode THEN
+	_CancelBeforeOpen := cancelBeforeOpen;
+	_OpenMissingFile := openMissingFile;
+END_IF
+
+FB_init := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="ResetScenario" Id="{f95ad544-948d-4075-ac88-9b83919ccada}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[// Reset the scenario's observations and its borrowed child.
+METHOD PROTECTED ResetScenario : BOOL]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Log.ResetCapture();
+_Manager.DiagnosticLogger := _Log;
+_Manager.FB_reinit();
+ResetScenario := _Waiting.Reset();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="AdvanceScenario" Id="{d2cb7139-4bee-4110-b552-f69fb9e903c9}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[METHOD PROTECTED AdvanceScenario : BOOL
+VAR
+	openAttempts : UINT;
+	closeAttempts : UINT;
+	lateOpenErrors : UINT;
+	i : UINT;
+	entry : LOGGER_CAPTURED_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _Manager.State.Ready THEN
+	IF _OpenMissingFile THEN
+		ConfigureFile(
+			filePath := _Directory.FirstFilePath,
+			modeFlags := Tc2_System.Global_Variables.FOPEN_MODEREAD
+				OR Tc2_System.Global_Variables.FOPEN_MODETEXT
+		);
+	ELSE
+		ConfigureFile(filePath := _Directory.FirstFilePath, modeFlags := _UpdateTextMode);
+
+		IF NOT _CancelBeforeOpen THEN
+			_Directory.ExpectFirstFile();
+		END_IF
+	END_IF
+
+	_Waiting.StringToWrite := 'This write must never start';
+	_Manager.Enqueue(fileHandleTask := _Waiting);
+	IF NOT _Manager.Start() THEN
+		_ScenarioFailure := "The manager refused Start";
+		RETURN;
+	END_IF
+
+	IF NOT _CancelBeforeOpen THEN
+		_Manager.Execute();
+		CheckScenario(
+			condition := _Manager.RunningSubstate.Processing AND_THEN _Manager.FileHandle = 0,
+			message := "The first Execute must submit open with its result still pending"
+		);
+	END_IF
+
+	CheckScenario(condition := _Manager.Cancel(), message := "Cancellation before child work must be accepted");
+	RETURN;
+END_IF
+
+_Manager.Execute();
+IF NOT _Manager.State.Stopped THEN
+	RETURN;
+END_IF
+
+// Exercise another Execute after STOPPED to catch a second close attempt.
+_Manager.Execute();
+CheckScenario(
+	condition := _Manager.FinalStopReason.ExternalCancel AND_THEN _Manager.FileHandle = 0
+		AND_THEN _Waiting.State.Ready AND_THEN _Waiting.FileHandle = 0,
+	message := "Cancel must leave the child READY and its logical handle unavailable"
+);
+
+FOR i := 1 TO _Log.CapturedCount DO
+	entry := _Log.RecordAt(index := i - 1);
+
+	IF TOF_Core.WideStrings.Contains(stringToSearchIn := entry.Message, stringToFind := "Attempt to open file") THEN
+		openAttempts := openAttempts + 1;
+	ELSIF TOF_Core.WideStrings.Contains(stringToSearchIn := entry.Message, stringToFind := "Attempt to close file") THEN
+		closeAttempts := closeAttempts + 1;
+	ELSIF TOF_Core.WideStrings.Contains(stringToSearchIn := entry.Message, stringToFind := "Pending file open failed") THEN
+		lateOpenErrors := lateOpenErrors + 1;
+	END_IF
+END_FOR
+
+IF _CancelBeforeOpen THEN
+	CheckScenario(condition := openAttempts = 0 AND_THEN closeAttempts = 0, message := "No open or close before I/O");
+ELSIF _OpenMissingFile THEN
+	CheckScenario(
+		condition := openAttempts = 1 AND_THEN lateOpenErrors = 1 AND_THEN closeAttempts = 0,
+		message := "Late open error must be observed without issuing close"
+	);
+ELSE
+	CheckScenario(
+		condition := openAttempts = 1 AND_THEN closeAttempts = 1 AND_THEN lateOpenErrors = 0,
+		message := "A late successful open must be followed by exactly one close attempt"
+	);
+END_IF
+
+AdvanceScenario := _ScenarioFailure = "";]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="ClassName" Id="{a20c635e-0d14-433b-ad84-8205288a828f}">
+      <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
+PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{c1a03a92-516e-4ed9-9c1c-15f78e27e891}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[ClassName REF= _ClassName;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="NamespaceName" Id="{1da53e82-cc68-4321-b044-ade762a796ae}">
+      <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
+PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{7da3b789-da94-4929-8133-0954d1fab290}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[NamespaceName REF= CurrentNamespace.Name;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="SelfSize" Id="{b9eaa859-2b8d-4ba9-92ea-d78e2de0ff17}">
+      <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
+PROPERTY SelfSize : ULINT]]></Declaration>
+      <Get Name="Get" Id="{87ba7b41-764a-44b6-89d8-9207c7361c02}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[SelfSize := XSIZEOF(THIS^);]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+  </POU>
+</TcPlcObject>

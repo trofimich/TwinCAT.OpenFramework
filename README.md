@@ -15,8 +15,18 @@ The libraries also cover everyday tasks such as building strings, storing lists 
 - **Try a first example.** Open the [TwinCAT solution](Sources/TwinCAT.OpenFramework.sln) and find the HowTo project.
   Its first example tests that adding 2 and 3 gives 5. Follow the [HowTo instructions](Sources/TwinCAT.OpenFramework.HowTo/README.md)
   to see the result in Watch or choose another example.
-- **Explore a complete machine example.** The [traffic light demo](Guides/SignalControlledIntersectionDemo.md)
-  shows how a controller and its components work together.
+
+Choose a library based on what the code needs to do:
+
+- **Automation** keeps a permanent part of the machine running each PLC cycle. See the
+  [intersection controller and its traffic lights](Sources/TwinCAT.OpenFramework.Samples/Intersection/IntersectionController/IntersectionController.TcPOU).
+- **Tasks** runs an operation that takes several PLC cycles. See how
+  [LoadFile](Sources/TwinCAT.OpenFramework.FileSystem/Tasks/File/LoadFile.TcPOU) reads a file and how the
+  [file operations example](Sources/TwinCAT.OpenFramework.Tests/Tests/Files/FileByteOperationsTest.TcPOU)
+  starts the task, advances it each cycle, and checks the bytes after it stops.
+- **Workflow** runs a sequence of steps supplied by a recipe. See `testLoadConfiguration` in the
+  [workflow contract test](Sources/TwinCAT.OpenFramework.Tests/Tests/Workflow/WorkflowContractTestFixture.TcPOU)
+  for an example that loads a recipe, starts it, and advances it to completion.
 
 ## Guides by topic
 

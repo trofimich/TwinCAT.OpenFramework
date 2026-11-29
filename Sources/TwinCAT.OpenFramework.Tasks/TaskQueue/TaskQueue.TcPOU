@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="TaskQueue" Id="{022231a9-4d5c-485f-8036-933ca5fa0b31}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -18,8 +18,9 @@ entries until cleared or reset. An empty queue keeps running unless <c>StopWhenN
 <h2>Stop and reuse</h2>
 Every stop reason advances the current child's cleanup before releasing the parent and leaves waiting tasks
 unstarted. The base <c>Task</c> records a processing exception and enters <c>STOPPING</c>.
-<c>OnStopping</c> requests child cancellation and waits for completion without a timeout. An accepted external
-<c>Cancel</c> during that wait retains the base cancellation result. The first failure is submitted to the log.
+<c>OnStopping</c> requests child cancellation and waits for completion without a timeout. A child failure
+first observed during stopping supplies the final failure and diagnostic. The parent's original stop reason
+and message remain unchanged. A failure already copied by <c>OnRunning</c> is the original processing result.
 <note type="information">
 Resetting a stopped queue drops its references. The children remain alive in their existing states.
 Their owner prepares them before re-enqueueing. Use <c>ClearWaitingTasks</c> to empty a queue in <c>READY</c>.
@@ -37,6 +38,8 @@ VAR
 	
 	{attribute 'hide'} 
 	_CurrentTask : ITask;
+
+	_ChildFailureReportedDuringProcessing : BOOL;
 	
 	{attribute 'hide'} 
 	_StopWhenNoPendingTasks : BOOL;
@@ -44,8 +47,8 @@ END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
     </Implementation>
-    <Folder Name="Overriden members" Id="{87373d04-36a2-4d28-add4-3c2f57bc7828}" />
-    <Folder Name="Service members" Id="{06274e03-41d8-4565-8c9c-96cb34fe5d89}" />
+    <Folder Name="Overriden methods" Id="{87373d04-36a2-4d28-add4-3c2f57bc7828}" />
+    <Folder Name="Service methods" Id="{06274e03-41d8-4565-8c9c-96cb34fe5d89}" />
     <Method Name="ClearWaitingTasks" Id="{b798e4c5-1ea0-4f4b-9332-cbb30319d82c}">
       <Declaration><![CDATA[(*!
 <summary>Removes waiting entries without resetting or deleting child objects.</summary>
@@ -70,7 +73,7 @@ ELSE
 END_IF]]></ST>
       </Implementation>
     </Method>
-    <Method Name="EnqueueTask" Id="{dd1edab2-2601-428c-93c5-93955d43eb2f}" FolderPath="Service members\">
+    <Method Name="EnqueueTask" Id="{dd1edab2-2601-428c-93c5-93955d43eb2f}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*!
 <summary>Appends a prepared borrowed task to the FIFO.</summary>
 <description>
@@ -111,7 +114,7 @@ taskAsGeneric := TOF_Core.GenericValueFactory.FromParts(
 _SubTasks.AppendGeneric(value := taskAsGeneric);]]></ST>
       </Implementation>
     </Method>
-    <Method Name="getTaskByIndex" Id="{cd04d130-57fe-4818-a5b7-e32f1a5e2b67}" FolderPath="Service members\">
+    <Method Name="getTaskByIndex" Id="{cd04d130-57fe-4818-a5b7-e32f1a5e2b67}">
       <Declaration><![CDATA[(*
 Resolves one stored entry to its task interface.
 
@@ -142,21 +145,23 @@ IF NOT __QUERYINTERFACE(taskInterface, getTaskByIndex) THEN
 END_IF]]></ST>
       </Implementation>
     </Method>
-    <Method Name="OnStopping" Id="{535bd2ee-e5c8-4b16-a824-27dc49f7d538}" FolderPath="Overriden members\">
+    <Method Name="OnStopping" Id="{535bd2ee-e5c8-4b16-a824-27dc49f7d538}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(*!
-<summary>Cancels and advances the current child before any parent termination.</summary>
+<summary>Cancels and advances the current child before the parent finishes stopping.</summary>
 <description>
 Called by the common STOPPING phase after any result or exception. Never starts waiting children. Requests
 Cancel while the child is RUNNING, then advances it once. A Cancel exception is contained so Execute still
-gets a chance to progress; readiness remains FALSE for that call. Execute exceptions reach the base stopping
-handler, which retains the original result and retries. Refusal of Cancel does not imply completion. No child
-is removed or reset here. Additional descendant cleanup must combine readiness with this result.
+gets a chance to progress; the result remains BUSY for that call. Execute exceptions reach the base stopping
+handler, which retains the original result and retries. Refusal of Cancel does not imply completion.
+After the child finishes, returns ERROR with its final failure diagnostic if OnRunning did not already copy it.
+Both DONE and ERROR mean the active child no longer needs service. Descendants must finish their own
+required cleanup before propagating a terminal result. No child is removed or reset here.
 </description>
-<param name="readyToRelease">TRUE when no child is RUNNING and this stopping step completed normally.</param>
+<param name="stopReasonMessage">Receives the child's final failure diagnostic on ERROR.</param>
 *)
-METHOD PROTECTED OnStopping
-VAR_OUTPUT
-	readyToRelease : BOOL;
+METHOD PROTECTED OnStopping : TASK_STOPPING_RESULT
+VAR_IN_OUT
+	stopReasonMessage : TOF_Core.ERROR_MESSAGE;
 END_VAR
 VAR
 	cancelCallFailed : BOOL;
@@ -173,11 +178,23 @@ END_VAR]]></Declaration>
 	_CurrentTask.Execute();
 END_IF
 
-readyToRelease := NOT cancelCallFailed
-	AND_THEN (_CurrentTask = 0 OR_ELSE NOT _CurrentTask.State.Running);]]></ST>
+IF cancelCallFailed OR_ELSE (_CurrentTask <> 0 AND_THEN _CurrentTask.State.Running) THEN
+	RETURN;
+END_IF
+
+IF NOT _ChildFailureReportedDuringProcessing
+	AND_THEN _CurrentTask <> 0
+	AND_THEN _CurrentTask.State.Stopped
+	AND_THEN _CurrentTask.FinalStopReason.Failure
+THEN
+	stopReasonMessage := _CurrentTask.FinalStopReason.Message;
+	OnStopping := TASK_STOPPING_RESULT.ERROR;
+ELSE
+	OnStopping := TASK_STOPPING_RESULT.DONE;
+END_IF]]></ST>
       </Implementation>
     </Method>
-    <Method Name="OnCancelRequest" Id="{86d21a87-30df-4ecc-9666-f132ccbf24fc}" FolderPath="Overriden members\">
+    <Method Name="OnCancelRequest" Id="{86d21a87-30df-4ecc-9666-f132ccbf24fc}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(*!
 <summary>Forwards an accepted queue cancellation to its running child.</summary>
 <description>
@@ -193,7 +210,7 @@ METHOD PROTECTED OnCancelRequest]]></Declaration>
 END_IF]]></ST>
       </Implementation>
     </Method>
-    <Method Name="OnReset" Id="{77d5a316-a3d7-4b72-abf0-f45fddad039f}" FolderPath="Overriden members\">
+    <Method Name="OnReset" Id="{77d5a316-a3d7-4b72-abf0-f45fddad039f}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(*!
 <summary>Clears a stopped queue for reuse.</summary>
 <description>
@@ -205,10 +222,11 @@ hook; use ClearWaitingTasks to empty a READY queue. Descendants must preserve th
 METHOD PROTECTED OnReset]]></Declaration>
       <Implementation>
         <ST><![CDATA[_SubTasks.Clear();
-_CurrentTask := 0;]]></ST>
+_CurrentTask := 0;
+_ChildFailureReportedDuringProcessing := FALSE;]]></ST>
       </Implementation>
     </Method>
-    <Method Name="OnRunning" Id="{caddc2fa-80a1-43cf-b16f-1400efcc8f23}" FolderPath="Overriden members\">
+    <Method Name="OnRunning" Id="{caddc2fa-80a1-43cf-b16f-1400efcc8f23}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(*!
 <summary>Starts or advances at most one current child per processing call.</summary>
 <description>
@@ -216,8 +234,8 @@ An existing current child receives one Execute. Otherwise the first waiting chil
 newly started work is advanced by a later call. Start refusal or an unexpected READY current yields ERROR. A
 successful stopped child is removed; other results are mapped from FinalStopReason and its message. An empty
 queue yields DONE only when StopWhenNoPendingTasks is TRUE. Removing the last successful child leaves BUSY
-until the next call. Exceptions propagate to the base Task failure handler, which records and logs diagnostics
-and enters STOPPING. OnStopping waits for child cleanup before parent release.
+until the next call. A copied child failure becomes the original processing failure. Exceptions propagate
+to the base Task failure handler. OnStopping waits for child cleanup before parent termination.
 </description>
 <param name="processingState">Queue progress; defaults to BUSY while waiting or advancing a child.</param>
 <param name="stopReasonMessage">Receives child refusal or unsuccessful completion diagnostics.</param>
@@ -255,6 +273,7 @@ IF _CurrentTask <> 0 THEN
 			ELSE
 				processingState := GetProcessingStateByStopReason(taskStopReason := _CurrentTask.FinalStopReason.Value);
 				stopReasonMessage := _CurrentTask.FinalStopReason.Message;
+				_ChildFailureReportedDuringProcessing := processingState = TASK_PROCESSING_STATE.ERROR;
 			END_IF
 	END_CASE
 END_IF]]></ST>
@@ -277,7 +296,7 @@ PROPERTY FINAL PendingTaskCount : DINT]]></Declaration>
         </Implementation>
       </Get>
     </Property>
-    <Method Name="removeCurrentTask" Id="{3d0dfaf2-e80b-4d5e-a44a-7f243e73f6b8}" FolderPath="Service members\">
+    <Method Name="removeCurrentTask" Id="{3d0dfaf2-e80b-4d5e-a44a-7f243e73f6b8}">
       <Declaration><![CDATA[(*
 Removes the first queue entry and clears the current reference.
 

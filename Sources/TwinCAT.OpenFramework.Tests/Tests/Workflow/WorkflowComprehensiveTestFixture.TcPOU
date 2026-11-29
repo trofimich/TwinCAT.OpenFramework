@@ -163,8 +163,12 @@ PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
 Builds the registered scenario tree with allocation guards before every dereference.
 
 Registered nodes remain workflow-owned if a later configuration operation raises.
+vacuumWait — Borrowed activity that waits for the vacuum input in the built scenario.
 *)
 METHOD PRIVATE buildScenarioTree
+VAR_OUTPUT
+	vacuumWait : TOF_Workflow.IActivity;
+END_VAR
 VAR
 	rootSequence : POINTER TO TOF_Workflow.SequenceActivity;
 	initBatchTarget : POINTER TO TOF_Workflow.AssignVariableActivity;
@@ -341,6 +345,7 @@ END_IF
 _Workflow.RegisterChild(child := waitCondAct^);
 waitCondAct^.Configure(condition := compCond^);
 whileBody^.AddChildActivity(activity := waitCondAct^);
+vacuumWait := waitCondAct^;
 
 // 3.3. DelayActivity
 delayAct := __NEW(TOF_Workflow.DelayActivity(workflow := _Workflow));
@@ -1182,6 +1187,7 @@ assertions.ThatBool(
 ).IsTrue();
 
 parallelAct.RequestReset();
+parallelAct.Execute();
 assertions.ThatBool(
 	actual := parallelAct.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY,
 	message := "ParallelActivity must reset to PASSIVE_READY"
@@ -1248,6 +1254,7 @@ assertions.ThatBool(
 	).IsTrue();
 
 parallelAct.RequestReset();
+parallelAct.Execute();
 assertions.ThatBool(
 	actual := parallelAct.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY,
 	message := "ParallelActivity must reset to PASSIVE_READY"
@@ -1265,18 +1272,36 @@ VAR_INPUT
 END_VAR
 VAR
 	cycleIndex : INT;
+	vacuumWait : TOF_Workflow.IActivity;
+	accepted : BOOL;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[buildScenarioTree();
+        <ST><![CDATA[buildScenarioTree(vacuumWait => vacuumWait);
 
-_Workflow.SensorVacuumOk := FALSE; // keep waiting at condition
-_Workflow.RequestStart();
+_Workflow.SensorVacuumOk := FALSE;
+accepted := _Workflow.RequestStart();
+assertions.ThatBool(actual := accepted, message := "Workflow must accept Start").IsTrue();
+
+FOR cycleIndex := 1 TO 20 DO
+	_Workflow.Execute();
+
+	IF vacuumWait.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING OR_ELSE NOT _Workflow.Busy THEN
+		EXIT;
+	END_IF
+END_FOR
 
 assertions.ThatBool(
-	actual := _Workflow.CancellingAllowed,
-	message := "Workflow must allow cancelling while busy"
+	actual := _Workflow.CancellingAllowed AND_THEN _Workflow.SensorFeedPart
+		AND_THEN vacuumWait.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING,
+	message := "The scenario must run feed steps and actively wait for the missing vacuum signal"
 ).IsTrue();
-_Workflow.RequestCancel(reason := "Cancelled by test");
+
+accepted := _Workflow.RequestCancel(reason := "Cancelled by test");
+assertions.ThatBool(
+	actual := accepted AND_THEN _Workflow.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING
+		AND_THEN vacuumWait.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING,
+	message := "Cancel must be accepted before the waiting child receives its first stopping step"
+).IsTrue();
 
 FOR cycleIndex := 1 TO 20 DO
 	_Workflow.Execute();
@@ -1287,8 +1312,9 @@ FOR cycleIndex := 1 TO 20 DO
 END_FOR
 
 assertions.ThatBool(
-	actual := _Workflow.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_CANCELLED,
-	message := "Workflow must transition to PASSIVE_CANCELLED"
+	actual := _Workflow.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_CANCELLED
+		AND_THEN vacuumWait.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_CANCELLED,
+	message := "The active wait and its workflow must both finish cancellation"
 ).IsTrue();]]></ST>
       </Implementation>
     </Method>
@@ -1573,7 +1599,9 @@ __CATCH(exceptionCode)
 __ENDTRY
 
 _ValidationWorkflow.RequestCancel(reason := "Validation complete");
+_ValidationWorkflow.Execute();
 _ValidationWorkflow.RequestReset();
+_ValidationWorkflow.Execute();
 assertions.ThatBool(
 	actual := caughtExpected,
 	message := "Busy registration must raise configuration failure"

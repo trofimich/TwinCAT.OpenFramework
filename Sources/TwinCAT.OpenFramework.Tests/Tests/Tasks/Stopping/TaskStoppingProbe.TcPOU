@@ -10,12 +10,10 @@ License: https://opensource.org/license/mit
 (*
 Exercises the production Task lifecycle with delayed, interruptible stopping.
 
-The scenario owns and injects a TaskStoppingResource through SetResource before Start. The binding is borrowed
-and stable across runs. Inputs configure faults; ThrowOnEveryStopping may be cleared while RUNNING to resume
-cleanup. Observations are cumulative until ClearObservations, except cleanup progress, which OnReset clears.
-No physical I/O is performed.
+The fixture records callback order and optionally injects a retryable exception or a terminal stopping error.
 *)
 
+{attribute 'no_explicit_call' := 'do not call this function block directly'}
 FUNCTION_BLOCK TaskStoppingProbe EXTENDS TOF_Tasks.Task
 VAR_INPUT
 	// Ordinary OnRunning result when no exception is injected.
@@ -36,6 +34,8 @@ VAR_INPUT
 	ThrowWithEmptyMessage : BOOL;
 	// Exercise the permitted Reset notification after termination.
 	ResetOnAfterStop : BOOL;
+	FailStopping : BOOL;
+	ExecuteNumber : UINT;
 END_VAR
 VAR_OUTPUT
 	// Total ordinary processing calls across runs.
@@ -48,9 +48,12 @@ VAR_OUTPUT
 	AfterStopCalls : UINT;
 	// Total accepted cancellation notifications.
 	CancelNotifications : UINT;
+	FirstStoppingExecute : UINT;
+	AfterStopExecute : UINT;
+	CancelSawOriginalReason : BOOL;
 END_VAR
 VAR CONSTANT
-	// Successful cleanup steps required before release is safe.
+	// Successful cleanup steps required before stopping completes.
 	_CleanupSteps : UINT := 2;
 END_VAR
 VAR_STAT
@@ -58,7 +61,6 @@ VAR_STAT
 	_ClassName : STRING := __POUNAME();
 END_VAR
 VAR
-	_Resource : REFERENCE TO TaskStoppingResource;
 	_StoppingExceptionRaised : BOOL;
 END_VAR]]></Declaration>
     <Implementation>
@@ -80,14 +82,17 @@ PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
       <Declaration><![CDATA[(*
 Starts a fresh set of observation counts.
 
-Call while the fixture is READY. Leaves configuration, cleanup progress and the borrowed resource binding intact.
+Call while the fixture is READY. Leaves configuration and cleanup progress intact.
 *)
 METHOD INTERNAL ClearObservations]]></Declaration>
       <Implementation>
         <ST><![CDATA[RunningCalls := 0;
 StoppingCalls := 0;
 AfterStopCalls := 0;
-CancelNotifications := 0;]]></ST>
+CancelNotifications := 0;
+FirstStoppingExecute := 0;
+AfterStopExecute := 0;
+CancelSawOriginalReason := FALSE;]]></ST>
       </Implementation>
     </Method>
     <Property Name="NamespaceName" Id="{d32ccf65-dbcc-455d-910f-9bcab73d5d17}">
@@ -110,6 +115,7 @@ Reset is invoked only after STOPPED and final diagnostics have been published.
 METHOD PROTECTED OnAfterStop]]></Declaration>
       <Implementation>
         <ST><![CDATA[AfterStopCalls := AfterStopCalls + 1;
+AfterStopExecute := ExecuteNumber;
 
 IF ResetOnAfterStop THEN
 	Reset();
@@ -129,12 +135,13 @@ END_IF]]></ST>
       <Declaration><![CDATA[(* Counts accepted external cancellation notifications. *)
 METHOD PROTECTED OnCancelRequest]]></Declaration>
       <Implementation>
-        <ST><![CDATA[CancelNotifications := CancelNotifications + 1;]]></ST>
+        <ST><![CDATA[CancelNotifications := CancelNotifications + 1;
+CancelSawOriginalReason := RunningSubstate.Stopping AND_THEN OriginalStopReason.ExternalCancel;]]></ST>
       </Implementation>
     </Method>
     <Method Name="OnReset" Id="{ded75715-8c86-4040-bced-7496d56004f2}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(*
-Clears per-run cleanup progress without resetting observations or the dependency.
+Clears per-run cleanup progress without resetting observations.
 
 An injected exception refuses Reset before changing descendant state.
 *)
@@ -181,39 +188,41 @@ END_IF]]></ST>
       </Implementation>
     </Method>
     <Method Name="OnStopping" Id="{a9ea76b2-4078-49f6-a27e-6ecea9963c7d}" FolderPath="Overriden methods\">
-      <Declaration><![CDATA[(*
-Finishes late acquisition and two cleanup steps before allowing release.
-
-The configured exception can interrupt one or every call before progress. A later call resumes without
-rerunning ordinary work once repeated injection is disabled.
-
-readyToRelease — TRUE only after pending acquisition and cleanup have completed.
-*)
-METHOD PROTECTED OnStopping
-VAR_OUTPUT
-	readyToRelease : BOOL;
+      <Declaration><![CDATA[(* Models a two-step stop, optionally interrupted by a throw or ended with a terminal error. *)
+METHOD PROTECTED OnStopping : TOF_Tasks.TASK_STOPPING_RESULT
+VAR_IN_OUT
+	stopReasonMessage : TOF_Core.ERROR_MESSAGE;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[StoppingCalls := StoppingCalls + 1;
 
+IF StoppingCalls = 1 THEN
+	FirstStoppingExecute := ExecuteNumber;
+END_IF
+
 IF ThrowOnFirstStopping AND_THEN NOT _StoppingExceptionRaised THEN
 	_StoppingExceptionRaised := TRUE;
-	raiseConfiguredFailure(message := "Stopping failure");
+	raiseConfiguredFailure(message := "Stopping exception");
 END_IF
 
 IF ThrowOnEveryStopping THEN
-	raiseConfiguredFailure(message := "Stopping failure");
-END_IF
-
-IF __ISVALIDREF(_Resource) AND_THEN NOT _Resource.FinishPendingAcquire() THEN
-	RETURN;
+	raiseConfiguredFailure(message := "Stopping exception");
 END_IF
 
 CompletedCleanupSteps := CompletedCleanupSteps + 1;
-readyToRelease := CompletedCleanupSteps >= _CleanupSteps;]]></ST>
+IF CompletedCleanupSteps < _CleanupSteps THEN
+	RETURN;
+END_IF
+
+IF FailStopping THEN
+	stopReasonMessage := "Terminal stopping failure";
+	OnStopping := TOF_Tasks.TASK_STOPPING_RESULT.ERROR;
+ELSE
+	OnStopping := TOF_Tasks.TASK_STOPPING_RESULT.DONE;
+END_IF]]></ST>
       </Implementation>
     </Method>
-    <Method Name="raiseConfiguredFailure" Id="{76c8b4a3-202c-4375-897d-fe0c747ff965}" FolderPath="Service methods\">
+    <Method Name="raiseConfiguredFailure" Id="{76c8b4a3-202c-4375-897d-fe0c747ff965}">
       <Declaration><![CDATA[(*
 Raises the configured synthetic exception.
 
@@ -260,23 +269,6 @@ ELSE
 END_IF]]></ST>
       </Implementation>
     </Method>
-    <Property Name="ResourceManager" Id="{69c0e752-f6a8-45f7-bb1f-89c64b06b3eb}">
-      <Declaration><![CDATA[(*
-Returns the explicitly injected borrowed resource manager.
-
-Zero before binding; getter has no side effects and does not throw.
-*)
-{attribute 'monitoring' := 'call'}
-PROPERTY ResourceManager : TOF_Core.IResourceManager]]></Declaration>
-      <Get Name="Get" Id="{366116c5-2b57-41a8-8abb-105c25397dc3}">
-        <Declaration><![CDATA[]]></Declaration>
-        <Implementation>
-          <ST><![CDATA[IF __ISVALIDREF(_Resource) THEN
-	ResourceManager := _Resource;
-END_IF]]></ST>
-        </Implementation>
-      </Get>
-    </Property>
     <Property Name="SelfSize" Id="{4526353b-c0db-4703-b1dc-9d9b39ec7e72}">
       <Declaration><![CDATA[(* Reports the concrete fixture size. *)
 {attribute 'monitoring' := 'call'}
@@ -288,22 +280,5 @@ PROPERTY SelfSize : ULINT]]></Declaration>
         </Implementation>
       </Get>
     </Property>
-    <Method Name="SetResource" Id="{6d4e1126-9421-46d6-b682-23a7a6067960}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(*
-Binds the manager owned by the scenario.
-
-Call before Start and keep the referenced manager alive and unchanged throughout every run. Reset preserves
-the binding.
-
-resource — Live synthetic manager owned directly by the scenario.
-*)
-METHOD INTERNAL SetResource
-VAR_IN_OUT
-	resource : TaskStoppingResource;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[_Resource REF= resource;]]></ST>
-      </Implementation>
-    </Method>
   </POU>
 </TcPlcObject>

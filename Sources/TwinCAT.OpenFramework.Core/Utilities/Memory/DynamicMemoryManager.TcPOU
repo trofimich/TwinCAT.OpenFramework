@@ -63,7 +63,7 @@ END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
     </Implementation>
-    <Folder Name="Service memebers" Id="{ead780a2-bf4c-47dc-a6d8-bac15c5bc6e0}" />
+    <Folder Name="Service methods" Id="{ead780a2-bf4c-47dc-a6d8-bac15c5bc6e0}" />
     <Property Name="ClassName" Id="{c33db740-6bfc-43f8-9d4d-602279175d35}">
       <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
 PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
@@ -74,7 +74,7 @@ PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
         </Implementation>
       </Get>
     </Property>
-    <Method Name="CleanupAllTasks" Id="{277e6ac8-bfb1-417b-b46f-b03cd85c424a}" FolderPath="Service memebers\">
+    <Method Name="CleanupAllTasks" Id="{277e6ac8-bfb1-417b-b46f-b03cd85c424a}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
 Releases all task registries during application teardown.
 
@@ -119,7 +119,7 @@ END_IF
 cleanupTaskMemory(taskIndex := taskIndex, releaseBuffer := releaseBuffer);]]></ST>
       </Implementation>
     </Method>
-    <Method Name="cleanupTaskMemory" Id="{10b48b5a-672d-4f3d-b7bd-26f0a00691d1}" FolderPath="Service memebers\">
+    <Method Name="cleanupTaskMemory" Id="{10b48b5a-672d-4f3d-b7bd-26f0a00691d1}">
       <Declaration><![CDATA[(*
 Clears one task's payload and deletes its registered objects.
 
@@ -152,7 +152,7 @@ IF releaseBuffer AND_THEN _TaskMemory[taskIndex].Objects <> 0 THEN
 END_IF]]></ST>
       </Implementation>
     </Method>
-    <Method Name="cooperativeCleanupMemory" Id="{5754b7a5-6f2f-49c9-a633-b4906595d6ba}" FolderPath="Service memebers\">
+    <Method Name="cooperativeCleanupMemory" Id="{5754b7a5-6f2f-49c9-a633-b4906595d6ba}">
       <Declaration><![CDATA[(*
 Releases the current task's remaining objects when its system cycle changes.
 
@@ -183,7 +183,7 @@ IF currentCycleCount <> _TaskMemory[taskIndex].LastSystemTaskCycleCount THEN
 END_IF]]></ST>
       </Implementation>
     </Method>
-    <Method Name="GetCurrentTaskIndex" Id="{a66a0c41-f14c-4d35-9c2f-df04c6e576a1}" FolderPath="Service memebers\">
+    <Method Name="GetCurrentTaskIndex" Id="{a66a0c41-f14c-4d35-9c2f-df04c6e576a1}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
 Returns the current cyclic PLC task index for manager state access.
 
@@ -330,11 +330,12 @@ END_IF]]></ST>
 Call after __NEW and its null check, before copying payload or exposing the instance. Never call from FB_init,
 FB_exit or FB_reinit. Requires a live, exclusively owned object in a cyclic task; callbacks must not register
 objects or reenter cleanup. Null and static objects are ignored. Successful registration transfers ownership
-to the manager; clients must not delete or adopt the object. Registration failure attempts to release the
-unregistered object and any temporary registry buffer, then raises a terminal allocation failure without
-creating a heap exception. The caller must not use its old pointer after failure. A duplicate registered
-object is ignored. FB_exit must not raise; cleanup cannot guarantee reclamation if that precondition is
-violated.
+to the manager; clients must not delete or adopt the object. If the task index is outside the cyclic task
+table, attempts to release the submitted dynamic object and raises a native access violation without setting
+or clearing the fatal allocation latch. Other registration failures attempt to release the unregistered object
+and any temporary registry buffer, then raise terminal allocation failure without creating a heap exception.
+The caller must not use its old pointer after either failure. A duplicate registered object is ignored.
+FB_exit must not raise; cleanup cannot guarantee reclamation if that precondition is violated.
 </description>
 *)
 
@@ -356,68 +357,76 @@ END_VAR]]></Declaration>
 		RETURN;
 	END_IF
 
-	taskIndex := GetCurrentTaskIndex();
+	taskIndex := System.GetCurrentTaskIndex();
 
-	cooperativeCleanupMemory(taskIndex := taskIndex);
+	IF taskIndex >= 1 AND_THEN taskIndex <= System.TASK_COUNT THEN
+		cooperativeCleanupMemory(taskIndex := taskIndex);
 
-	// Prevent multiple registrations of the same object.
-	IF _TaskMemory[taskIndex].ObjectCount > 0 THEN
-		FOR i := 0 TO TO_LINT(_TaskMemory[taskIndex].ObjectCount) - 1 DO
-			IF _TaskMemory[taskIndex].Objects[i] = autoDisposedObject THEN
-				RETURN;
-			END_IF
-		END_FOR
-	END_IF
-
-	RaiseIfAllocationFailed();
-
-	maxBufferCapacity := TO_ULINT(UnsignedInt32.MAX_VALUE) / TO_ULINT(XSIZEOF(POINTER TO IObject));
-	requiredObjectCount := TO_ULINT(_TaskMemory[taskIndex].ObjectCount) + 1;
-
-	IF requiredObjectCount > maxBufferCapacity THEN
-		RaiseAllocationFailure();
-	END_IF
-
-	IF requiredObjectCount > TO_ULINT(_TaskMemory[taskIndex].BufferCapacity) THEN
-		IF _TaskMemory[taskIndex].BufferCapacity = 0 THEN
-			newAutoDisposedPointerCount := INITIAL_BUFFER_CAPACITY;
-		ELSIF TO_ULINT(_TaskMemory[taskIndex].BufferCapacity) * 2 <= maxBufferCapacity THEN
-			newAutoDisposedPointerCount := TO_DWORD(TO_ULINT(_TaskMemory[taskIndex].BufferCapacity) * 2);
-		ELSE
-			newAutoDisposedPointerCount := TO_DWORD(requiredObjectCount);
+		// Prevent multiple registrations of the same object.
+		IF _TaskMemory[taskIndex].ObjectCount > 0 THEN
+			FOR i := 0 TO TO_LINT(_TaskMemory[taskIndex].ObjectCount) - 1 DO
+				IF _TaskMemory[taskIndex].Objects[i] = autoDisposedObject THEN
+					RETURN;
+				END_IF
+			END_FOR
 		END_IF
 
-		newAutoDisposedObjects := __NEW(POINTER TO IObject, newAutoDisposedPointerCount);
+		RaiseIfAllocationFailed();
 
-		IF newAutoDisposedObjects = 0 THEN
+		maxBufferCapacity := TO_ULINT(UnsignedInt32.MAX_VALUE) / TO_ULINT(XSIZEOF(POINTER TO IObject));
+		requiredObjectCount := TO_ULINT(_TaskMemory[taskIndex].ObjectCount) + 1;
+
+		IF requiredObjectCount > maxBufferCapacity THEN
 			RaiseAllocationFailure();
 		END_IF
 
-		IF _TaskMemory[taskIndex].ObjectCount > 0 THEN
-			Tc2_System.MEMCPY(
-				destAddr := newAutoDisposedObjects,
-				srcAddr := _TaskMemory[taskIndex].Objects,
-				n := TO_UDINT(TO_ULINT(XSIZEOF(POINTER TO IObject)) * TO_ULINT(_TaskMemory[taskIndex].ObjectCount))
-			);
+		IF requiredObjectCount > TO_ULINT(_TaskMemory[taskIndex].BufferCapacity) THEN
+			IF _TaskMemory[taskIndex].BufferCapacity = 0 THEN
+				newAutoDisposedPointerCount := INITIAL_BUFFER_CAPACITY;
+			ELSIF TO_ULINT(_TaskMemory[taskIndex].BufferCapacity) * 2 <= maxBufferCapacity THEN
+				newAutoDisposedPointerCount := TO_DWORD(TO_ULINT(_TaskMemory[taskIndex].BufferCapacity) * 2);
+			ELSE
+				newAutoDisposedPointerCount := TO_DWORD(requiredObjectCount);
+			END_IF
+
+			newAutoDisposedObjects := __NEW(POINTER TO IObject, newAutoDisposedPointerCount);
+
+			IF newAutoDisposedObjects = 0 THEN
+				RaiseAllocationFailure();
+			END_IF
+
+			IF _TaskMemory[taskIndex].ObjectCount > 0 THEN
+				Tc2_System.MEMCPY(
+					destAddr := newAutoDisposedObjects,
+					srcAddr := _TaskMemory[taskIndex].Objects,
+					n := TO_UDINT(TO_ULINT(XSIZEOF(POINTER TO IObject)) * TO_ULINT(_TaskMemory[taskIndex].ObjectCount))
+				);
+			END_IF
+
+			IF _TaskMemory[taskIndex].Objects <> 0 THEN
+				__DELETE(_TaskMemory[taskIndex].Objects);
+			END_IF
+
+			_TaskMemory[taskIndex].Objects := newAutoDisposedObjects;
+			_TaskMemory[taskIndex].BufferCapacity := newAutoDisposedPointerCount;
+			newAutoDisposedObjects := 0;
 		END_IF
 
-		IF _TaskMemory[taskIndex].Objects <> 0 THEN
-			__DELETE(_TaskMemory[taskIndex].Objects);
-		END_IF
+		_TaskMemory[taskIndex].Objects[_TaskMemory[taskIndex].ObjectCount] := autoDisposedObject;
+		_TaskMemory[taskIndex].ObjectCount := _TaskMemory[taskIndex].ObjectCount + 1;
 
-		_TaskMemory[taskIndex].Objects := newAutoDisposedObjects;
-		_TaskMemory[taskIndex].BufferCapacity := newAutoDisposedPointerCount;
-		newAutoDisposedObjects := 0;
+		RETURN;
 	END_IF
-
-	_TaskMemory[taskIndex].Objects[_TaskMemory[taskIndex].ObjectCount] := autoDisposedObject;
-	_TaskMemory[taskIndex].ObjectCount := _TaskMemory[taskIndex].ObjectCount + 1;
 __CATCH
 	Memory.TryReleaseDynamicMemory(address := newAutoDisposedObjects, isObject := FALSE);
 	Memory.TryReleaseDynamicObject(instance := autoDisposedObject);
 
 	RaiseAllocationFailure();
-__ENDTRY]]></ST>
+	RETURN;
+__ENDTRY
+
+Memory.TryReleaseDynamicObject(instance := autoDisposedObject);
+Tc2_System.F_RaiseException(ExceptionCode := __SYSTEM.ExceptionCode.RTSEXCPT_ACCESS_VIOLATION);]]></ST>
       </Implementation>
     </Method>
   </POU>

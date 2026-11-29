@@ -14,8 +14,9 @@ Provides the base lifecycle, state transitions, variable lookup and failure hand
 <description>
 Activities start from PASSIVE_READY, pause into PASSIVE_SUSPENDED, finish in PASSIVE_COMPLETED,
 PASSIVE_HALTED, PASSIVE_CANCELLED or PASSIVE_FAILED, and return to PASSIVE_READY through ACTIVE_RESETTING via
-RequestReset. Any uncaught exception in Execute, RequestStart, RequestSuspend, RequestCancel or RequestReset
-copies diagnostics into FailError, invokes OnFail once, starts OnFailing and rethrows the exception to the caller.
+RequestReset. Accepted requests update state immediately. The next Execute performs the initial step.
+An uncaught execution exception copies diagnostics into FailError, invokes OnFail once, starts OnFailing
+and rethrows the exception to the caller.
 If OnFailing returns WORK_IN_PROGRESS, the activity remains Busy in ACTIVE_FAILING until subsequent Execute calls
 complete child or task stopping and transition to PASSIVE_FAILED; otherwise it transitions directly to
 PASSIVE_FAILED. Diagnostic conversion failure stores fixed fallback text. FB_init stores the workflow association
@@ -42,6 +43,11 @@ VAR
 	_PreviousState : WORKFLOW_ELEMENT_STATE;
 	_StateChanged : BOOL;
 
+	// An accepted phase change is visible before this flag is consumed by Execute.
+	_InitialStepPending : BOOL;
+	// Remains set across a suspension before the first work step.
+	_FreshRunPending : BOOL;
+
 	_CancelReason : WSTRING(255);
 	_HaltReason : WSTRING(255);
 END_VAR]]></Declaration>
@@ -49,7 +55,7 @@ END_VAR]]></Declaration>
       <ST><![CDATA[]]></ST>
     </Implementation>
     <Folder Name="Methods to override" Id="{e7dec774-a925-4c60-82fb-0de6b314c0cf}" />
-    <Folder Name="Overriden methods" Id="{62d4e78a-f501-447a-9a03-7cb7d189b2ce}" />
+    <Folder Name="Overriden members" Id="{62d4e78a-f501-447a-9a03-7cb7d189b2ce}" />
     <Folder Name="Service methods" Id="{d209e4cb-f636-4994-9756-8ec05d532d51}" />
     <Property Name="Busy" Id="{4a27e4a6-049e-423b-bd5e-9b17f40d26c7}">
       <Declaration><![CDATA[(*!
@@ -105,8 +111,9 @@ PROPERTY FINAL CancelReason : REFERENCE TO WSTRING(255)]]></Declaration>
 <summary>Advances the current active state by one step and propagates failures.</summary>
 <description>
 Dispatches ACTIVE_RUNNING to OnRunning, ACTIVE_CANCELLING and ACTIVE_SUSPENDING to OnStopping,
-ACTIVE_RESETTING to OnResetting, and ACTIVE_FAILING to OnFailing. No-op in passive states. When an initial
-exception occurs, populates FailError, calls OnFail once, enters ACTIVE_FAILING if OnFailing returns
+ACTIVE_RESETTING to OnResetting, and ACTIVE_FAILING to OnFailing. The first call after acceptance supplies
+the corresponding entry flag once. No-op in passive states. When an initial exception occurs, populates
+FailError, calls OnFail once, enters ACTIVE_FAILING if OnFailing returns
 WORK_IN_PROGRESS or PASSIVE_FAILED otherwise, and rethrows the exception. A secondary exception inside
 OnFailing forces PASSIVE_FAILED and propagates.
 </description>
@@ -115,6 +122,8 @@ OnFailing forces PASSIVE_FAILED and propagates.
 {attribute 'estimated-stack-usage' := '16384'}
 METHOD FINAL Execute
 VAR
+	initialStep : BOOL;
+	startRunning : BOOL;
 	runningState : ACTIVITY_RUNNING_STATE;
 	stoppingState : ACTIVITY_STOPPING_STATE;
 	resettingState : ACTIVITY_RESETTING_STATE;
@@ -126,11 +135,19 @@ VAR
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[_StateChanged := FALSE;
+initialStep := _InitialStepPending;
+_InitialStepPending := FALSE;
 
 __TRY
 	CASE _State OF
 		WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING:
-			runningState := OnRunning(startRunning := FALSE, startResuming := FALSE, haltReason => haltReason);
+			startRunning := initialStep AND_THEN _FreshRunPending;
+			_FreshRunPending := FALSE;
+			runningState := OnRunning(
+				startRunning := startRunning,
+				startResuming := initialStep AND_THEN NOT startRunning,
+				haltReason => haltReason
+			);
 
 			CASE runningState OF
 				ACTIVITY_RUNNING_STATE.WORK_COMPLETED:
@@ -142,7 +159,11 @@ __TRY
 			END_CASE
 
 		WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING, WORKFLOW_ELEMENT_STATE.ACTIVE_SUSPENDING:
-			stoppingState := OnStopping(startCancelling := FALSE, startSuspending := FALSE, haltReason => haltReason);
+			stoppingState := OnStopping(
+				startCancelling := initialStep AND_THEN _State = WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING,
+				startSuspending := initialStep AND_THEN _State = WORKFLOW_ELEMENT_STATE.ACTIVE_SUSPENDING,
+				haltReason => haltReason
+			);
 
 			CASE stoppingState OF
 				ACTIVITY_STOPPING_STATE.WORK_STOPPED:
@@ -161,7 +182,7 @@ __TRY
 			END_CASE
 
 		WORKFLOW_ELEMENT_STATE.ACTIVE_RESETTING:
-			resettingState := OnResetting(startResetting := FALSE);
+			resettingState := OnResetting(startResetting := initialStep);
 
 			IF resettingState = ACTIVITY_RESETTING_STATE.WORK_RESET THEN
 				_FailError.Clear();
@@ -249,7 +270,7 @@ PROPERTY FINAL HaltReason : REFERENCE TO WSTRING(255)]]></Declaration>
         </Implementation>
       </Get>
     </Property>
-    <Method Name="handleException" Id="{a2f46e54-8b11-4431-a8d7-849983a96601}" FolderPath="Service methods\">
+    <Method Name="handleException" Id="{a2f46e54-8b11-4431-a8d7-849983a96601}">
       <Declaration><![CDATA[(*
 Records FailError, invokes OnFail and OnFailing, transitions to ACTIVE_FAILING or PASSIVE_FAILED, and rethrows.
 
@@ -335,7 +356,7 @@ END_IF
 TOF_Core.ExceptionManager.Throw(exception := exception);]]></ST>
       </Implementation>
     </Method>
-    <Method Name="IsVariableScopeBusy" Id="{91e4b308-5d27-4a69-8f13-2c70d48e6b54}" FolderPath="Overriden methods\">
+    <Method Name="IsVariableScopeBusy" Id="{91e4b308-5d27-4a69-8f13-2c70d48e6b54}" FolderPath="Overriden members\">
       <Declaration><![CDATA[(*!
 <summary>Reports whether variable registration or declaration is blocked by activity or workflow execution.</summary>
 *)
@@ -386,7 +407,7 @@ END_VAR]]></Declaration>
         <ST><![CDATA[OnFailing := ACTIVITY_FAILING_STATE.WORK_FAILED;]]></ST>
       </Implementation>
     </Method>
-    <Method Name="OnLocalVariableDeclared" Id="{4c82d109-6f35-4b81-a927-3e50c48f7d62}" FolderPath="Overriden methods\">
+    <Method Name="OnLocalVariableDeclared" Id="{4c82d109-6f35-4b81-a927-3e50c48f7d62}" FolderPath="Overriden members\">
       <Declaration><![CDATA[(*!
 <summary>Synchronizes the embedded variable reset scope with the activity variable bindings.</summary>
 *)
@@ -399,12 +420,12 @@ METHOD PROTECTED OnLocalVariableDeclared]]></Declaration>
       <Declaration><![CDATA[(*!
 <summary>Performs one step of resetting the activity back to PASSIVE_READY.</summary>
 <description>
-Called with startResetting := TRUE from RequestReset and with startResetting := FALSE on subsequent Execute
-calls while in ACTIVE_RESETTING. Return WORK_RESET when internal state, cursors and child activities are ready
+Called by the first Execute after RequestReset with startResetting := TRUE, and by subsequent Execute calls
+with startResetting := FALSE while in ACTIVE_RESETTING. Return WORK_RESET when internal state, cursors and child activities are ready
 for a fresh start, or WORK_IN_PROGRESS when additional Execute cycles are required. The default implementation
 returns WORK_RESET immediately.
 </description>
-<param name="startResetting">TRUE on the initial call from RequestReset; FALSE on cyclic Execute calls.</param>
+<param name="startResetting">TRUE on the first Execute after RequestReset.</param>
 *)
 METHOD PROTECTED OnResetting : ACTIVITY_RESETTING_STATE
 VAR_INPUT
@@ -418,13 +439,13 @@ END_VAR]]></Declaration>
       <Declaration><![CDATA[(*!
 <summary>Performs one step of activity execution in ACTIVE_RUNNING.</summary>
 <description>
-Called with startRunning := TRUE on a fresh start from PASSIVE_READY, with startResuming := TRUE when resuming
-from PASSIVE_SUSPENDED, and with both flags FALSE on subsequent cyclic Execute calls. Return WORK_IN_PROGRESS
-to continue running, WORK_COMPLETED when finished, or WORK_HALTED with haltReason when stopped by internal
-logic.
+The first work step uses startRunning := TRUE, including a run suspended before that step and later resumed.
+Resuming after any work step uses startResuming := TRUE. Subsequent cyclic calls use both flags FALSE.
+Return WORK_IN_PROGRESS to continue running, WORK_COMPLETED when finished, or WORK_HALTED with haltReason
+when stopped by internal logic.
 </description>
-<param name="startRunning">TRUE on the initial call of a fresh start from PASSIVE_READY.</param>
-<param name="startResuming">TRUE on the initial call when resuming from PASSIVE_SUSPENDED.</param>
+<param name="startRunning">TRUE on the first work step of a fresh run, even after an early pause.</param>
+<param name="startResuming">TRUE on the first step of a resume after work has already started.</param>
 <param name="haltReason">Diagnostic reason when returning WORK_HALTED.</param>
 *)
 METHOD PROTECTED ABSTRACT OnRunning : ACTIVITY_RUNNING_STATE
@@ -443,13 +464,14 @@ END_VAR]]></Declaration>
       <Declaration><![CDATA[(*!
 <summary>Performs one step of cooperative stopping in ACTIVE_CANCELLING or ACTIVE_SUSPENDING.</summary>
 <description>
-Called with startCancelling := TRUE from RequestCancel, startSuspending := TRUE from RequestSuspend, and with
-both flags FALSE on subsequent cyclic Execute calls. Return WORK_IN_PROGRESS while stopping continues,
+Called by the first Execute after RequestCancel or RequestSuspend with the corresponding flag set.
+Both flags are FALSE on subsequent Execute calls. Stopping can be requested before the first work step.
+Leave operations that have never started untouched. Return WORK_IN_PROGRESS while stopping continues,
 WORK_STOPPED when the requested cancel or suspend state is reached, WORK_COMPLETED if work completed during
 stopping, or WORK_HALTED with haltReason.
 </description>
-<param name="startCancelling">TRUE on the initial call from RequestCancel.</param>
-<param name="startSuspending">TRUE on the initial call from RequestSuspend.</param>
+<param name="startCancelling">TRUE on the first Execute after RequestCancel.</param>
+<param name="startSuspending">TRUE on the first Execute after RequestSuspend.</param>
 <param name="haltReason">Diagnostic reason when returning WORK_HALTED.</param>
 *)
 METHOD PROTECTED ABSTRACT OnStopping : ACTIVITY_STOPPING_STATE
@@ -537,12 +559,11 @@ END_IF]]></ST>
     </Method>
     <Method Name="RequestCancel" Id="{b3ceac03-f171-4dc0-9de1-bd85e0183af2}">
       <Declaration><![CDATA[(*!
-<summary>Requests cooperative cancellation of the activity and runs the initial stopping step.</summary>
+<summary>Requests cooperative cancellation.</summary>
 <description>
-No-op when the current state cannot transition to ACTIVE_CANCELLING. Stores the cancellation reason,
-transitions to ACTIVE_CANCELLING and invokes OnStopping(TRUE, FALSE). Transitions immediately to
-PASSIVE_CANCELLED, PASSIVE_COMPLETED or PASSIVE_HALTED when stopping finishes in one step. On exception,
-transitions to PASSIVE_FAILED, populates FailError, calls OnFail and rethrows.
+Sets ACTIVE_CANCELLING and records the cancellation reason on acceptance. The next Execute calls
+OnStopping with startCancelling := TRUE. Subsequent Execute calls continue stopping if needed.
+Returns TRUE when accepted or FALSE when the current state rejects the transition.
 </description>
 <param name="reason">Diagnostic reason for cancellation.</param>
 *)
@@ -553,11 +574,6 @@ END_VAR
 VAR
 	formattedLogMessage : TOF_Core.ERROR_MESSAGE;
 	ownerWorkflow : IWorkflow;
-
-	exceptionCode : __SYSTEM.ExceptionCode;
-
-	stoppingState : ACTIVITY_STOPPING_STATE;
-	haltReason : WSTRING(255);
 END_VAR
 VAR CONSTANT
 	targetState : WORKFLOW_ELEMENT_STATE := WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING;
@@ -578,51 +594,29 @@ IF ownerWorkflow = 0 OR_ELSE ownerWorkflow.LogStateChanges THEN
 END_IF
 
 IF NOT Workflows.ValidateTransition(currentState := _State, newState := targetState) THEN
-	RequestCancel := FALSE;
 	RETURN;
 END_IF
 
 SetNewState(newState := targetState);
 _CancelReason := reason;
-
-__TRY
-	stoppingState := OnStopping(startCancelling := TRUE, startSuspending := FALSE, haltReason => haltReason);
-
-	CASE stoppingState OF
-		ACTIVITY_STOPPING_STATE.WORK_STOPPED:
-			SetNewState(newState := WORKFLOW_ELEMENT_STATE.PASSIVE_CANCELLED);
-
-		ACTIVITY_STOPPING_STATE.WORK_COMPLETED:
-			SetNewState(newState := WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED);
-
-		ACTIVITY_STOPPING_STATE.WORK_HALTED:
-			_HaltReason := haltReason;
-			SetNewState(newState := WORKFLOW_ELEMENT_STATE.PASSIVE_HALTED);
-	END_CASE
-__CATCH(exceptionCode)
-	handleException(exceptionCode := exceptionCode, catchPointPOUName := __POUNAME(), catchPointPosition := __POSITION());
-__ENDTRY
-
+_InitialStepPending := TRUE;
 RequestCancel := TRUE;]]></ST>
       </Implementation>
     </Method>
     <Method Name="RequestReset" Id="{b882054b-41a4-4a62-9946-6bd084653f81}">
       <Declaration><![CDATA[(*!
-<summary>Requests resetting from a finished passive state and runs the initial resetting step.</summary>
+<summary>Requests resetting from a finished passive state.</summary>
 <description>
-Permitted from PASSIVE_COMPLETED, PASSIVE_HALTED, PASSIVE_CANCELLED and PASSIVE_FAILED; no-op in other states.
-Transitions to ACTIVE_RESETTING and invokes OnResetting(startResetting := TRUE). When WORK_RESET is returned immediately, clears
-FailError, CancelReason and HaltReason and transitions to PASSIVE_READY in the same call. On exception,
-transitions to PASSIVE_FAILED, populates FailError, calls OnFail and rethrows.
+Permitted from PASSIVE_COMPLETED, PASSIVE_HALTED, PASSIVE_CANCELLED and PASSIVE_FAILED.
+Acceptance sets ACTIVE_RESETTING. The next Execute starts OnResetting. Successful completion
+clears diagnostics and restores declared values before publishing PASSIVE_READY.
+Returns TRUE when accepted or FALSE when the current state rejects the transition.
 </description>
 *)
 METHOD FINAL RequestReset : BOOL
 VAR
 	formattedLogMessage : TOF_Core.ERROR_MESSAGE;
 	ownerWorkflow : IWorkflow;
-
-	exceptionCode : __SYSTEM.ExceptionCode;
-	resettingState : ACTIVITY_RESETTING_STATE;
 END_VAR
 VAR CONSTANT
 	targetState : WORKFLOW_ELEMENT_STATE := WORKFLOW_ELEMENT_STATE.ACTIVE_RESETTING;
@@ -643,51 +637,28 @@ IF ownerWorkflow = 0 OR_ELSE ownerWorkflow.LogStateChanges THEN
 END_IF
 
 IF NOT Workflows.ValidateTransition(currentState := _State, newState := targetState) THEN
-	RequestReset := FALSE;
 	RETURN;
 END_IF
 
 SetNewState(newState := targetState);
-
-__TRY
-	resettingState := OnResetting(startResetting := TRUE);
-
-	IF resettingState = ACTIVITY_RESETTING_STATE.WORK_RESET THEN
-		_FailError.Clear();
-		_CancelReason := "";
-		_HaltReason := "";
-		SetNewState(newState := WORKFLOW_ELEMENT_STATE.PASSIVE_READY);
-	END_IF
-__CATCH(exceptionCode)
-	handleException(exceptionCode := exceptionCode, catchPointPOUName := __POUNAME(), catchPointPosition := __POSITION());
-__ENDTRY
-
+_InitialStepPending := TRUE;
 RequestReset := TRUE;]]></ST>
       </Implementation>
     </Method>
     <Method Name="RequestStart" Id="{09722d60-5a50-4ba0-834d-aa751d69d95a}">
       <Declaration><![CDATA[(*!
-<summary>
-Requests a fresh start from PASSIVE_READY or resumes from PASSIVE_SUSPENDED and runs the initial step.
-</summary>
+<summary>Requests a fresh start or resume.</summary>
 <description>
-No-op when the current state cannot transition to ACTIVE_RUNNING. Clears prior run diagnostics, transitions to
-ACTIVE_RUNNING and invokes OnRunning. Transitions immediately to PASSIVE_COMPLETED or PASSIVE_HALTED if
-finished in one step. On exception, transitions to PASSIVE_FAILED, populates FailError, calls OnFail and
-rethrows.
+Acceptance sets ACTIVE_RUNNING and clears prior run diagnostics. The next Execute calls OnRunning
+to start a fresh run or resume a suspended one. A run suspended before its first step starts fresh
+when it is eventually executed.
+Returns TRUE when accepted or FALSE when the current state rejects the transition.
 </description>
 *)
 METHOD FINAL RequestStart : BOOL
 VAR
 	formattedLogMessage : TOF_Core.ERROR_MESSAGE;
 	ownerWorkflow : IWorkflow;
-
-	resuming : BOOL;
-
-	exceptionCode : __SYSTEM.ExceptionCode;
-
-	runningState : ACTIVITY_RUNNING_STATE;
-	haltReason : WSTRING(255);
 END_VAR
 VAR CONSTANT
 	targetState : WORKFLOW_ELEMENT_STATE := WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING;
@@ -711,51 +682,28 @@ IF NOT Workflows.ValidateTransition(currentState := _State, newState := targetSt
 	RETURN;
 END_IF
 
-resuming := _State = WORKFLOW_ELEMENT_STATE.PASSIVE_SUSPENDED;
-
+_FreshRunPending := _FreshRunPending OR_ELSE _State = WORKFLOW_ELEMENT_STATE.PASSIVE_READY;
 SetNewState(newState := targetState);
-
 _FailError.Clear();
 _CancelReason := "";
 _HaltReason := "";
-
-__TRY
-	runningState := OnRunning(startRunning := NOT resuming, startResuming := resuming, haltReason => haltReason);
-
-	CASE runningState OF
-		ACTIVITY_RUNNING_STATE.WORK_COMPLETED:
-			SetNewState(newState := WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED);
-
-		ACTIVITY_RUNNING_STATE.WORK_HALTED:
-			_HaltReason := haltReason;
-			SetNewState(newState := WORKFLOW_ELEMENT_STATE.PASSIVE_HALTED);
-	END_CASE
-__CATCH(exceptionCode)
-	handleException(exceptionCode := exceptionCode, catchPointPOUName := __POUNAME(), catchPointPosition := __POSITION());
-__ENDTRY
-
+_InitialStepPending := TRUE;
 RequestStart := TRUE;]]></ST>
       </Implementation>
     </Method>
     <Method Name="RequestSuspend" Id="{2ed6294f-7e81-48bb-96fc-22593c00015d}">
       <Declaration><![CDATA[(*!
-<summary>Requests cooperative suspension from ACTIVE_RUNNING and runs the initial stopping step.</summary>
+<summary>Requests cooperative suspension.</summary>
 <description>
-No-op when the current state cannot transition to ACTIVE_SUSPENDING. Transitions to ACTIVE_SUSPENDING and
-invokes OnStopping(FALSE, TRUE). Transitions immediately to PASSIVE_SUSPENDED, PASSIVE_COMPLETED or
-PASSIVE_HALTED if stopping finishes in one step. On exception, transitions to PASSIVE_FAILED, populates
-FailError, calls OnFail and rethrows.
+Acceptance sets ACTIVE_SUSPENDING. The next Execute calls OnStopping with startSuspending := TRUE.
+Subsequent Execute calls continue pausing if needed.
+Returns TRUE when accepted or FALSE when the current state rejects the transition.
 </description>
 *)
 METHOD FINAL RequestSuspend : BOOL
 VAR
 	formattedLogMessage : TOF_Core.ERROR_MESSAGE;
 	ownerWorkflow : IWorkflow;
-
-	exceptionCode : __SYSTEM.ExceptionCode;
-
-	stoppingState : ACTIVITY_STOPPING_STATE;
-	haltReason : WSTRING(255);
 END_VAR
 VAR CONSTANT
 	targetState : WORKFLOW_ELEMENT_STATE := WORKFLOW_ELEMENT_STATE.ACTIVE_SUSPENDING;
@@ -776,30 +724,11 @@ IF ownerWorkflow = 0 OR_ELSE ownerWorkflow.LogStateChanges THEN
 END_IF
 
 IF NOT Workflows.ValidateTransition(currentState := _State, newState := targetState) THEN
-	RequestSuspend := FALSE;
 	RETURN;
 END_IF
 
 SetNewState(newState := targetState);
-
-__TRY
-	stoppingState := OnStopping(startCancelling := FALSE, startSuspending := TRUE, haltReason => haltReason);
-
-	CASE stoppingState OF
-		ACTIVITY_STOPPING_STATE.WORK_STOPPED:
-			SetNewState(newState := WORKFLOW_ELEMENT_STATE.PASSIVE_SUSPENDED);
-
-		ACTIVITY_STOPPING_STATE.WORK_COMPLETED:
-			SetNewState(newState := WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED);
-
-		ACTIVITY_STOPPING_STATE.WORK_HALTED:
-			_HaltReason := haltReason;
-			SetNewState(newState := WORKFLOW_ELEMENT_STATE.PASSIVE_HALTED);
-	END_CASE
-__CATCH(exceptionCode)
-	handleException(exceptionCode := exceptionCode, catchPointPOUName := __POUNAME(), catchPointPosition := __POSITION());
-__ENDTRY
-
+_InitialStepPending := TRUE;
 RequestSuspend := TRUE;]]></ST>
       </Implementation>
     </Method>
@@ -862,6 +791,7 @@ IF ownerWorkflow = 0 OR_ELSE ownerWorkflow.LogStateChanges THEN
 END_IF
 
 IF _State = WORKFLOW_ELEMENT_STATE.ACTIVE_RESETTING AND_THEN newState = WORKFLOW_ELEMENT_STATE.PASSIVE_READY THEN
+	_FreshRunPending := FALSE;
 	_VariableResetScope.Restore();
 END_IF
 
@@ -983,7 +913,7 @@ IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
 END_IF]]></ST>
       </Implementation>
     </Method>
-    <Property Name="VariableScopeOwnerKind" Id="{7d28f419-3e65-4b82-9a14-6c50d27e8f31}" FolderPath="Overriden methods\">
+    <Property Name="VariableScopeOwnerKind" Id="{7d28f419-3e65-4b82-9a14-6c50d27e8f31}" FolderPath="Overriden members\">
       <Declaration><![CDATA[(*!
 <summary>Returns the diagnostic owner kind label ('activity') for variable registration errors.</summary>
 *)

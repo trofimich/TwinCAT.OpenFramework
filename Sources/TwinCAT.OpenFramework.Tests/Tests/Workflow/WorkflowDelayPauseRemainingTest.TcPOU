@@ -34,7 +34,8 @@ END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
     </Implementation>
-    <Method Name="OnBeforeTest" Id="{3c2e52fe-0c89-477e-84d8-93428dfcff56}">
+    <Folder Name="Overriden methods" Id="{fe5ae89f-7a4d-4497-aef6-3fc84c649230}" />
+    <Method Name="OnBeforeTest" Id="{3c2e52fe-0c89-477e-84d8-93428dfcff56}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(* Starts a fresh timing run using the independent task-clock deadline. *)
 METHOD PROTECTED OnBeforeTest]]></Declaration>
       <Implementation>
@@ -44,7 +45,7 @@ _ActiveTicks := 0;
 _LastObservedAt := 0;]]></ST>
       </Implementation>
     </Method>
-    <Method Name="ExecuteTest" Id="{736ba94b-0e37-455f-b165-4d6a2fab9357}">
+    <Method Name="ExecuteTest" Id="{736ba94b-0e37-455f-b165-4d6a2fab9357}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(*
 Advances one step of suspension, resume, completion or fresh-run timing.
 
@@ -95,33 +96,23 @@ CASE _Phase OF
 		_SegmentStartedAt := currentTaskTime;
 		_Delay.Interval := interval;
 		_Delay.RequestStart();
+		_Delay.Execute();
 		_Phase := DELAY_PAUSE_TEST_PHASE.FIRST_RUNNING;
 
 	DELAY_PAUSE_TEST_PHASE.FIRST_RUNNING,
 	DELAY_PAUSE_TEST_PHASE.SECOND_RUNNING:
-		_Delay.Execute();
-
-		IF _Delay.State <> TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING THEN
-			assertions.ThatBool(
-				actual := FALSE,
-				message := TO_WSTRING(TOF_Core.Strings.Concat255(
-					'Delay before pause: phase=', TO_STRING(_Phase), ', state=', TO_STRING(_Delay.State),
-					', segment ms=', TO_STRING((currentTaskTime - _SegmentStartedAt) / ticksPerMillisecond),
-					', gap ms=', TO_STRING(observationGap / ticksPerMillisecond),
-					', active ms=', TO_STRING(_ActiveTicks / ticksPerMillisecond)
-				))
-			).IsTrue();
-			_Phase := DELAY_PAUSE_TEST_PHASE.FINISHED;
-
-			RETURN;
-		END_IF
-
 		IF currentTaskTime - _SegmentStartedAt >= TO_ULINT(beforePause) * ticksPerMillisecond THEN
 			_ActiveTicks := _ActiveTicks + currentTaskTime - _SegmentStartedAt;
 			_Delay.RequestSuspend();
 			assertions.ThatBool(
+				actual := _Delay.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_SUSPENDING,
+				message := "Suspend must publish SUSPENDING before the stopping step"
+			).IsTrue();
+
+			_Delay.Execute();
+			assertions.ThatBool(
 				actual := _Delay.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_SUSPENDED,
-				message := "Suspension must stop the timer segment immediately"
+				message := "The first stopping Execute must capture the elapsed segment and suspend"
 			).IsTrue();
 			assertions.ThatBool(
 				actual := _Delay.Interval = interval,
@@ -134,18 +125,20 @@ CASE _Phase OF
 			ELSE
 				_Phase := DELAY_PAUSE_TEST_PHASE.SECOND_PAUSE;
 			END_IF
+		ELSE
+			_Delay.Execute();
+
+			assertions.ThatBool(
+				actual := _Delay.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING,
+				message := "Delay must stay active before the first pause observation"
+			).IsTrue();
 		END_IF
 
 	DELAY_PAUSE_TEST_PHASE.FIRST_PAUSE,
 	DELAY_PAUSE_TEST_PHASE.SECOND_PAUSE:
-		_Delay.Execute();
-		assertions.ThatBool(
-			actual := _Delay.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_SUSPENDED,
-			message := "Executing a suspended delay must not consume the remaining duration"
-		).IsTrue();
-
 		IF currentTaskTime - _PausedAt >= TO_ULINT(pauseDuration) * ticksPerMillisecond THEN
 			_Delay.RequestStart();
+			_Delay.Execute();
 			assertions.ThatBool(
 				actual := _Delay.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING,
 				message := "Long suspension must leave a positive active remainder after resume"
@@ -157,6 +150,12 @@ CASE _Phase OF
 			ELSE
 				_Phase := DELAY_PAUSE_TEST_PHASE.REMAINING_RUNNING;
 			END_IF
+		ELSE
+			_Delay.Execute();
+			assertions.ThatBool(
+				actual := _Delay.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_SUSPENDED,
+				message := "Executing a suspended delay must preserve its remaining duration"
+			).IsTrue();
 		END_IF
 
 	DELAY_PAUSE_TEST_PHASE.REMAINING_RUNNING,
@@ -175,26 +174,11 @@ CASE _Phase OF
 				message := "Completion must retain the active remainder instead of restarting the full interval"
 			).IsTrue();
 			_Delay.RequestReset();
-			assertions.ThatBool(
-				actual := _Delay.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY,
-				message := "Reset after completion must prepare a fresh delay"
-			).IsTrue();
 
 			IF _Phase = DELAY_PAUSE_TEST_PHASE.REMAINING_RUNNING THEN
-				assertions.ThatBool(
-					actual := _Delay.Interval = interval,
-					message := "Reset must preserve configured Interval"
-				).IsTrue();
-				_ActiveTicks := 0;
-				_SegmentStartedAt := currentTaskTime;
-				_Delay.RequestStart();
-				assertions.ThatBool(
-					actual := _Delay.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING,
-					message := "Fresh start must clear previously accumulated active time"
-				).IsTrue();
-				_Phase := DELAY_PAUSE_TEST_PHASE.FRESH_RUNNING;
+				_Phase := DELAY_PAUSE_TEST_PHASE.RESETTING_REMAINDER;
 			ELSE
-				_Phase := DELAY_PAUSE_TEST_PHASE.FINISHED;
+				_Phase := DELAY_PAUSE_TEST_PHASE.RESETTING_FRESH;
 			END_IF
 		ELSE
 			assertions.ThatBool(
@@ -206,6 +190,40 @@ CASE _Phase OF
 				message := "Delay must complete by the active interval plus timer quantization"
 			).IsTrue();
 		END_IF
+
+	DELAY_PAUSE_TEST_PHASE.RESETTING_REMAINDER,
+	DELAY_PAUSE_TEST_PHASE.RESETTING_FRESH:
+		_Delay.Execute();
+		assertions.ThatBool(
+			actual := _Delay.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY AND_THEN _Delay.Interval = interval,
+			message := "Reset must rearm Delay and preserve the configured interval"
+		).IsTrue();
+
+		IF _Phase = DELAY_PAUSE_TEST_PHASE.RESETTING_REMAINDER THEN
+			_Phase := DELAY_PAUSE_TEST_PHASE.FRESH_START;
+		ELSE
+			_Phase := DELAY_PAUSE_TEST_PHASE.FINISHED;
+		END_IF
+
+	DELAY_PAUSE_TEST_PHASE.FRESH_START:
+		// In this run the command arrives after the scheduled execution call.
+		_Delay.Execute();
+		_Delay.RequestStart();
+		assertions.ThatBool(
+			actual := _Delay.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING,
+			message := "A late request still publishes RUNNING immediately"
+		).IsTrue();
+		_Phase := DELAY_PAUSE_TEST_PHASE.FRESH_ANCHOR;
+
+	DELAY_PAUSE_TEST_PHASE.FRESH_ANCHOR:
+		_ActiveTicks := 0;
+		_SegmentStartedAt := currentTaskTime;
+		_Delay.Execute();
+		assertions.ThatBool(
+			actual := _Delay.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING,
+			message := "Fresh start must clear previously accumulated active time"
+		).IsTrue();
+		_Phase := DELAY_PAUSE_TEST_PHASE.FRESH_RUNNING;
 END_CASE
 
 _LastObservedAt := currentTaskTime;
@@ -215,7 +233,7 @@ IF _Phase <> DELAY_PAUSE_TEST_PHASE.FINISHED THEN
 END_IF]]></ST>
       </Implementation>
     </Method>
-    <Method Name="OnAfterTest" Id="{649c53ff-ab47-48bb-abac-dc3fececa226}">
+    <Method Name="OnAfterTest" Id="{649c53ff-ab47-48bb-abac-dc3fececa226}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(*
 Cancels a running or suspended delay and checks that reset leaves it ready.
 
@@ -223,12 +241,21 @@ DelayActivity uses an in-place timer. Cleanup completes without another PLC cycl
 *)
 METHOD PROTECTED OnAfterTest]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF _Delay.CancellingAllowed THEN
+        <ST><![CDATA[IF _Delay.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_SUSPENDING THEN
+	_Delay.Execute();
+END_IF
+
+IF _Delay.CancellingAllowed THEN
 	_Delay.RequestCancel(reason := "Timing scenario teardown");
+	_Delay.Execute();
 END_IF
 
 IF _Delay.ResettingAllowed THEN
 	_Delay.RequestReset();
+END_IF
+
+IF _Delay.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RESETTING THEN
+	_Delay.Execute();
 END_IF
 
 IF _Delay.State <> TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY THEN

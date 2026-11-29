@@ -10,7 +10,7 @@ License: https://opensource.org/license/mit
 (*
 Checks numbered UTF-16 records and file rotation in an exclusively owned directory.
 
-One task writes 49 records, stops the logger and reads the five generated files before removal.
+One task fills and drains the ring, writes one more record, then stops and reads the files before removal.
 A 30-second scenario deadline includes preparation and readback. Failures retain cooperative cleanup
 without a forced deadline. Reset the runner only after completion.
 *)
@@ -22,11 +22,15 @@ VAR_STAT
 	{attribute 'hide'}
 	_ClassName : STRING := __POUNAME();
 END_VAR
+VAR CONSTANT
+	_MaxRecordsPerFile : UINT := 10;
+	_MaxQueuedRecordsForTest : UINT := 50;
+END_VAR
 VAR
 	_SimpleTextFileLogger : TOF_Loggers.SimpleTextFileLogger(
 		directoryPath := 'C:\OpenFrameworkTests\Logger_Smoke',
 		logFilePrefix := 'Log',
-		maxRecordsPerFile := 10,
+		maxRecordsPerFile := _MaxRecordsPerFile,
 		directoryPathType := Tc2_System.E_OpenPath.PATH_GENERIC,
 		timeout := Tc2_System.Global_Variables.DEFAULT_ADS_TIMEOUT,
 		amsNetId := ''
@@ -44,11 +48,19 @@ END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
     </Implementation>
-    <Method Name="OnBeforeTest" Id="{0c5e017a-5b58-49a3-aa83-97f04b3c3c09}">
+    <Folder Name="Overriden methods" Id="{5a41bf82-c659-478b-8efc-2b61fd78d445}" />
+    <Method Name="OnBeforeTest" Id="{0c5e017a-5b58-49a3-aa83-97f04b3c3c09}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(* Rearms the owned directory, logger and scenario clock before each run. *)
 METHOD PROTECTED OnBeforeTest]]></Declaration>
       <Implementation>
         <ST><![CDATA[_Timeout := T#0S;
+
+IF TOF_Loggers.Parameters.MAX_PENDING_LOG_MESSAGES = 0
+	OR_ELSE TOF_Loggers.Parameters.MAX_PENDING_LOG_MESSAGES > _MaxQueuedRecordsForTest
+THEN
+	RecordFailure(message := "The fixture requires a log queue capacity between 1 and 50");
+	RETURN;
+END_IF
 
 IF _SimpleTextFileLogger.State = TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED THEN
 	RecordFailure(message := "File logger remains in terminal failure");
@@ -75,11 +87,12 @@ _Deadline(IN := FALSE, PT := T#30S);]]></ST>
       </Implementation>
     </Method>
     <Method Name="advanceScenario" Id="{0e5ee68c-f51d-4abb-9eb4-a5c58c84d940}">
-      <Declaration><![CDATA[(* Advances preparation, one numbered write, stopping or readback within the scenario deadline. *)
+      <Declaration><![CDATA[(* Advances preparation, ring fill and drain, stopping or readback within the scenario deadline. *)
 METHOD PRIVATE advanceScenario
 VAR
-	logMessage : TOF_Core.ERROR_MESSAGE;
-	expectedRecord : WSTRING(255);
+	expectedRecordCount : UDINT;
+	expectedFileCount : UDINT;
+	i : UINT;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[_Deadline(IN := TRUE, PT := T#30S);
@@ -110,32 +123,31 @@ CASE _Phase OF
 		END_IF
 
 	LOGGER_FILE_TEST_PHASE.SEND_MESSAGES:
-		_Number := _Number + 1;
-		logMessage := TOF_Core.WideStrings.Concat255("This is log message #", TO_WSTRING(_Number));
-		expectedRecord := TOF_Core.WideStrings.Concat255(
-			"#",
-			TO_WSTRING(_Number),
-			": [INFORMATION] This is log message #",
-			TO_WSTRING(_Number)
-		);
+		IF _Number = 0 THEN
+			FOR i := 1 TO TOF_Loggers.Parameters.MAX_PENDING_LOG_MESSAGES DO
+				IF NOT enqueueRecord() THEN
+					RETURN;
+				END_IF
+			END_FOR
 
-		IF NOT _LogDirectory.ExpectRecord(text := expectedRecord) THEN
-			_Failure := TOF_Core.WideStrings.Concat255("Cannot register expected record ", TO_WSTRING(_Number));
-			RETURN;
-		END_IF
-
-		IF NOT _SimpleTextFileLogger.TryLogMessage(
-			category := TOF_Core.LOG_CATEGORY.INFORMATION,
-			message := logMessage,
-			messageNumber := _Number
-		) THEN
-			_Failure := TOF_Core.WideStrings.Concat255("Logger rejected record ", TO_WSTRING(_Number));
-			RETURN;
+			IF _SimpleTextFileLogger.TryLogMessage(
+				category := TOF_Core.LOG_CATEGORY.INFORMATION,
+				message := "Unexpected overflow record"
+			) THEN
+				_Failure := "Full file logger queue accepted an extra record";
+				RETURN;
+			END_IF
 		END_IF
 
 		_SimpleTextFileLogger.Execute();
 
-		IF _Number = 49 THEN
+		IF _SimpleTextFileLogger.State = TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.LOGGING
+			AND_THEN NOT _SimpleTextFileLogger.Busy
+		THEN
+			IF NOT enqueueRecord() THEN
+				RETURN;
+			END_IF
+
 			IF NOT _SimpleTextFileLogger.Stop() THEN
 				_Failure := "File logger refused normal stopping";
 			END_IF
@@ -163,12 +175,15 @@ CASE _Phase OF
 		_LogDirectory.Cleanup();
 
 		IF _LogDirectory.CleanupComplete THEN
-			IF _LogDirectory.FileCount <> 5 THEN
-				_Failure := "Forty-nine records must rotate into five files";
-			ELSIF _LogDirectory.LargestFileRecordCount > 10 THEN
-				_Failure := "A rotated log file exceeded its ten-record limit";
-			ELSIF _LogDirectory.RecordCount <> 49 THEN
-				_Failure := "Readback must contain forty-nine records";
+			expectedRecordCount := TO_UDINT(TOF_Loggers.Parameters.MAX_PENDING_LOG_MESSAGES) + 1;
+			expectedFileCount := (expectedRecordCount + _MaxRecordsPerFile - 1) / _MaxRecordsPerFile;
+
+			IF _LogDirectory.FileCount <> expectedFileCount THEN
+				_Failure := "The accepted records produced an unexpected number of files";
+			ELSIF _LogDirectory.LargestFileRecordCount <> MIN(expectedRecordCount, TO_UDINT(_MaxRecordsPerFile)) THEN
+				_Failure := "The largest log file did not contain the expected number of records";
+			ELSIF _LogDirectory.RecordCount <> expectedRecordCount THEN
+				_Failure := "Readback must contain the full batch and its post-drain record";
 			END_IF
 
 			_Phase := LOGGER_FILE_TEST_PHASE.COMPLETE;
@@ -180,7 +195,41 @@ IF _SimpleTextFileLogger.State = TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.FAILE
 END_IF]]></ST>
       </Implementation>
     </Method>
-    <Method Name="ExecuteTest" Id="{4de6593c-96d4-4f46-a127-0397c8fddad7}">
+    <Method Name="enqueueRecord" Id="{51ec3fc8-7233-4363-a5b8-0b129b3b61dc}">
+      <Declaration><![CDATA[(* Submits a numbered record and registers its expected on-disk representation. *)
+METHOD PRIVATE enqueueRecord : BOOL
+VAR
+	logMessage : TOF_Core.ERROR_MESSAGE;
+	expectedRecord : WSTRING(255);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Number := _Number + 1;
+logMessage := TOF_Core.WideStrings.Concat255("This is log message #", TO_WSTRING(_Number));
+expectedRecord := TOF_Core.WideStrings.Concat255(
+	"#",
+	TO_WSTRING(_Number),
+	": [INFORMATION] This is log message #",
+	TO_WSTRING(_Number)
+);
+
+IF NOT _LogDirectory.ExpectRecord(text := expectedRecord) THEN
+	_Failure := TOF_Core.WideStrings.Concat255("Cannot register expected record ", TO_WSTRING(_Number));
+	RETURN;
+END_IF
+
+IF NOT _SimpleTextFileLogger.TryLogMessage(
+	category := TOF_Core.LOG_CATEGORY.INFORMATION,
+	message := logMessage,
+	messageNumber := _Number
+) THEN
+	_Failure := TOF_Core.WideStrings.Concat255("Logger rejected record ", TO_WSTRING(_Number));
+	RETURN;
+END_IF
+
+enqueueRecord := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="ExecuteTest" Id="{4de6593c-96d4-4f46-a127-0397c8fddad7}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(* Retains scenario failures until the logger drains and directory cleanup completes. *)
 METHOD PROTECTED ExecuteTest : TOF_Testing.TEST_CYCLE_RESULT]]></Declaration>
       <Implementation>

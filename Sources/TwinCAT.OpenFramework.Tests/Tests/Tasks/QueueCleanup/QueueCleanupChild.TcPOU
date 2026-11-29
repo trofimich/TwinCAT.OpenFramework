@@ -15,8 +15,8 @@ Execute and Cancel exceptions reach the parent queue while remaining RUNNING. De
 these faults inside the child and would not exercise the queue's handling of a throwing ITask. Use Task
 descendants for ordinary lifecycle tests; this fixture models the interface failure boundary. One owner drives
 it. Configure inputs before Start; HoldCleanup may be cleared between calls to release the artificial hold.
-Cancellation needs three successful Execute steps; injected cleanup failures do not count as steps. Public
-outputs are observations only. Uses no hardware; exceptions are cleaned at the PLC task boundary.
+Cancellation needs three successful Execute steps; injected cleanup failures do not count as steps.
+The original cancellation reason and message remain observable until Reset. Uses no hardware.
 *)
 
 FUNCTION_BLOCK QueueCleanupChild EXTENDS TOF_Core.Object IMPLEMENTS TOF_Tasks.ITask
@@ -29,12 +29,17 @@ VAR_INPUT
 	CleanupFailures : UINT;
 	// Number of cancellation requests that throw before accepting a request.
 	CancelFailures : UINT;
+	// Return a terminal processing failure on the first Execute.
+	FailProcessing : BOOL;
+	// Remain active until Cancel, then fail after the usual cleanup steps.
+	FailStopping : BOOL;
 	// Keep accepted cancellation pending until the test releases this hold.
 	HoldCleanup : BOOL;
 END_VAR
 VAR_OUTPUT
 	// Successful cleanup steps since the last Reset; read-only to tests.
 	CompletedCleanupSteps : UINT;
+	ExecuteCalls : UINT;
 	// Exceptions raised by Execute in this run, including the initial fault.
 	ExecuteFailuresRaised : UINT;
 	// Exceptions raised before accepting Cancel in this run.
@@ -53,11 +58,14 @@ VAR
 	_State : TOF_Tasks.TASK_STATE;
 	_StateChanged : BOOL;
 	_Substate : TOF_Tasks.TASK_RUNNING_SUBSTATE := TOF_Tasks.TASK_RUNNING_SUBSTATE.PROCESSING;
-	_Reason : TOF_Tasks.TASK_STOP_REASON;
-	_Message : TOF_Core.ERROR_MESSAGE;
+	_OriginalReason : TOF_Tasks.TASK_STOP_REASON;
+	_OriginalMessage : TOF_Core.ERROR_MESSAGE;
+	_FinalReason : TOF_Tasks.TASK_STOP_REASON;
+	_FinalMessage : TOF_Core.ERROR_MESSAGE;
 	_StateView : TOF_Tasks.TaskState(_State, _StateChanged);
 	_SubstateView : TOF_Tasks.TaskRunningSubstate(_Substate);
-	_ReasonView : TOF_Tasks.TaskStopReason(_Reason, _Message);
+	_OriginalReasonView : TOF_Tasks.TaskStopReason(_OriginalReason, _OriginalMessage);
+	_FinalReasonView : TOF_Tasks.TaskStopReason(_FinalReason, _FinalMessage);
 
 	_InitialExecuteExceptionRaised : BOOL;
 	_CancelRequested : BOOL;
@@ -103,8 +111,8 @@ END_IF
 
 _CancelRequested := TRUE;
 _Substate := TOF_Tasks.TASK_RUNNING_SUBSTATE.STOPPING;
-_Reason := TOF_Tasks.TASK_STOP_REASON.EXTERNAL_CANCEL;
-_Message := "Child cancellation requested";
+_OriginalReason := TOF_Tasks.TASK_STOP_REASON.EXTERNAL_CANCEL;
+_OriginalMessage := "Child cancellation requested";
 Cancel := TRUE;]]></ST>
       </Implementation>
     </Method>
@@ -122,8 +130,8 @@ PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
       <Declaration><![CDATA[(*
 Raises the initial fault or advances synthetic cancellation by one step.
 
-An injected exception leaves RUNNING intact. Without ThrowOnFirstExecute, the first Execute completes
-normally. After a fault, ordinary execution waits for an accepted Cancel; cleanup may throw or remain held.
+An injected exception leaves RUNNING intact. After a fault or with FailStopping set, work waits for Cancel.
+Cleanup may throw, remain held, or report a separate terminal failure. With no faults, Execute completes normally.
 *)
 METHOD Execute
 VAR
@@ -136,6 +144,8 @@ END_VAR]]></Declaration>
 IF _State <> TOF_Tasks.TASK_STATE.RUNNING THEN
 	RETURN;
 END_IF
+
+ExecuteCalls := ExecuteCalls + 1;
 
 IF ThrowOnFirstExecute AND_THEN NOT _InitialExecuteExceptionRaised THEN
 	_InitialExecuteExceptionRaised := TRUE;
@@ -183,13 +193,20 @@ IF _CancelRequested THEN
 		RETURN;
 	END_IF
 
-	_Reason := TOF_Tasks.TASK_STOP_REASON.EXTERNAL_CANCEL;
-	_Message := "Child cancellation completed";
-ELSIF ThrowOnFirstExecute THEN
+	IF FailStopping THEN
+		_FinalReason := TOF_Tasks.TASK_STOP_REASON.FAILURE;
+		_FinalMessage := "Child stopping failure";
+	ELSE
+		_FinalReason := _OriginalReason;
+		_FinalMessage := "Child cancellation completed";
+	END_IF
+ELSIF ThrowOnFirstExecute OR_ELSE FailStopping THEN
 	RETURN;
-ELSE
-	_Reason := TOF_Tasks.TASK_STOP_REASON.WORK_DONE;
-	_Message := "";
+ELSIF FailProcessing THEN
+	_OriginalReason := TOF_Tasks.TASK_STOP_REASON.FAILURE;
+	_OriginalMessage := "Child processing failure";
+	_FinalReason := _OriginalReason;
+	_FinalMessage := _OriginalMessage;
 END_IF
 
 _State := TOF_Tasks.TASK_STATE.STOPPED;
@@ -198,9 +215,7 @@ _StateChanged := TRUE;]]></ST>
     </Method>
     <Property Name="FinalStopReason" Id="{a6283b64-fc98-4ab5-bead-e7382880a3e0}">
       <Declaration><![CDATA[(*
-Borrows the synthetic termination result.
-
-The fixture has no separate release failure, so both result views share backing fields. Observe only.
+Borrows the final result after the fixture reaches STOPPED. Observe only.
 *)
 
 {attribute 'monitoring' := 'call'}
@@ -208,7 +223,7 @@ PROPERTY FinalStopReason : REFERENCE TO TOF_Tasks.TaskStopReason]]></Declaration
       <Get Name="Get" Id="{ff81c1c9-f7ed-48a8-9754-acd0b0a4e03d}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[FinalStopReason REF= _ReasonView;]]></ST>
+          <ST><![CDATA[FinalStopReason REF= _FinalReasonView;]]></ST>
         </Implementation>
       </Get>
     </Property>
@@ -242,9 +257,7 @@ PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
     </Property>
     <Property Name="OriginalStopReason" Id="{d634d9d8-9f0d-494e-824e-9ed9bcfb3cf4}">
       <Declaration><![CDATA[(*
-Borrows the synthetic termination result.
-
-The fixture has no separate release failure, so both result views share backing fields. Observe only.
+Borrows the initiating reason and message preserved until Reset. Observe only.
 *)
 
 {attribute 'monitoring' := 'call'}
@@ -252,7 +265,7 @@ PROPERTY OriginalStopReason : REFERENCE TO TOF_Tasks.TaskStopReason]]></Declarat
       <Get Name="Get" Id="{00545fc2-72fd-4589-b7b9-c74e95b0067a}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[OriginalStopReason REF= _ReasonView;]]></ST>
+          <ST><![CDATA[OriginalStopReason REF= _OriginalReasonView;]]></ST>
         </Implementation>
       </Get>
     </Property>
@@ -283,30 +296,21 @@ END_IF
 _State := TOF_Tasks.TASK_STATE.READY;
 _Substate := TOF_Tasks.TASK_RUNNING_SUBSTATE.PROCESSING;
 _StateChanged := TRUE;
-_Reason := TOF_Tasks.TASK_STOP_REASON.WORK_DONE;
-_Message := "";
+_OriginalReason := TOF_Tasks.TASK_STOP_REASON.WORK_DONE;
+_OriginalMessage := "";
+_FinalReason := TOF_Tasks.TASK_STOP_REASON.WORK_DONE;
+_FinalMessage := "";
 _InitialExecuteExceptionRaised := FALSE;
 _CancelRequested := FALSE;
 _CleanupFailuresLeft := 0;
 _CancelFailuresLeft := 0;
 CompletedCleanupSteps := 0;
+ExecuteCalls := 0;
 ExecuteFailuresRaised := 0;
 CancelFailuresRaised := 0;
 Reset := TRUE;]]></ST>
       </Implementation>
     </Method>
-    <Property Name="ResourceManager" Id="{c4927939-a7e8-4e83-a2a5-48ddf11aca2e}">
-      <Declaration><![CDATA[(* Returns zero because the child has no managed resource. *)
-
-{attribute 'monitoring' := 'call'}
-PROPERTY ResourceManager : TOF_Core.IResourceManager]]></Declaration>
-      <Get Name="Get" Id="{55e5a317-a166-487d-99d0-98a46a34ae85}">
-        <Declaration><![CDATA[]]></Declaration>
-        <Implementation>
-          <ST><![CDATA[]]></ST>
-        </Implementation>
-      </Get>
-    </Property>
     <Property Name="RunningSubstate" Id="{b1019c75-6854-4d8f-9ac6-50919513cbb8}">
       <Declaration><![CDATA[(*
 Borrows the synthetic processing phase.

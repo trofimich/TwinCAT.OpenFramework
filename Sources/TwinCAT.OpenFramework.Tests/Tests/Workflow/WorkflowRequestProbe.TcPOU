@@ -1,0 +1,481 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="WorkflowRequestProbe" Id="{b4d4d90c-b25d-43a5-8d98-cbada8226e16}" SpecialFunc="None">
+    <Declaration><![CDATA[(*
+SPDX-FileCopyrightText: © 2026 Oleksandr Tiutyk <trofimich@gmail.com>
+SPDX-License-Identifier: MIT
+License: https://opensource.org/license/mit
+*)
+
+(* A direct IActivity implementation with controllable lifecycle responses and a bounded reset. *)
+
+{attribute 'no_explicit_call' := 'do not call this function block directly'}
+{attribute 'no_assign'}
+FUNCTION_BLOCK WorkflowRequestProbe EXTENDS TOF_Workflow.StatefulWorkflowObject
+	IMPLEMENTS TOF_Workflow.IActivity
+VAR_STAT
+	{attribute 'hide'}
+	_ClassName : STRING := __POUNAME();
+END_VAR
+VAR
+	{attribute 'hide'}
+	_ParentActivity : TOF_Workflow.IActivity;
+	{attribute 'hide'}
+	_Workflow : TOF_Workflow.IWorkflow;
+	{attribute 'hide'}
+	_State : TOF_Workflow.WORKFLOW_ELEMENT_STATE := TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY;
+	{attribute 'hide'}
+	_CancelReason : WSTRING(255);
+	{attribute 'hide'}
+	_HaltReason : WSTRING(255);
+	{attribute 'hide'}
+	_RequestCount : UINT;
+	{attribute 'hide'}
+	_ExecuteCount : UINT;
+	_AcceptRequest : BOOL;
+	_ReportFailure : BOOL;
+	_ResetStepsRemaining : UINT;
+	{attribute 'hide'}
+	_WorkSteps : UINT;
+	{attribute 'hide'}
+	_StopSteps : UINT;
+	{attribute 'hide'}
+	_CancelAttempts : UINT;
+	_CompleteWork : BOOL;
+	_AcceptStart : BOOL := TRUE;
+	_InjectCancelAllocationFailure : BOOL;
+	_AcceptCancel : BOOL := TRUE;
+	_ThrowOnCancel : BOOL;
+END_VAR]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[]]></ST>
+    </Implementation>
+    <Folder Name="Overriden members" Id="{3aa2cee3-71d2-4853-b02c-9f15d826c236}" />
+    <Property Name="Busy" Id="{5765bb05-4bc0-407e-9b4f-a879a1988cca}">
+      <Declaration><![CDATA[(* Reports whether this probe activity is in an active state. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY Busy : BOOL]]></Declaration>
+      <Get Name="Get" Id="{4312cb90-42e7-4123-96d9-b93818df5dc1}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[CASE _State OF
+	TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING,
+	TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING,
+	TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_SUSPENDING,
+	TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RESETTING,
+	TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_FAILING:
+		Busy := TRUE;
+END_CASE]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="CancellingAllowed" Id="{87a89074-ff67-48c9-9506-a7fc134ee7c3}">
+      <Declaration><![CDATA[(* Reports whether RequestCancel is permitted in the current state. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY CancellingAllowed : BOOL]]></Declaration>
+      <Get Name="Get" Id="{e2d7840a-008b-451d-9a19-d3988442b09b}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[CancellingAllowed := TOF_Workflow.Workflows.ValidateTransition(
+	currentState := _State,
+	newState := TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING
+);]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="CancelReason" Id="{b4a70d6a-fdc4-4593-b531-071b1239814b}">
+      <Declaration><![CDATA[(* Returns the recorded cancellation reason reference. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY CancelReason : REFERENCE TO WSTRING(255)]]></Declaration>
+      <Get Name="Get" Id="{d0a8d1ee-302f-41f0-aae4-75545aeafc31}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[CancelReason REF= _CancelReason;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="ClassName" Id="{9cb768b8-bfc9-4aee-af03-010bf4569252}">
+      <Declaration><![CDATA[(* Returns the initialized static name of this concrete probe. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{7430d20c-c302-4739-8dac-1a5b3b978ab0}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[ClassName REF= _ClassName;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="FB_init" Id="{b284c3e8-80e5-4210-a632-5b16f6020917}">
+      <Declaration><![CDATA[(* Binds the owning workflow association on creation. *)
+METHOD FB_init : BOOL
+VAR_INPUT
+	bInitRetains: BOOL; // TRUE: the retain variables are initialized (reset warm / reset cold)
+	bInCopyCode: BOOL; // TRUE: the instance will be copied to the copy code afterward (online change)
+	workflow : TOF_Workflow.IWorkflow;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF NOT bInCopyCode THEN
+	_Workflow := workflow;
+END_IF
+
+FB_init := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="HaltReason" Id="{37291c81-3f62-4523-9b35-83f29cbc466c}">
+      <Declaration><![CDATA[(* Returns the diagnostic halt reason reference. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY HaltReason : REFERENCE TO WSTRING(255)]]></Declaration>
+      <Get Name="Get" Id="{c9b2364c-827f-4885-9318-206328a9c26f}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[HaltReason REF= _HaltReason;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="Parent" Id="{f5cfe921-e7c0-45a7-bfbc-a17ddc1693c2}">
+      <Declaration><![CDATA[(* Returns the parent workflow element in the hierarchy. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY Parent : TOF_Workflow.IWorkflowElement]]></Declaration>
+      <Get Name="Get" Id="{6d205775-1030-43b5-9be6-886032bc5256}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[Parent := _ParentActivity;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="ParentActivity" Id="{9de1073a-29c3-41e3-88fc-711d9839d536}">
+      <Declaration><![CDATA[(* Gets or sets the parent composite activity. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY ParentActivity : TOF_Workflow.IActivity]]></Declaration>
+      <Get Name="Get" Id="{103af26d-ab41-43f9-a5d9-ea9ab34590a7}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[ParentActivity := _ParentActivity;]]></ST>
+        </Implementation>
+      </Get>
+      <Set Name="Set" Id="{e6affeda-aad7-4914-927c-8cedae1bfa82}">
+        <Declaration><![CDATA[VAR
+END_VAR]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[_ParentActivity := ParentActivity;]]></ST>
+        </Implementation>
+      </Set>
+    </Property>
+    <Property Name="ResettingAllowed" Id="{87d33a75-f239-4fbb-8b77-86186a293568}">
+      <Declaration><![CDATA[(* Reports whether RequestReset is permitted in the current state. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY ResettingAllowed : BOOL]]></Declaration>
+      <Get Name="Get" Id="{45383fad-2fa0-4e8a-a9fb-91f13806f12e}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[ResettingAllowed := TOF_Workflow.Workflows.ValidateTransition(
+	currentState := _State,
+	newState := TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RESETTING
+);]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="SelfSize" Id="{fdad3eea-ed9e-4ab4-bb3c-022cf4a36bdc}">
+      <Declaration><![CDATA[(* Reports the byte size of this concrete probe instance. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY SelfSize : ULINT]]></Declaration>
+      <Get Name="Get" Id="{27397369-ef72-4fb0-b050-95bc90613784}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[SelfSize := XSIZEOF(THIS^);]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="StartingAllowed" Id="{43d3b2ba-2f9d-4ab7-839f-9a1a44f87297}">
+      <Declaration><![CDATA[(* Reports whether RequestStart is permitted in the current state. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY StartingAllowed : BOOL]]></Declaration>
+      <Get Name="Get" Id="{39fa2ccf-7856-4783-b203-78b5f12eda86}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[StartingAllowed := TOF_Workflow.Workflows.ValidateTransition(
+	currentState := _State,
+	newState := TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING
+);]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="State" Id="{d6258eeb-c55c-4906-935c-d0b864a1d76f}">
+      <Declaration><![CDATA[(* Returns the current lifecycle state of this raw probe. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY State : TOF_Workflow.WORKFLOW_ELEMENT_STATE]]></Declaration>
+      <Get Name="Get" Id="{498364d3-157f-4f6d-b25b-8de2832d8671}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[State := _State;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="SuspendingAllowed" Id="{99339e22-b769-4c94-8850-62059abe3d63}">
+      <Declaration><![CDATA[(* Reports whether RequestSuspend is permitted in the current state. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY SuspendingAllowed : BOOL]]></Declaration>
+      <Get Name="Get" Id="{af73d8f2-e7ff-4533-850a-59b1f63e927c}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[SuspendingAllowed := TOF_Workflow.Workflows.ValidateTransition(
+	currentState := _State,
+	newState := TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_SUSPENDING
+);]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="TryGetVariable" Id="{2710cbd0-fbae-4858-80fe-701a8a5df594}">
+      <Declaration><![CDATA[(* Attempts to resolve a variable by name without local declarations on this raw probe. *)
+METHOD TryGetVariable : BOOL
+VAR_INPUT
+	name : STRING;
+END_VAR
+VAR_OUTPUT
+	variable : TOF_Core.GENERIC_VALUE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _Workflow <> 0 THEN
+	TryGetVariable := _Workflow.TryGetVariable(name := name, variable => variable);
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="VariableScopeOwnerKind" Id="{60eb9ac8-ea66-426a-a0bf-26560babda2b}" FolderPath="Overriden members\">
+      <Declaration><![CDATA[(* Returns the owner kind label for variable-declaration error diagnostics. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY PROTECTED VariableScopeOwnerKind : STRING]]></Declaration>
+      <Get Name="Get" Id="{03ffbdf3-f6de-47f6-abcd-eafac3699a6c}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[VariableScopeOwnerKind := 'activity';]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="Workflow" Id="{1257609d-c1df-4439-b37d-2db470aca02e}">
+      <Declaration><![CDATA[(* Returns the workflow bound to this raw probe. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY Workflow : TOF_Workflow.IWorkflow]]></Declaration>
+      <Get Name="Get" Id="{1e38962e-df64-45cc-96ce-6d14b75a30fb}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[Workflow := _Workflow;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="ConfigureResponse" Id="{77d01e54-5596-4618-95a5-72faead9fb3b}">
+      <Declaration><![CDATA[(* If reportFailure is TRUE, fail the next Execute in an active state once. *)
+METHOD ConfigureResponse
+VAR_INPUT
+	state : TOF_Workflow.WORKFLOW_ELEMENT_STATE;
+	accept : BOOL;
+	resetSteps : UINT;
+	reportFailure : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_State := state;
+_AcceptRequest := accept;
+_ResetStepsRemaining := resetSteps;
+_ReportFailure := reportFailure;
+_RequestCount := 0;
+_ExecuteCount := 0;
+_WorkSteps := 0;
+_StopSteps := 0;
+_CancelAttempts := 0;
+_CancelReason := "";
+_FailError.Clear();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="Execute" Id="{641defc0-1ee4-404d-a461-ac5bebaa2dd5}">
+      <Declaration><![CDATA[METHOD Execute]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_ExecuteCount := _ExecuteCount + 1;
+
+IF _State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING THEN
+	_WorkSteps := _WorkSteps + 1;
+ELSIF _State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING
+	OR_ELSE _State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_SUSPENDING
+THEN
+	_StopSteps := _StopSteps + 1;
+END_IF
+
+IF _ReportFailure AND_THEN Busy THEN
+	_ReportFailure := FALSE;
+	_FailError.SetMessage(message := "New root failure");
+	_State := TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED;
+	RETURN;
+END_IF
+
+CASE _State OF
+	TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING:
+		IF _CompleteWork THEN
+			_State := TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED;
+		END_IF
+
+	TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_SUSPENDING:
+		_State := TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_SUSPENDED;
+
+	TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING:
+		_State := TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_CANCELLED;
+
+	TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RESETTING:
+		IF _ResetStepsRemaining > 1 THEN
+			_ResetStepsRemaining := _ResetStepsRemaining - 1;
+		ELSE
+			_FailError.Clear();
+			_State := TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY;
+		END_IF
+END_CASE]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="RequestStart" Id="{8df81d10-89a3-489b-b76f-47a01b627a93}">
+      <Declaration><![CDATA[METHOD RequestStart : BOOL]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF NOT _AcceptStart THEN
+	_RequestCount := _RequestCount + 1;
+	RETURN;
+END_IF
+
+RequestStart := acceptRequest(nextState := TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="RequestSuspend" Id="{5efe6995-b565-4c2e-8cce-4c2718e1f4ef}">
+      <Declaration><![CDATA[METHOD RequestSuspend : BOOL]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[RequestSuspend := acceptRequest(nextState := TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_SUSPENDING);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="RequestCancel" Id="{772f89ea-9be8-40ba-9c1d-870fba9e660e}">
+      <Declaration><![CDATA[METHOD RequestCancel : BOOL
+VAR_INPUT
+	reason : WSTRING(255);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_CancelAttempts := _CancelAttempts + 1;
+
+IF _InjectCancelAllocationFailure THEN
+	TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
+END_IF
+
+IF _ThrowOnCancel THEN
+	TOF_Core.Exceptions.ThrowStandard(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "Probe cancellation failed before stopping"
+	);
+END_IF
+
+IF NOT _AcceptCancel THEN
+	RETURN;
+END_IF
+
+RequestCancel := acceptRequest(nextState := TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING);
+
+IF RequestCancel THEN
+	_CancelReason := reason;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="RequestReset" Id="{56329cc0-8da4-4f47-ac59-ef9cbd9f8e47}">
+      <Declaration><![CDATA[METHOD RequestReset : BOOL]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[RequestReset := acceptRequest(nextState := TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RESETTING);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="acceptRequest" Id="{4e467ff1-98c2-4dbd-b472-e1de505a76fb}">
+      <Declaration><![CDATA[METHOD PRIVATE acceptRequest : BOOL
+VAR_INPUT
+	nextState : TOF_Workflow.WORKFLOW_ELEMENT_STATE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_RequestCount := _RequestCount + 1;
+
+IF NOT _AcceptRequest THEN
+	RETURN;
+END_IF
+
+_State := nextState;
+acceptRequest := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="RequestCount" Id="{db6fb245-ab53-494d-a2e7-f4c2a6985adc}">
+      <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
+PROPERTY RequestCount : UINT]]></Declaration>
+      <Get Name="Get" Id="{edd0aec1-50a8-4b0e-a40d-7b0e6e5f2def}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[RequestCount := _RequestCount;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="ExecuteCount" Id="{aa43b347-031a-4701-9a05-009403726010}">
+      <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
+PROPERTY ExecuteCount : UINT]]></Declaration>
+      <Get Name="Get" Id="{21310653-64be-40f2-94fe-9f900ef75d6f}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[ExecuteCount := _ExecuteCount;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="ConfigureBranchActions" Id="{edb2cd1e-a3d6-47b0-91a3-bdd413b97c89}">
+      <Declaration><![CDATA[METHOD ConfigureBranchActions
+VAR_INPUT
+	completeWork : BOOL;
+	acceptCancel : BOOL;
+	throwOnCancel : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_CompleteWork := completeWork;
+_AcceptCancel := acceptCancel;
+_ThrowOnCancel := throwOnCancel;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="SetStartAcceptance" Id="{812de027-3cc8-4811-ac73-281385a1caae}">
+      <Declaration><![CDATA[METHOD SetStartAcceptance
+VAR_INPUT
+	accept : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_AcceptStart := accept;]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="WorkSteps" Id="{d68f65b6-210f-46ca-b803-d04c5b54f41a}">
+      <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
+PROPERTY WorkSteps : UINT]]></Declaration>
+      <Get Name="Get" Id="{3868608f-5f56-492b-b33d-1b09826b9bf1}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[WorkSteps := _WorkSteps;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="StopSteps" Id="{f21d428a-2183-4b88-b392-9c92ff638b51}">
+      <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
+PROPERTY StopSteps : UINT]]></Declaration>
+      <Get Name="Get" Id="{3a928519-51dc-4146-9508-f625d992017f}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[StopSteps := _StopSteps;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="CancelAttempts" Id="{cd8c4a8a-ad12-4177-a986-2670030cdbbe}">
+      <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
+PROPERTY CancelAttempts : UINT]]></Declaration>
+      <Get Name="Get" Id="{f8af139a-db5f-4566-9b69-7bdeb76e97c6}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[CancelAttempts := _CancelAttempts;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="InjectCancelAllocationFailure" Id="{187b80c2-f7ef-494d-8425-79f417333273}">
+      <Declaration><![CDATA[METHOD InjectCancelAllocationFailure]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_InjectCancelAllocationFailure := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+  </POU>
+</TcPlcObject>

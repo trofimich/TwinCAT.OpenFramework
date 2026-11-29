@@ -96,7 +96,7 @@ END_IF]]></ST>
     <Method Name="OnResetting" Id="{c71e49a8-5b20-4f31-9d40-2a6b8e1c5f92}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(*
 Stops the position-change timer and clears saved remaining time during resetting.
-startResetting — TRUE on the initial RequestReset call; FALSE on subsequent Execute cycles.
+startResetting — TRUE on the first Execute after RequestReset.
 *)
 METHOD PROTECTED OnResetting : TOF_Workflow.ACTIVITY_RESETTING_STATE
 VAR_INPUT
@@ -151,68 +151,79 @@ END_VAR]]></Declaration>
 	IF NOT _PositionChangeTimer.SetIntervalAndRestart(interval := POSITION_CHANGE_TIMER_INTERVAL) THEN
 		haltReason := "Could not start the position-change timer";
 		OnRunning := TOF_Workflow.ACTIVITY_RUNNING_STATE.WORK_HALTED;
+		RETURN;
 	END_IF
 ELSIF startResuming THEN
 	IF NOT _PositionChangeTimer.SetIntervalAndRestart(interval := _RemainingPositionChangeTime) THEN
 		haltReason := "Could not resume the position-change timer";
 		OnRunning := TOF_Workflow.ACTIVITY_RUNNING_STATE.WORK_HALTED;
+		RETURN;
 	END_IF
-ELSE
-	_PositionChangeTimer.Execute();
+END_IF
 
-	IF _PositionChangeTimer.Elapsed THEN
-		IF NOT TryGetVariable(name := 'XPosition', variable => xPosition) THEN
-			TOF_Workflow.WorkflowExceptions.ThrowWorkflowVariableNotFound(
-				sourceNamespaceName := NamespaceName,
-				sourceClassName := ClassName,
-				sourcePOUName := __POUNAME(),
-				sourcePosition := __POSITION(),
-				message := "Variable 'XPosition' was not found"
-			);
-		END_IF
-		
-		IF NOT TryGetVariable(name := 'YPosition', variable => yPosition) THEN
-			TOF_Workflow.WorkflowExceptions.ThrowWorkflowVariableNotFound(
-				sourceNamespaceName := NamespaceName,
-				sourceClassName := ClassName,
-				sourcePOUName := __POUNAME(),
-				sourcePosition := __POSITION(),
-				message := "Variable 'YPosition' was not found"
-			);			
-		END_IF
-		
-		currentXPosition := xPosition.AsInt();
-		currentYPosition := yPosition.AsInt();
-		
-		IF currentXPosition <> _ToXPosition THEN
-			IF currentXPosition < _ToXPosition THEN
-				currentXPosition := currentXPosition + 1;
-			ELSE
-				currentXPosition := currentXPosition - 1;
-			END_IF
-			
-			xPosition.ChangeValueByAny(value := currentXPosition);
-		END_IF
-		
-		IF currentYPosition <> _ToYPosition THEN
-			IF currentYPosition < _ToYPosition THEN
-				currentYPosition := currentYPosition + 1;
-			ELSE
-				currentYPosition := currentYPosition - 1;
-			END_IF
-			
-			yPosition.ChangeValueByAny(value := currentYPosition);
-		END_IF
-		
-		IF currentXPosition <> _ToXPosition OR_ELSE currentYPosition <> _ToYPosition THEN
-			IF NOT _PositionChangeTimer.SetIntervalAndRestart(interval := POSITION_CHANGE_TIMER_INTERVAL) THEN
-				haltReason := "Could not restart the position-change timer";
-				OnRunning := TOF_Workflow.ACTIVITY_RUNNING_STATE.WORK_HALTED;
-			END_IF
-		ELSE		
-			OnRunning := TOF_Workflow.ACTIVITY_RUNNING_STATE.WORK_COMPLETED;
-		END_IF
-	END_IF
+_PositionChangeTimer.Execute();
+
+IF NOT _PositionChangeTimer.Elapsed THEN
+	RETURN;
+END_IF
+
+IF NOT TryGetVariable(name := 'XPosition', variable => xPosition) THEN
+	TOF_Workflow.WorkflowExceptions.ThrowWorkflowVariableNotFound(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "Variable 'XPosition' was not found"
+	);
+END_IF
+
+IF NOT TryGetVariable(name := 'YPosition', variable => yPosition) THEN
+	TOF_Workflow.WorkflowExceptions.ThrowWorkflowVariableNotFound(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "Variable 'YPosition' was not found"
+	);
+END_IF
+
+currentXPosition := xPosition.AsInt();
+currentYPosition := yPosition.AsInt();
+
+IF currentXPosition <> _ToXPosition THEN
+	currentXPosition := getNextPosition(current := currentXPosition, target := _ToXPosition);
+	xPosition.ChangeValueByAny(value := currentXPosition);
+END_IF
+
+IF currentYPosition <> _ToYPosition THEN
+	currentYPosition := getNextPosition(current := currentYPosition, target := _ToYPosition);
+	yPosition.ChangeValueByAny(value := currentYPosition);
+END_IF
+
+IF currentXPosition = _ToXPosition AND_THEN currentYPosition = _ToYPosition THEN
+	OnRunning := TOF_Workflow.ACTIVITY_RUNNING_STATE.WORK_COMPLETED;
+	RETURN;
+END_IF
+
+IF NOT _PositionChangeTimer.SetIntervalAndRestart(interval := POSITION_CHANGE_TIMER_INTERVAL) THEN
+	haltReason := "Could not restart the position-change timer";
+	OnRunning := TOF_Workflow.ACTIVITY_RUNNING_STATE.WORK_HALTED;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="getNextPosition" Id="{b177f296-c43b-4cf7-9685-af5d1bed6e66}">
+      <Declaration><![CDATA[METHOD PRIVATE getNextPosition : INT
+VAR_INPUT
+	current : INT;
+	target : INT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF current < target THEN
+	getNextPosition := current + 1;
+ELSIF current > target THEN
+	getNextPosition := current - 1;
+ELSE
+	getNextPosition := current;
 END_IF]]></ST>
       </Implementation>
     </Method>
@@ -220,11 +231,12 @@ END_IF]]></ST>
       <Declaration><![CDATA[(*
 Stops the position-change timer and preserves the remaining interval on suspension.
 
-On the first suspension call, updates the timer and saves its remaining interval before cancellation. If the
+On the first Execute after a suspension request, updates the timer and saves the remaining interval. If the
 interval has elapsed, saves zero so the first Execute after resume can perform the pending step. No
-coordinates change here. Cancels an active timer and advances stopping; WORK_STOPPED is returned only after it
-is no longer running. Further stopping calls preserve the saved remaining time. Exceptions propagate to the
-activity's failure handling; captured time and timer effects are not rolled back.
+coordinates change here. Cancels an active timer and advances stopping. If there is no running timer after
+this step, returns WORK_STOPPED immediately. Otherwise the activity stays busy and subsequent Execute calls
+advance the stop until the timer is no longer running. Further stopping calls preserve the saved remaining time.
+Exceptions propagate to the activity's failure handling; captured time and timer effects are not rolled back.
 
 startCancelling — Marks the initial cancellation request; cancellation does not save a resume interval.
 
@@ -240,7 +252,7 @@ VAR_OUTPUT
 	haltReason : WSTRING(255);
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF startSuspending THEN
+        <ST><![CDATA[IF startSuspending AND_THEN _PositionChangeTimer.State.Running THEN
 	_PositionChangeTimer.Execute();
 
 	IF _PositionChangeTimer.ElapsedTime < _PositionChangeTimer.Interval THEN

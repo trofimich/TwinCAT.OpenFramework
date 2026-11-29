@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="Condition" Id="{5ba1e305-1521-4876-bdb5-1f2abfdf8601}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -357,9 +357,11 @@ BindPlcVariable := _VariableScope.BindPlcVariable(
       <Declaration><![CDATA[(*!
 <summary>Attempts to resolve a named variable from this condition, its parent hierarchy or the workflow.</summary>
 <description>
-Returns FALSE when resolution fails or a nested call raises an exception. Use the output only when TRUE is
-returned. Does not propagate exceptions or clear terminal allocation state. A latched allocation failure returns FALSE
-without entering further lookup callbacks, including when a nested callback contained the allocation exception.
+Uses the standard evaluation order without an additional activity context. Direct bindings along the
+condition's parent chain precede legacy providers and workflow fallback. Returns FALSE when resolution
+fails or a nested call raises an exception. The output is borrowed and usable only when TRUE is returned.
+A latched allocation failure returns FALSE without entering further lookup callbacks and without clearing
+the latch, including when a nested callback contained the allocation exception.
 </description>
 <param name="name">Case-sensitive variable name to look up.</param>
 <param name="variable">Resolved variable value when TRUE is returned.</param>
@@ -371,44 +373,9 @@ END_VAR
 VAR_OUTPUT
 	variable : TOF_Core.GENERIC_VALUE;
 END_VAR
-VAR
-	ownerWorkflow : IWorkflow;
-END_VAR
 ]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-	RETURN;
-END_IF
-
-__TRY
-	TryGetVariable := _VariableScope.TryGetLocalVariable(name := name, variable => variable);
-
-	IF NOT TryGetVariable AND_THEN NOT TOF_Core.DynamicMemoryManager.HasAllocationFailed
-		AND_THEN _ParentCondition <> 0
-	THEN
-		TryGetVariable := _ParentCondition.TryGetVariable(name := name, variable => variable);
-	END_IF
-
-	IF NOT TryGetVariable AND_THEN NOT TOF_Core.DynamicMemoryManager.HasAllocationFailed
-		AND_THEN _ParentActivity <> 0
-	THEN
-		TryGetVariable := _ParentActivity.TryGetVariable(name := name, variable => variable);
-	END_IF
-
-	IF NOT TryGetVariable AND_THEN NOT TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-		ownerWorkflow := Workflow;
-
-		IF ownerWorkflow <> 0 THEN
-			TryGetVariable := ownerWorkflow.TryGetVariable(name := name, variable => variable);
-		END_IF
-	END_IF
-__CATCH
-	TryGetVariable := FALSE;
-__ENDTRY
-
-IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-	TryGetVariable := FALSE;
-END_IF]]></ST>
+        <ST><![CDATA[TryGetVariable := tryResolveInScopes(name := name, activity := 0, variable => variable);]]></ST>
       </Implementation>
     </Method>
     <Property Name="Workflow" Id="{b14cf224-5c49-4763-9197-5e142173c022}">
@@ -452,12 +419,13 @@ END_VAR]]></Declaration>
         <ST><![CDATA[TryGetLocalVariable := _VariableScope.TryGetLocalVariable(name := name, variable => variable);]]></ST>
       </Implementation>
     </Method>
-    <Method Name="tryGetHierarchyVariable" Id="{0f916c1d-490f-4bd7-9055-aaa0242fb7fc}" FolderPath="Service methods\">
+    <Method Name="findHierarchyVariable" Id="{0f916c1d-490f-4bd7-9055-aaa0242fb7fc}">
       <Declaration><![CDATA[(*
 Searches one stable parent chain for direct bindings or legacy lookup providers.
 
 The local pass queries only ILocalVariableLookup. The legacy pass calls TryGetVariable only on
-elements without that capability. All callbacks are contained; a fatal allocation observation stops traversal.
+elements without that capability. Callback exceptions propagate to the resolver boundary. A fatal
+allocation observation stops traversal.
 Parent links must remain acyclic and unchanged during lookup. Output is borrowed and usable only on TRUE.
 
 scope — First element of the borrowed stable parent chain, or zero.
@@ -465,7 +433,7 @@ name — Case-sensitive binding name.
 localLookup — TRUE searches direct bindings; FALSE consults only legacy providers.
 variable — Borrowed resolved descriptor, usable only on TRUE.
 *)
-METHOD PRIVATE tryGetHierarchyVariable : BOOL
+METHOD PRIVATE findHierarchyVariable : BOOL
 VAR_INPUT
 	scope : IWorkflowElement;
 	name : STRING;
@@ -480,35 +448,27 @@ VAR
 	hasLocalLookup : BOOL;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-	RETURN;
-END_IF
+        <ST><![CDATA[currentScope := scope;
 
-__TRY
-	currentScope := scope;
+WHILE currentScope <> 0 AND_THEN NOT TOF_Core.DynamicMemoryManager.HasAllocationFailed DO
+	hasLocalLookup := __QUERYINTERFACE(currentScope, lookupContainer);
 
-	WHILE currentScope <> 0 AND_THEN NOT TOF_Core.DynamicMemoryManager.HasAllocationFailed DO
-		hasLocalLookup := __QUERYINTERFACE(currentScope, lookupContainer);
+	IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
+		EXIT;
+	END_IF
 
-		IF localLookup AND_THEN hasLocalLookup THEN
-			tryGetHierarchyVariable := lookupContainer.TryGetLocalVariable(name := name, variable => variable);
-		ELSIF NOT localLookup AND_THEN NOT hasLocalLookup THEN
-			tryGetHierarchyVariable := currentScope.TryGetVariable(name := name, variable => variable);
-		END_IF
+	IF localLookup AND_THEN hasLocalLookup THEN
+		findHierarchyVariable := lookupContainer.TryGetLocalVariable(name := name, variable => variable);
+	ELSIF NOT localLookup AND_THEN NOT hasLocalLookup THEN
+		findHierarchyVariable := currentScope.TryGetVariable(name := name, variable => variable);
+	END_IF
 
-		IF tryGetHierarchyVariable OR_ELSE TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-			EXIT;
-		END_IF
+	IF findHierarchyVariable OR_ELSE TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
+		EXIT;
+	END_IF
 
-		currentScope := currentScope.Parent;
-	END_WHILE
-__CATCH
-	tryGetHierarchyVariable := FALSE;
-__ENDTRY
-
-IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-	tryGetHierarchyVariable := FALSE;
-END_IF]]></ST>
+	currentScope := currentScope.Parent;
+END_WHILE]]></ST>
       </Implementation>
     </Method>
     <Method Name="TryResolveVariable" Id="{b472ac93-f74b-43bc-a428-8805683e1486}" FolderPath="Service methods\">
@@ -518,6 +478,7 @@ END_IF]]></ST>
 Searches this condition and its parent chain for direct bindings, then the evaluating activity and its
 ancestors. Legacy providers without ILocalVariableLookup are consulted afterward using their opaque
 lookup policy. Finally searches this condition's workflow, then a distinct evaluating activity workflow.
+A callback exception ends the search and returns FALSE without consulting further scopes.
 Preserves nearest-scope shadowing for standard elements. The graph and registered storage must remain
 alive and stable in one owner task. Returns FALSE without exception escape or clearing terminal OOM;
 the borrowed output is usable only on TRUE.
@@ -527,6 +488,20 @@ the borrowed output is usable only on TRUE.
 <param name="variable">Borrowed resolved descriptor, usable only on TRUE.</param>
 *)
 METHOD PROTECTED TryResolveVariable : BOOL
+VAR_INPUT
+	name : STRING;
+	activity : IActivity;
+END_VAR
+VAR_OUTPUT
+	variable : TOF_Core.GENERIC_VALUE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[TryResolveVariable := tryResolveInScopes(name := name, activity := activity, variable => variable);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="tryResolveInScopes" Id="{6690aa44-943f-43fd-9c5d-5d24c1ff37b4}">
+      <Declaration><![CDATA[(* Shares lexical lookup between ordinary scope lookup and contextual evaluation. *)
+METHOD PRIVATE tryResolveInScopes : BOOL
 VAR_INPUT
 	name : STRING;
 	activity : IActivity;
@@ -544,15 +519,17 @@ END_VAR]]></Declaration>
 END_IF
 
 __TRY
-	TryResolveVariable := tryGetHierarchyVariable(
+	tryResolveInScopes := findHierarchyVariable(
 		scope := THIS^,
 		name := name,
 		localLookup := TRUE,
 		variable => variable
 	);
 
-	IF NOT TryResolveVariable AND_THEN NOT TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-		TryResolveVariable := tryGetHierarchyVariable(
+	IF NOT tryResolveInScopes AND_THEN NOT TOF_Core.DynamicMemoryManager.HasAllocationFailed
+		AND_THEN activity <> 0
+	THEN
+		tryResolveInScopes := findHierarchyVariable(
 			scope := activity,
 			name := name,
 			localLookup := TRUE,
@@ -560,8 +537,8 @@ __TRY
 		);
 	END_IF
 
-	IF NOT TryResolveVariable AND_THEN NOT TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-		TryResolveVariable := tryGetHierarchyVariable(
+	IF NOT tryResolveInScopes AND_THEN NOT TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
+		tryResolveInScopes := findHierarchyVariable(
 			scope := THIS^,
 			name := name,
 			localLookup := FALSE,
@@ -569,8 +546,10 @@ __TRY
 		);
 	END_IF
 
-	IF NOT TryResolveVariable AND_THEN NOT TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-		TryResolveVariable := tryGetHierarchyVariable(
+	IF NOT tryResolveInScopes AND_THEN NOT TOF_Core.DynamicMemoryManager.HasAllocationFailed
+		AND_THEN activity <> 0
+	THEN
+		tryResolveInScopes := findHierarchyVariable(
 			scope := activity,
 			name := name,
 			localLookup := FALSE,
@@ -578,15 +557,15 @@ __TRY
 		);
 	END_IF
 
-	IF NOT TryResolveVariable AND_THEN NOT TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
+	IF NOT tryResolveInScopes AND_THEN NOT TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
 		ownerWorkflow := Workflow;
 
 		IF ownerWorkflow <> 0 AND_THEN NOT TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-			TryResolveVariable := ownerWorkflow.TryGetVariable(name := name, variable => variable);
+			tryResolveInScopes := ownerWorkflow.TryGetVariable(name := name, variable => variable);
 		END_IF
 	END_IF
 
-	IF NOT TryResolveVariable AND_THEN NOT TOF_Core.DynamicMemoryManager.HasAllocationFailed
+	IF NOT tryResolveInScopes AND_THEN NOT TOF_Core.DynamicMemoryManager.HasAllocationFailed
 		AND_THEN activity <> 0
 	THEN
 		contextWorkflow := activity.Workflow;
@@ -594,15 +573,15 @@ __TRY
 		IF contextWorkflow <> 0 AND_THEN contextWorkflow <> ownerWorkflow
 			AND_THEN NOT TOF_Core.DynamicMemoryManager.HasAllocationFailed
 		THEN
-			TryResolveVariable := contextWorkflow.TryGetVariable(name := name, variable => variable);
+			tryResolveInScopes := contextWorkflow.TryGetVariable(name := name, variable => variable);
 		END_IF
 	END_IF
 __CATCH
-	TryResolveVariable := FALSE;
+	tryResolveInScopes := FALSE;
 __ENDTRY
 
 IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-	TryResolveVariable := FALSE;
+	tryResolveInScopes := FALSE;
 END_IF]]></ST>
       </Implementation>
     </Method>

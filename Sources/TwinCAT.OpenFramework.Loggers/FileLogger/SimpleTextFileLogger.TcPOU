@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="SimpleTextFileLogger" Id="{83e72a06-d888-49e4-a1fa-5926cd0560d7}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -74,7 +74,7 @@ VAR
 	
 	_MaxRecordsPerFile : UINT := 100;
 	
-	_Queue : ARRAY [0..Parameters.MAX_PENDING_LOG_MESSAGES] OF TOF_Core.ERROR_MESSAGE;
+	_Queue : ARRAY [0..MAX(UINT#1, Parameters.MAX_PENDING_LOG_MESSAGES) - 1] OF TOF_Core.ERROR_MESSAGE;
 	_ReadIndex : UDINT;
 	_WriteIndex : UDINT;
 	_QueueCount : UDINT;
@@ -86,7 +86,6 @@ END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
     </Implementation>
-    <Folder Name="Service members" Id="{31f4dc51-0481-47a0-9f27-e4a804e1bc51}" />
     <Folder Name="Settings" Id="{a5c9b4b6-8ecf-4d2a-aad7-cca7912de4af}" />
     <Property Name="AmsNetId" Id="{db9518e6-7a39-4ac8-867a-92c65be113ea}" FolderPath="Settings\">
       <Declaration><![CDATA[(*!
@@ -150,7 +149,7 @@ PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
         </Implementation>
       </Get>
     </Property>
-    <Method Name="createCurrentFilePath" Id="{6d3ac00a-486a-4f00-87d7-8b126f05bc66}" FolderPath="Service members\">
+    <Method Name="createCurrentFilePath" Id="{6d3ac00a-486a-4f00-87d7-8b126f05bc66}">
       <Declaration><![CDATA[(*
 Builds the current log path from the configured directory, prefix, local timestamp and file counter.
 
@@ -163,21 +162,36 @@ VAR
 	directoryPathText : Tc2_System.T_MaxString;
 	timestampText : STRING(32);
 	counterText : STRING(16);
+	directoryPathLength : UDINT;
+	directorySeparator : STRING(1) := '\';
 	filePathLength : UDINT;
+END_VAR
+VAR CONSTANT
+	_MaxFilePathBytes : UDINT := 255;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[directoryPathText := DirectoryPath;
 timestampText := TOF_Core.DateAndTimes.ToString(value := LDT_TO_DT(TOF_Core.System.SystemLocalDateTime));
 counterText := TO_STRING(_LogFileCounter);
 
-// Fixed separators and extension '\' + '_' + '_' + '.log' add 7 characters.
-filePathLength := TO_UDINT(Tc2_Standard.LEN(STR := directoryPathText))
+directoryPathLength := TOF_Core.Strings.GetLength(value := directoryPathText);
+
+IF directoryPathLength > 0
+	AND_THEN (directoryPathText[directoryPathLength - 1] = Tc2_System.F_ToASC(str := '\')
+		OR_ELSE directoryPathText[directoryPathLength - 1] = Tc2_System.F_ToASC(str := '/'))
+THEN
+	directorySeparator := '';
+END_IF
+
+// Two underscores and the .log extension add six bytes.
+filePathLength := directoryPathLength
+	+ TOF_Core.Strings.GetLength(value := directorySeparator)
 	+ TO_UDINT(Tc2_Standard.LEN(STR := _LogFilePrefix))
 	+ TO_UDINT(Tc2_Standard.LEN(STR := timestampText))
 	+ TO_UDINT(Tc2_Standard.LEN(STR := counterText))
-	+ 7;
+	+ 6;
 
-IF filePathLength > 255 THEN
+IF filePathLength > _MaxFilePathBytes THEN
 	TOF_Core.Exceptions.ThrowStringOverflow(
 		sourceNamespaceName := NamespaceName,
 		sourceClassName := ClassName,
@@ -185,13 +199,13 @@ IF filePathLength > 255 THEN
 		sourcePosition := __POSITION(),
 		stringName := 'CurrentFilePath',
 		actualLength := filePathLength,
-		maxLength := 255
+		maxLength := _MaxFilePathBytes
 	);  
 END_IF
 
 createCurrentFilePath := TOF_Core.Strings.Concat255(
 	directoryPathText,
-	'\',
+	directorySeparator,
 	_LogFilePrefix,
 	'_',
 	timestampText,
@@ -205,7 +219,7 @@ createCurrentFilePath := TOF_Core.Strings.Concat255(
 <summary>Reports the copied output directory.</summary>
 <description>
 The native target resolves this path with DirectoryPathType. Filename generation retains the configured
-directory and rejects overflow rather than silently truncating the generated path.
+directory, reuses its trailing slash or backslash if present, and rejects overflow without using a truncated path.
 </description>
 *)
 {attribute 'monitoring' := 'call'}
@@ -575,7 +589,7 @@ PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
         </Implementation>
       </Get>
     </Property>
-    <Method Name="processPendingMessages" Id="{b3206f74-587e-4877-b310-0e0e64ffdebf}" FolderPath="Service members\">
+    <Method Name="processPendingMessages" Id="{b3206f74-587e-4877-b310-0e0e64ffdebf}">
       <Declaration><![CDATA[(*
 Transfers queued messages into a batch and schedules its asynchronous file write.
 
@@ -613,16 +627,19 @@ IF _WriteBytesTask.State.Stopped AND_THEN NOT _WriteBytesTask.FinalStopReason.Wo
 	RETURN;
 END_IF
 
-IF _RecordsPerFile >= _MaxRecordsPerFile AND_THEN _FileContentManager.State.Running THEN
-
-	IF NOT _FileContentManager.RunningSubstate.ResourceReleasing THEN
-		_FileContentManager.Cancel();
-	END_IF
-
-	IF _FileContentManager.State.Running THEN
+IF _FileContentManager.State.Running THEN
+	IF _FileContentManager.RunningSubstate.Stopping THEN
 		RETURN;
 	END_IF
 
+	IF _RecordsPerFile >= _MaxRecordsPerFile THEN
+		_FileContentManager.Cancel();
+		RETURN;
+	END_IF
+END_IF
+
+IF _WriteBytesTask.FileOperationInProgress THEN
+	RETURN;
 END_IF
 
 _SendBuffer.Clear();

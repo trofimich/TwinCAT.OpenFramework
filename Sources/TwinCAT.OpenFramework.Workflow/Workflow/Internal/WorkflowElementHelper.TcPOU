@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="WorkflowElementHelper" Id="{6b8d7a14-5c39-4e21-8f0a-92d14e6b7c35}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -91,13 +91,25 @@ PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
         </Implementation>
       </Get>
     </Property>
+    <Method Name="IsStoppingState" Id="{0cd3aeea-74bf-41a2-aa1c-6127961257c5}">
+      <Declaration><![CDATA[(* Reports whether Execute advances an existing stoppage or failure cleanup. *)
+METHOD IsStoppingState : BOOL
+VAR_INPUT
+	state : WORKFLOW_ELEMENT_STATE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IsStoppingState := state = WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING
+	OR_ELSE state = WORKFLOW_ELEMENT_STATE.ACTIVE_SUSPENDING
+	OR_ELSE state = WORKFLOW_ELEMENT_STATE.ACTIVE_FAILING;]]></ST>
+      </Implementation>
+    </Method>
     <Method Name="ResetChildActivity" Id="{a2d84e61-5c9b-43f0-87a1-39e2b4c6d8f0}">
       <Declaration><![CDATA[(*
-Advances resetting of a child activity toward PASSIVE_READY by one step.
+Advances child shutdown and reset toward PASSIVE_READY.
 
-Returns WORK_RESET immediately when childActivity is 0 or already in PASSIVE_READY. If the child was left in
-PASSIVE_SUSPENDED or ACTIVE_CANCELLING, drives cancellation to PASSIVE_CANCELLED before invoking RequestReset.
-In ACTIVE_RESETTING, advances the child via Execute; in finished passive states, invokes RequestReset.
+Returns WORK_RESET when the child is absent or ready. Advances cancellation or failure handling before
+requesting reset. For a newly accepted cancellation or reset, immediately advances its first child step.
+Each phase is advanced at most once in this call.
 
 childActivity — Child activity to reset, or 0.
 cancelReason — Cancellation reason passed when cancelling a suspended child before reset.
@@ -110,6 +122,9 @@ VAR_INPUT
 	cancelReason : WSTRING(255);
 	sourceClassName : STRING;
 	sourcePOUName : STRING;
+END_VAR
+VAR
+	initialState : WORKFLOW_ELEMENT_STATE;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF childActivity = 0 OR_ELSE childActivity.State = WORKFLOW_ELEMENT_STATE.PASSIVE_READY THEN
@@ -117,28 +132,26 @@ END_VAR]]></Declaration>
 	RETURN;
 END_IF
 
-IF childActivity.State = WORKFLOW_ELEMENT_STATE.PASSIVE_SUSPENDED THEN
-	childActivity.RequestCancel(reason := cancelReason);
+initialState := childActivity.State;
 
-	IF childActivity.State = WORKFLOW_ELEMENT_STATE.PASSIVE_CANCELLED THEN
-		childActivity.RequestReset();
-	END_IF
-ELSIF childActivity.State = WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING THEN
-	childActivity.Execute();
+CASE initialState OF
+	WORKFLOW_ELEMENT_STATE.PASSIVE_SUSPENDED:
+		IF childActivity.RequestCancel(reason := cancelReason) AND_THEN childActivity.Busy THEN
+			childActivity.Execute();
+		END_IF
 
-	IF childActivity.State = WORKFLOW_ELEMENT_STATE.PASSIVE_CANCELLED THEN
-		childActivity.RequestReset();
-	END_IF
-ELSIF childActivity.State = WORKFLOW_ELEMENT_STATE.ACTIVE_FAILING THEN
-	childActivity.Execute();
+	WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING,
+	WORKFLOW_ELEMENT_STATE.ACTIVE_FAILING,
+	WORKFLOW_ELEMENT_STATE.ACTIVE_RESETTING:
+		childActivity.Execute();
+END_CASE
 
-	IF childActivity.State = WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED THEN
-		childActivity.RequestReset();
-	END_IF
-ELSIF childActivity.State = WORKFLOW_ELEMENT_STATE.ACTIVE_RESETTING THEN
+IF initialState <> WORKFLOW_ELEMENT_STATE.ACTIVE_RESETTING
+	AND_THEN childActivity.ResettingAllowed
+	AND_THEN childActivity.RequestReset()
+	AND_THEN childActivity.Busy
+THEN
 	childActivity.Execute();
-ELSE
-	childActivity.RequestReset();
 END_IF
 
 CASE childActivity.State OF

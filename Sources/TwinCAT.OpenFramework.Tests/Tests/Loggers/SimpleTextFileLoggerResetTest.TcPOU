@@ -12,7 +12,8 @@ Checks SimpleTextFileLogger.RequestReset refusal in ineligible states/cleanup an
 
 Uses an exclusively owned directory under FileTestRoot. A regular file blocks directory creation so
 SimpleTextFileLogger enters FAILED, refuses RequestReset during cleanup, succeeds after cleanup, and writes a
-record after removing the blocker and calling Start.
+record after removing the blocker and calling Start. The test drives the backend through an owned QueuedLogger
+and checks that the backend's internal diagnostics leave that queue empty during failure and cleanup.
 *)
 
 {attribute 'no_assign'}
@@ -36,6 +37,8 @@ VAR
 		timeout := T#2S,
 		amsNetId := ''
 	);
+	_Queue : TOF_Loggers.QueuedLogger;
+	_QueueConfigured : BOOL;
 	_BlockingFileManager : TOF_FileSystem.FileContentManager(name := "BlockingFileManager");
 	_BlockingFileWrite : TOF_FileSystem.WriteString255ToFile(name := "BlockingFileWrite");
 	_DeleteBlockingFile : TOF_FileSystem.DeleteFile(name := "DeleteBlockingFile");
@@ -47,11 +50,32 @@ END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
     </Implementation>
-    <Method Name="OnBeforeTest" Id="{51f79915-d7a4-43bb-bb20-4e824bf0f3e4}">
+    <Folder Name="Overriden methods" Id="{8592afcf-b59d-46cb-9023-84610e7e2aa4}" />
+    <Method Name="OnBeforeTest" Id="{51f79915-d7a4-43bb-bb20-4e824bf0f3e4}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(* Rearms directories, file tasks, logger and scenario clock before each run. *)
-METHOD PROTECTED OnBeforeTest]]></Declaration>
+METHOD PROTECTED OnBeforeTest
+VAR
+	installedFilter : TOF_Core.ILogFilter;
+	testFilter : TOF_Core.ILogFilter;
+END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[_Timeout := T#0S;
+installedFilter := TOF_Core.LogManager.Filter;
+testFilter := MAIN.DiagnosticLogFilter;
+
+IF installedFilter <> testFilter THEN
+	RecordFailure(message := "Directory failure routing requires the task-local probe on the test filter");
+	RETURN;
+END_IF
+
+IF NOT _QueueConfigured THEN
+	_QueueConfigured := _Queue.Configure(backend := _FileLogger);
+END_IF
+
+IF NOT _QueueConfigured OR_ELSE _Queue.PendingMessageCount <> 0 THEN
+	RecordFailure(message := "File logger queue must be configured and empty before the scenario");
+	RETURN;
+END_IF
 
 IF _FileLogger.State = TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED THEN
 	RecordFailure(message := "File logger remains in FAILED state before scenario start");
@@ -170,104 +194,10 @@ CASE _Phase OF
 		_Phase := SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.WAIT_FOR_FAILURE;
 
 	SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.WAIT_FOR_FAILURE:
-		IF _FileLogger.State = TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.INITIAL THEN
-			IF _FileLogger.RequestReset() THEN
-				_Failure := "RequestReset must return FALSE in INITIAL";
-				RETURN;
-			END_IF
-		END_IF
-
-		_FileLogger.Execute();
-
-		IF _FileLogger.State = TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.CREATING_DIRECTORY THEN
-			IF _FileLogger.RequestReset() THEN
-				_Failure := "RequestReset must return FALSE in CREATING_DIRECTORY";
-				RETURN;
-			END_IF
-		ELSIF _FileLogger.State = TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED THEN
-			IF NOT _FileLogger.Busy THEN
-				_Failure := "Failed logger must still have cleanup pending before the next Execute";
-				RETURN;
-			END_IF
-
-			IF _FileLogger.RequestReset() THEN
-				_Failure := "RequestReset must return FALSE while FAILED cleanup is pending";
-				RETURN;
-			END_IF
-
-			IF _FileLogger.ErrorMessage = "" THEN
-				_Failure := "FAILED logger must retain ErrorMessage while cleanup is pending";
-				RETURN;
-			END_IF
-
-			_Phase := SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.WAIT_FOR_CLEANUP;
-		END_IF
+		checkResetDuringDirectoryFailure();
 
 	SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.WAIT_FOR_CLEANUP:
-		_FileLogger.Execute();
-
-		IF _FileLogger.Busy THEN
-			IF _FileLogger.RequestReset() THEN
-				_Failure := "RequestReset must return FALSE while Busy is TRUE";
-				RETURN;
-			END_IF
-
-			RETURN;
-		END_IF
-
-		IF _FileLogger.State <> TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED THEN
-			_Failure := "Logger must remain FAILED until RequestReset";
-			RETURN;
-		END_IF
-
-		IF _FileLogger.ErrorMessage = "" THEN
-			_Failure := "Logger must preserve ErrorMessage until RequestReset";
-			RETURN;
-		END_IF
-
-		IF _FileLogger.Stop() THEN
-			_Failure := "Stop must still return FALSE in FAILED";
-			RETURN;
-		END_IF
-
-		IF NOT _FileLogger.RequestReset() THEN
-			_Failure := "RequestReset must succeed after FAILED cleanup completes";
-			RETURN;
-		END_IF
-
-		IF _FileLogger.State <> TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.STOPPED THEN
-			_Failure := "RequestReset must transition logger to STOPPED";
-			RETURN;
-		END_IF
-
-		IF _FileLogger.ErrorMessage <> "" THEN
-			_Failure := "RequestReset must clear retained ErrorMessage";
-			RETURN;
-		END_IF
-
-		IF _FileLogger.RequestReset() THEN
-			_Failure := "RequestReset must return FALSE in STOPPED";
-			RETURN;
-		END_IF
-
-		IF _FileLogger.TryLogMessage(
-			category := TOF_Core.LOG_CATEGORY.INFORMATION,
-			message := "rejected while stopped after reset"
-		) THEN
-			_Failure := "TryLogMessage must return FALSE while STOPPED after RequestReset";
-			RETURN;
-		END_IF
-
-		_DeleteBlockingFile.FilePath := _ParentDirectory.FirstFilePath;
-		_DeleteBlockingFile.PathType := Tc2_System.E_OpenPath.PATH_GENERIC;
-		_DeleteBlockingFile.Timeout := T#2S;
-
-		IF NOT _DeleteBlockingFile.Start() THEN
-			_Failure := "DeleteBlockingFile refused Start";
-			RETURN;
-		END_IF
-
-		_Phase := SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.DELETE_BLOCKING_FILE;
+		checkResetAfterFailureCleanup();
 
 	SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.DELETE_BLOCKING_FILE:
 		_DeleteBlockingFile.Execute();
@@ -308,19 +238,24 @@ CASE _Phase OF
 			RETURN;
 		END_IF
 
-		IF NOT _FileLogger.TryLogMessage(
+		IF NOT _Queue.TryLogMessage(
 			category := TOF_Core.LOG_CATEGORY.INFORMATION,
 			message := logMessage,
 			messageNumber := recordNumber
 		) THEN
-			_Failure := "TryLogMessage must succeed after Start";
+			_Failure := "The queue must accept the recovered record";
+			RETURN;
+		END_IF
+
+		IF _Queue.PendingMessageCount <> 1 THEN
+			_Failure := "The admitted recovered record must be observable in the queue";
 			RETURN;
 		END_IF
 
 		_Phase := SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.WAIT_FOR_LOGGING;
 
 	SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.WAIT_FOR_LOGGING:
-		_FileLogger.Execute();
+		_Queue.Execute();
 
 		IF _FileLogger.State = TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED THEN
 			_Failure := TOF_Core.WideStrings.ConcatFit255(
@@ -347,7 +282,7 @@ CASE _Phase OF
 		END_IF
 
 	SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.WAIT_FOR_STOP:
-		_FileLogger.Execute();
+		_Queue.Execute();
 
 		IF _FileLogger.State = TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.STOPPING THEN
 			IF _FileLogger.RequestReset() THEN
@@ -390,7 +325,153 @@ CASE _Phase OF
 END_CASE]]></ST>
       </Implementation>
     </Method>
-    <Method Name="ExecuteTest" Id="{04000322-ba47-49f9-b9aa-45547e80bbc3}">
+    <Method Name="checkResetDuringDirectoryFailure" Id="{e273c2fe-8dfc-4273-825d-be15fbf2acb9}">
+      <Declaration><![CDATA[METHOD PRIVATE checkResetDuringDirectoryFailure]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _FileLogger.State = TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.INITIAL THEN
+	IF _FileLogger.RequestReset() THEN
+		_Failure := "RequestReset must return FALSE in INITIAL";
+		RETURN;
+	END_IF
+END_IF
+
+IF NOT executeWithDiagnosticRoute() THEN
+	RETURN;
+END_IF
+
+IF _FileLogger.State = TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.CREATING_DIRECTORY THEN
+	IF _FileLogger.RequestReset() THEN
+		_Failure := "RequestReset must return FALSE in CREATING_DIRECTORY";
+		RETURN;
+	END_IF
+ELSIF _FileLogger.State = TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED THEN
+	IF NOT _FileLogger.Busy THEN
+		_Failure := "Failed logger must still have cleanup pending before the next Execute";
+		RETURN;
+	END_IF
+
+	IF _FileLogger.RequestReset() THEN
+		_Failure := "RequestReset must return FALSE while FAILED cleanup is pending";
+		RETURN;
+	END_IF
+
+	IF _FileLogger.ErrorMessage <> "Log directory not created" THEN
+		_Failure := "The blocking file must cause the directory task to fail";
+		RETURN;
+	END_IF
+
+	_Phase := SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.WAIT_FOR_CLEANUP;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="checkResetAfterFailureCleanup" Id="{3340daba-952b-4ab8-b4e5-956d4f84ae08}">
+      <Declaration><![CDATA[METHOD PRIVATE checkResetAfterFailureCleanup]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF NOT executeWithDiagnosticRoute() THEN
+	RETURN;
+END_IF
+
+IF _FileLogger.Busy THEN
+	IF _FileLogger.RequestReset() THEN
+		_Failure := "RequestReset must return FALSE while Busy is TRUE";
+		RETURN;
+	END_IF
+
+	RETURN;
+END_IF
+
+IF _FileLogger.State <> TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED THEN
+	_Failure := "Logger must remain FAILED until RequestReset";
+	RETURN;
+END_IF
+
+IF _FileLogger.ErrorMessage = "" THEN
+	_Failure := "Logger must preserve ErrorMessage until RequestReset";
+	RETURN;
+END_IF
+
+IF _FileLogger.Stop() THEN
+	_Failure := "Stop must still return FALSE in FAILED";
+	RETURN;
+END_IF
+
+IF NOT _FileLogger.RequestReset() THEN
+	_Failure := "RequestReset must succeed after FAILED cleanup completes";
+	RETURN;
+END_IF
+
+IF _FileLogger.State <> TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.STOPPED THEN
+	_Failure := "RequestReset must transition logger to STOPPED";
+	RETURN;
+END_IF
+
+IF _FileLogger.ErrorMessage <> "" THEN
+	_Failure := "RequestReset must clear retained ErrorMessage";
+	RETURN;
+END_IF
+
+IF _FileLogger.RequestReset() THEN
+	_Failure := "RequestReset must return FALSE in STOPPED";
+	RETURN;
+END_IF
+
+IF _FileLogger.TryLogMessage(
+	category := TOF_Core.LOG_CATEGORY.INFORMATION,
+	message := "rejected while stopped after reset"
+) THEN
+	_Failure := "TryLogMessage must return FALSE while STOPPED after RequestReset";
+	RETURN;
+END_IF
+
+_DeleteBlockingFile.FilePath := _ParentDirectory.FirstFilePath;
+_DeleteBlockingFile.PathType := Tc2_System.E_OpenPath.PATH_GENERIC;
+_DeleteBlockingFile.Timeout := T#2S;
+
+IF NOT _DeleteBlockingFile.Start() THEN
+	_Failure := "DeleteBlockingFile refused Start";
+	RETURN;
+END_IF
+
+_Phase := SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.DELETE_BLOCKING_FILE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="executeWithDiagnosticRoute" Id="{25c1ce84-b848-4cec-bc79-10820067a5b6}">
+      <Declaration><![CDATA[(*
+Drives the file backend with its queue installed as this task's current logger.
+
+The task-local filter probe allows the first unexpected LogManager call through. The queue snapshots its
+initial length before executing the backend, so an entry admitted during that call remains observable.
+Restores the route and disarms the probe before inspecting the result.
+*)
+METHOD PRIVATE executeWithDiagnosticRoute : BOOL
+VAR
+	savedLogger : TOF_Core.ILogger;
+	escaped : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[savedLogger := TOF_Core.LogManager.CurrentTaskLogger;
+MAIN.DiagnosticLogFilter.SetSecondaryExceptionProbe(enabled := TRUE, allowLog := TRUE);
+
+__TRY
+	TOF_Core.LogManager.CurrentTaskLogger := _Queue;
+	TOF_Core.LogManager.ExecuteCurrentTaskLogger();
+__CATCH
+	escaped := TRUE;
+__ENDTRY
+
+TOF_Core.LogManager.CurrentTaskLogger := savedLogger;
+MAIN.DiagnosticLogFilter.SetSecondaryExceptionProbe(enabled := FALSE);
+
+IF escaped THEN
+	_Failure := "Current-task logger service raised an exception during directory failure";
+ELSIF _Queue.PendingMessageCount <> 0 THEN
+	_Failure := "Directory failure diagnostics must leave the file logger queue empty";
+ELSE
+	executeWithDiagnosticRoute := TRUE;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="ExecuteTest" Id="{04000322-ba47-49f9-b9aa-45547e80bbc3}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(*
 Retains scenario failures until logger, child log directory and parent directory cleanup complete.
 *)
@@ -413,6 +494,11 @@ IF _Phase <> SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.COMPLETE THEN
 END_IF
 
 __TRY
+	IF _Queue.PendingMessageCount > 0 THEN
+		_Queue.Execute();
+		RETURN;
+	END_IF
+
 	IF _BlockingFileManager.State.Running THEN
 		_BlockingFileManager.Cancel();
 		_BlockingFileManager.Execute();
@@ -427,14 +513,14 @@ __TRY
 
 	IF _FileLogger.State = TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED THEN
 		IF _FileLogger.Busy THEN
-			_FileLogger.Execute();
+			_Queue.Execute();
 			RETURN;
 		END_IF
 
 		_FileLogger.RequestReset();
 	ELSIF _FileLogger.State <> TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.STOPPED THEN
 		_FileLogger.Stop();
-		_FileLogger.Execute();
+		_Queue.Execute();
 		RETURN;
 	END_IF
 

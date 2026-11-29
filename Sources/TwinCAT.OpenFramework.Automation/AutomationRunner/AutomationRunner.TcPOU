@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="AutomationRunner" Id="{91ad6e09-e217-437d-b360-1103f460a0a5}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -15,8 +15,8 @@ slot identities and order fixed. Each root instance must occupy exactly one slot
 from one task. Starts in WAITING_FOR_SYSTEM_DATA until TOF_Core.System.SystemDataValid becomes TRUE; waiting
 is unbounded and delay diagnostics do not transition the runner to INVALID. Execute updates system services,
 services the calling task's LogManager destination and processes components according to the runner state. Its
-normal epilogue clears the exception payload and releases registered auto-disposed objects. Call outside
-handlers that swallow fatal runtime exceptions.
+task epilogue clears the exception payload and releases registered auto-disposed objects. Use one runner per
+cyclic task and pass all roots in its array. Call outside handlers that swallow fatal runtime exceptions.
 </description>
 *)
 
@@ -45,6 +45,12 @@ VAR
 	_SystemDataWaitTime : LTIME;
 	{attribute 'hide'}
 	_SystemDataWaitDiagnosticLogged : BOOL;
+
+	_HasUnhandledException : BOOL;
+	_UnhandledError : TOF_Core.ERROR;
+	_UnhandledExceptionCode : __SYSTEM.ExceptionCode;
+	_DiagnosticExceptionCode : __SYSTEM.ExceptionCode;
+	_CleanupExceptionCode : __SYSTEM.ExceptionCode;
 END_VAR
 ]]></Declaration>
     <Implementation>
@@ -71,16 +77,19 @@ PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
 Starts in <c>WAITING_FOR_SYSTEM_DATA</c> until <c>TOF_Core.System.SystemDataValid</c> reports a valid local
 clock and a UTC snapshot using Standard or Daylight timezone information. Waiting is unbounded and does not
 fall back to UTC or transition the runner to <c>INVALID</c>. While waiting, <c>SystemDataWaitTime</c>
-accumulates elapsed time independently of system clock readiness; once
-<c>Parameters.SystemDataWaitDiagnosticDelay</c> elapses, a single <c>WARNING</c> diagnostic is emitted through
-<c>LogManager</c> with <c>SystemTimeZoneAdsErrorId</c>, <c>SystemTimeZoneId</c>, and <c>IsLocalTimeValid</c>.
+accumulates elapsed time up to <c>Parameters.SystemDataWaitDiagnosticDelay</c>. At that threshold Execute
+attempts to log one <c>WARNING</c> through <c>LogManager</c> with <c>SystemTimeZoneAdsErrorId</c>,
+<c>SystemTimeZoneId</c>, and <c>IsLocalTimeValid</c>.
 Task logging and boundary cleanup continue while waiting. Once system data is ready, the runner enters
 <c>INITIALIZING</c> and validates all roots. An empty array, null slot or repeated root makes the runner
 <c>INVALID</c>. Duplicate diagnostics identify both array indices.
 <h2>Own the task boundary</h2>
-Call from the outer PLC task boundary, outside recoverable handlers. Nested runner execution is unsupported.
-The normal epilogue enforces the fatal allocation latch, clears the exception payload and releases the current
-task's registered objects. A registry allocation failure caught by a callback is raised again in the epilogue.
+Call from the outer PLC task boundary, outside recoverable handlers. One runner owns the task boundary and
+accepts all roots for that task. For an ordinary exception escaping a cycle service or root, Execute stops
+processing roots, copies the diagnostic, cleans up the calling task, then raises the original caught runtime
+code. Use $ReadUnhandledException for the copied diagnostic and any secondary exception codes. Terminal
+allocation failure takes precedence. The runner checks at entry and between cycle phases and roots. A fatal
+observation raises at the task boundary before ordinary diagnostic capture and cleanup.
 <note type="information">
 Cleanup covers the whole calling task. Before the runner reaches cleanup, finish using borrowed exceptions
 and copy any diagnostics needed on later scans into an <c>ERROR</c>.
@@ -90,15 +99,106 @@ and copy any diagnostics needed on later scans into an <c>ERROR</c>.
 
 METHOD FINAL Execute
 VAR
+	cycleExceptionCode : __SYSTEM.ExceptionCode;
+	diagnosticExceptionCode : __SYSTEM.ExceptionCode;
+	cleanupExceptionCode : __SYSTEM.ExceptionCode;
+	allocationFailed : BOOL;
+	cycleFailed : BOOL;
+	cleanupFailed : BOOL;
+	caughtException : TOF_Core.IReadOnlyException;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
+__TRY
+	allocationFailed := executeCycle();
+__CATCH(cycleExceptionCode)
+	cycleFailed := TRUE;
+__ENDTRY
+
+IF allocationFailed THEN
+	// Preserve a fatal observation even if the state lock was temporarily unavailable.
+	Tc2_System.F_RaiseException(ExceptionCode := __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY);
+END_IF
+
+TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
+IF cycleFailed THEN
+	_HasUnhandledException := FALSE;
+	_UnhandledExceptionCode := cycleExceptionCode;
+	_DiagnosticExceptionCode := __SYSTEM.ExceptionCode.RTSEXCPT_NOEXCEPTION;
+	_CleanupExceptionCode := __SYSTEM.ExceptionCode.RTSEXCPT_NOEXCEPTION;
+	_UnhandledError.Clear();
+
+	__TRY
+		caughtException := TOF_Core.ExceptionManager.GetLastException(
+			exceptionCode := cycleExceptionCode,
+			catchPointNamespaceName := CurrentNamespace.Name,
+			catchPointPOUName := __POUNAME(),
+			catchPointPosition := __POSITION()
+		);
+
+		IF caughtException <> 0 THEN
+			caughtException.ToError(targetError := _UnhandledError, severity := TOF_Core.ERROR_SEVERITY.CRITICAL);
+		END_IF
+	__CATCH(diagnosticExceptionCode)
+		_DiagnosticExceptionCode := diagnosticExceptionCode;
+	__ENDTRY
+
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
+	IF _DiagnosticExceptionCode <> __SYSTEM.ExceptionCode.RTSEXCPT_NOEXCEPTION
+		OR_ELSE NOT _UnhandledError.HasError
+	THEN
+		_UnhandledError.Clear();
+		_UnhandledError.SetSeverity(severity := TOF_Core.ERROR_SEVERITY.CRITICAL);
+		_UnhandledError.SetMessage(message := "Automation cycle exception (diagnostic unavailable)");
+	END_IF
+END_IF
+
+__TRY
+	// Also clears the task's exception payload before releasing registered objects.
+	TOF_Core.DynamicMemoryManager.CleanupMemory();
+__CATCH(cleanupExceptionCode)
+	cleanupFailed := TRUE;
+__ENDTRY
+
+IF cycleFailed THEN
+	IF cleanupFailed THEN
+		_CleanupExceptionCode := cleanupExceptionCode;
+	END_IF
+
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+	_HasUnhandledException := TRUE;
+	Tc2_System.F_RaiseException(ExceptionCode := TO_UDINT(_UnhandledExceptionCode));
+ELSIF cleanupFailed THEN
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+	Tc2_System.F_RaiseException(ExceptionCode := TO_UDINT(cleanupExceptionCode));
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="executeCycle" Id="{83fd7c00-6c65-4c2e-8f4b-3da1a716099c}">
+      <Declaration><![CDATA[// Advances task services and the roots. Returns TRUE on a fatal allocation observation.
+METHOD PRIVATE executeCycle : BOOL
+VAR
 	i : LINT;
 	component : IAutomationComponent;
-			
 	initialized : BOOL;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[TOF_Core.System.Execute();		
+        <ST><![CDATA[TOF_Core.System.Execute();
+
+IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
+	executeCycle := TRUE;
+	RETURN;
+END_IF
 
 TOF_Core.LogManager.ExecuteCurrentTaskLogger();
+
+IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
+	executeCycle := TRUE;
+	RETURN;
+END_IF
 
 IF _State = AUTOMATION_RUNNER_STATE.WAITING_FOR_SYSTEM_DATA THEN
 	IF TOF_Core.System.SystemDataValid THEN
@@ -121,7 +221,7 @@ CASE _State OF
 
 			IF InitializationErrorMessage <> "" THEN
 				_State := AUTOMATION_RUNNER_STATE.INVALID;
-				JMP FINAL_ACTIONS;
+				RETURN;
 			END_IF
 
 			_RootsValidated := TRUE;
@@ -135,11 +235,16 @@ CASE _State OF
 			IF component = 0 THEN
 				_State := AUTOMATION_RUNNER_STATE.INVALID;					
 				InitializationErrorMessage := TOF_Core.WideStrings.Concat255("controller[", TO_WSTRING(i), "] is null");					
-				JMP FINAL_ACTIONS;					
+				RETURN;
 			END_IF
 
 			component.Initialize();
-			
+
+			IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
+				executeCycle := TRUE;
+				RETURN;
+			END_IF
+
 			CASE component.OperationalState OF
 				OPERATIONAL_STATE.INVALID:
 					_State := AUTOMATION_RUNNER_STATE.INVALID;
@@ -163,7 +268,7 @@ CASE _State OF
 						);
 					END_IF
 
-					JMP FINAL_ACTIONS;
+					RETURN;
 					
 				OPERATIONAL_STATE.INITIALIZING:
 					initialized := FALSE;						
@@ -180,16 +285,14 @@ CASE _State OF
 
 			IF component <> 0 THEN
 				component.Execute();
+
+				IF i < _LastIndex AND_THEN TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
+					executeCycle := TRUE;
+					RETURN;
+				END_IF
 			END_IF
 		END_FOR		
-END_CASE
-
-FINAL_ACTIONS:
-
-TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
-
-TOF_Core.ExceptionManager.Cleanup();
-TOF_Core.DynamicMemoryManager.CleanupMemory();]]></ST>
+END_CASE]]></ST>
       </Implementation>
     </Method>
     <Method Name="logSystemDataWaitDiagnostic" Id="{e304021d-9555-4ae4-abe8-455ddadef02b}">
@@ -304,6 +407,39 @@ PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
         </Implementation>
       </Get>
     </Property>
+    <Method Name="ReadUnhandledException" Id="{5611cce4-b0f8-46d0-9d21-5de779aff979}">
+      <Declaration><![CDATA[(*!
+<summary>Copies the most recent ordinary exception that escaped a cycle service or root.</summary>
+<description>
+Call from the runner's task. Returns FALSE until a snapshot has been recorded. On TRUE the error is owned by
+the caller and stays valid across task cleanup. A diagnostic capture failure leaves a fallback message and
+the original runtime code. A cleanup failure reports the code that escaped CleanupMemory. Secondary codes
+are RTSEXCPT_NOEXCEPTION when absent. A successful cycle retains the last snapshot.
+</description>
+<param name="targetError">Caller-owned snapshot updated on TRUE.</param>
+<param name="exceptionCode">Primary code received by the cycle handler.</param>
+<param name="diagnosticExceptionCode">Secondary code received while copying the diagnostic.</param>
+<param name="cleanupExceptionCode">Secondary code received while cleaning up the task.</param>
+*)
+METHOD FINAL ReadUnhandledException : BOOL
+VAR_IN_OUT
+	targetError : TOF_Core.ERROR;
+END_VAR
+VAR_OUTPUT
+	exceptionCode : __SYSTEM.ExceptionCode;
+	diagnosticExceptionCode : __SYSTEM.ExceptionCode;
+	cleanupExceptionCode : __SYSTEM.ExceptionCode;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _HasUnhandledException THEN
+	targetError := _UnhandledError;
+	exceptionCode := _UnhandledExceptionCode;
+	diagnosticExceptionCode := _DiagnosticExceptionCode;
+	cleanupExceptionCode := _CleanupExceptionCode;
+	ReadUnhandledException := TRUE;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
     <Property Name="SelfSize" Id="{15159a07-9ebc-498d-b2b1-558ebf3db84b}">
       <Declaration><![CDATA[(*!
 <summary>Gets instance memory footprint in bytes.</summary>
@@ -347,8 +483,9 @@ PROPERTY StateName : STRING]]></Declaration>
       <Declaration><![CDATA[(*!
 <summary>Gets elapsed time spent waiting for system data readiness.</summary>
 <description>
-Advances while the runner remains in WAITING_FOR_SYSTEM_DATA independently of SystemDataValid and retains the
-last observed duration after transitioning to INITIALIZING.
+Advances while the runner waits for system data, up to Parameters.SystemDataWaitDiagnosticDelay (30 seconds
+by default). The runner can continue waiting beyond that threshold. The last sampled value is retained after
+transition to INITIALIZING, including zero when system data was ready on the first call.
 </description>
 *)
 {attribute 'monitoring' := 'call'}

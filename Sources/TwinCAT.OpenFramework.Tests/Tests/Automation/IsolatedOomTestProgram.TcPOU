@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="IsolatedOomTestProgram" Id="{ddea0b8f-09fa-45cf-99cb-4f7dbd707503}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -53,6 +53,17 @@ VAR
 	_TryOomProbe : TryCatchProbeActivity(workflow := _TryCatchOomWorkflow);
 	_CatchOomWrapper : TOF_Workflow.CatchActivity(workflow := _TryCatchOomWorkflow);
 	_CatchOomProbe : TryCatchProbeActivity(workflow := _TryCatchOomWorkflow);
+	_ParallelOomWorkflow : TOF_Workflow.Workflow;
+	_ParallelOom : TOF_Workflow.ParallelActivity(workflow := _ParallelOomWorkflow);
+	_ParallelOomBranch : WorkflowRequestProbe(workflow := _ParallelOomWorkflow);
+	_ParallelOomPeer : WorkflowRequestProbe(workflow := _ParallelOomWorkflow);
+	_ParallelFailingBranch : WorkflowRequestProbe(workflow := _ParallelOomWorkflow);
+	_RunnerFaultRoot : AutomationRunnerFaultRoot(name := "RunnerOomFaultRoot");
+	_RunnerNextRoot : MockLeafAutomationComponent(name := "RunnerOomNextRoot", parent := _Root);
+	_RunnerRoots : ARRAY [0..1] OF TOF_Automation.IAutomationComponent := [_RunnerFaultRoot, _RunnerNextRoot];
+	_OomRunner : TOF_Automation.AutomationRunner(components := _RunnerRoots);
+	_RunnerLogger : LoggerCaptureBackend;
+	_RunnerExitCount : UDINT;
 END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
@@ -96,10 +107,24 @@ CASE Scenario OF
 
 	ISOLATED_OOM_TEST_SCENARIO.TRY_CATCH_RUNNING_CATCH_OOM:
 		runTryCatchRunningCatchOom();
+
+	ISOLATED_OOM_TEST_SCENARIO.PARALLEL_FAILURE_CANCEL_OOM:
+		runParallelFailureCancelOom();
+
+	ISOLATED_OOM_TEST_SCENARIO.RUNNER_PRELATCHED_OOM,
+	ISOLATED_OOM_TEST_SCENARIO.RUNNER_LOGGER_CONTAINED_OOM,
+	ISOLATED_OOM_TEST_SCENARIO.RUNNER_INITIALIZE_CONTAINED_OOM,
+	ISOLATED_OOM_TEST_SCENARIO.RUNNER_EXECUTE_CONTAINED_OOM:
+		runRunnerOom();
 ELSE
 	Diagnostic := 'Unknown isolated OOM scenario';
 	Completed := TRUE;
 END_CASE
+
+IF NOT Completed THEN
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+	RETURN;
+END_IF
 
 scenarioName := TO_STRING(Scenario);
 
@@ -302,6 +327,7 @@ END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[_Workflow.SetRootActivity(rootActivity := _TryStep);
 _Workflow.RequestStart();
+_Workflow.Execute();
 _TryStep.InjectLatchedTryFalse := TRUE;
 
 __TRY
@@ -374,6 +400,7 @@ _TryCatchOomWorkflow.SetRootActivity(rootActivity := _TryCatchOom);
 
 __TRY
 	_TryCatchOomWorkflow.RequestStart();
+	_TryCatchOomWorkflow.Execute();
 __CATCH(exceptionCode)
 	EscapedOom := exceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY;
 __ENDTRY
@@ -409,6 +436,7 @@ _TryCatchOom.Configure(tryActivity := _TryOomProbe, catchActivity := _CatchOomWr
 _TryCatchOomWorkflow.SetRootActivity(rootActivity := _TryCatchOom);
 
 _TryCatchOomWorkflow.RequestStart();
+_TryCatchOomWorkflow.Execute();
 
 __TRY
 	_TryCatchOomWorkflow.Execute();
@@ -449,6 +477,7 @@ _TryCatchOomWorkflow.SetRootActivity(rootActivity := _TryCatchOom);
 
 __TRY
 	_TryCatchOomWorkflow.RequestStart();
+	_TryCatchOomWorkflow.Execute();
 __CATCH(exceptionCode)
 	EscapedOom := exceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY;
 __ENDTRY
@@ -465,6 +494,151 @@ Passed := EscapedOom
 
 IF NOT Passed THEN
 	Diagnostic := 'TryCatchActivity RUNNING_CATCH must propagate terminal OOM cleanly';
+END_IF
+
+Completed := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="runParallelFailureCancelOom" Id="{077efdbc-27d5-4e49-8752-f0ec0d6be1e3}">
+      <Declaration><![CDATA[METHOD PRIVATE runParallelFailureCancelOom
+VAR
+	exceptionCode : __SYSTEM.ExceptionCode;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_ParallelFailingBranch.ConfigureResponse(
+	state := TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY,
+	accept := TRUE,
+	resetSteps := 0,
+	reportFailure := TRUE
+);
+_ParallelOomBranch.InjectCancelAllocationFailure();
+_ParallelOom.AddChildActivity(activity := _ParallelOomBranch);
+_ParallelOom.AddChildActivity(activity := _ParallelOomPeer);
+_ParallelOom.AddChildActivity(activity := _ParallelFailingBranch);
+_ParallelOomWorkflow.SetRootActivity(rootActivity := _ParallelOom);
+_ParallelOomWorkflow.RequestStart();
+
+__TRY
+	_ParallelOomWorkflow.Execute();
+__CATCH(exceptionCode)
+	EscapedOom := exceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY;
+__ENDTRY
+
+PolicyCalls := 0;
+SubsequentPhaseCalls := TO_INT(_ParallelOomPeer.CancelAttempts);
+CycleEndCalls := 0;
+LatchSet := TOF_Core.DynamicMemoryManager.HasAllocationFailed;
+Passed := EscapedOom AND_THEN LatchSet
+	AND_THEN _ParallelFailingBranch.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED
+	AND_THEN _ParallelOomBranch.CancelAttempts = 1 AND_THEN _ParallelOomBranch.StopSteps = 0
+	AND_THEN _ParallelOomPeer.WorkSteps = 1 AND_THEN _ParallelOomPeer.CancelAttempts = 0;
+
+IF NOT Passed THEN
+	Diagnostic := 'Parallel failure cleanup must propagate terminal OOM before invoking the next sibling';
+END_IF
+
+Completed := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="runRunnerOom" Id="{5cf144ee-2e91-464d-b2e5-197add1f59e4}">
+      <Declaration><![CDATA[(* Exercises one Runner task boundary after the ordinary tests have finished. *)
+METHOD PRIVATE runRunnerOom
+VAR
+	exceptionCode : __SYSTEM.ExceptionCode;
+	previousLogger : TOF_Core.ILogger;
+	exitProbe : POINTER TO ObjectExitProbe;
+	snapshot : TOF_Core.ERROR;
+	injectionReached : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF NOT TOF_Core.System.SystemDataValid THEN
+	Diagnostic := 'Runner OOM fixture requires ready system data';
+	Completed := TRUE;
+	RETURN;
+END_IF
+
+IF Scenario = ISOLATED_OOM_TEST_SCENARIO.RUNNER_EXECUTE_CONTAINED_OOM
+	AND_THEN _OomRunner.State <> TOF_Automation.AUTOMATION_RUNNER_STATE.RUNNING
+THEN
+	_OomRunner.Execute();
+
+	IF _OomRunner.State <> TOF_Automation.AUTOMATION_RUNNER_STATE.RUNNING
+		OR_ELSE _RunnerNextRoot.InitializeCount <> 1
+	THEN
+		Diagnostic := 'Runner OOM fixture failed to initialize both roots';
+		Completed := TRUE;
+	END_IF
+
+	RETURN;
+END_IF
+
+exitProbe := __NEW(ObjectExitProbe);
+
+IF exitProbe = 0 THEN
+	TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
+END_IF
+
+exitProbe^.ObserveExit(counter := _RunnerExitCount);
+TOF_Core.DynamicMemoryManager.RegisterAutoDisposedObject(autoDisposedObject := exitProbe^);
+
+previousLogger := TOF_Core.LogManager.CurrentTaskLogger;
+TOF_Core.LogManager.CurrentTaskLogger := _RunnerLogger;
+
+CASE Scenario OF
+	ISOLATED_OOM_TEST_SCENARIO.RUNNER_PRELATCHED_OOM:
+		__TRY
+			TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
+		__CATCH
+			injectionReached := TRUE;
+		__ENDTRY
+
+	ISOLATED_OOM_TEST_SCENARIO.RUNNER_LOGGER_CONTAINED_OOM:
+		_RunnerLogger.ContainAllocationFailureOnExecute := TRUE;
+
+	ISOLATED_OOM_TEST_SCENARIO.RUNNER_INITIALIZE_CONTAINED_OOM:
+		_RunnerFaultRoot.ThrowOnInitialize := TRUE;
+		_RunnerFaultRoot.ContainAllocationFailure := TRUE;
+
+	ISOLATED_OOM_TEST_SCENARIO.RUNNER_EXECUTE_CONTAINED_OOM:
+		_RunnerFaultRoot.ThrowOnExecute := TRUE;
+		_RunnerFaultRoot.ContainAllocationFailure := TRUE;
+END_CASE
+
+__TRY
+	_OomRunner.Execute();
+__CATCH(exceptionCode)
+	EscapedOom := exceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY;
+__ENDTRY
+
+TOF_Core.LogManager.CurrentTaskLogger := previousLogger;
+LatchSet := TOF_Core.DynamicMemoryManager.HasAllocationFailed;
+
+CASE Scenario OF
+	ISOLATED_OOM_TEST_SCENARIO.RUNNER_PRELATCHED_OOM:
+		SubsequentPhaseCalls := TO_INT(_RunnerLogger.ExecuteCount) + _RunnerNextRoot.InitializeCount;
+
+	ISOLATED_OOM_TEST_SCENARIO.RUNNER_LOGGER_CONTAINED_OOM:
+		injectionReached := _RunnerLogger.ExecuteCount = 1 AND_THEN _RunnerLogger.AllocationFailureContained;
+		SubsequentPhaseCalls := _RunnerNextRoot.InitializeCount;
+
+	ISOLATED_OOM_TEST_SCENARIO.RUNNER_INITIALIZE_CONTAINED_OOM:
+		injectionReached := _RunnerFaultRoot.AllocationFailureContained;
+		SubsequentPhaseCalls := _RunnerNextRoot.InitializeCount;
+
+	ISOLATED_OOM_TEST_SCENARIO.RUNNER_EXECUTE_CONTAINED_OOM:
+		injectionReached := _RunnerFaultRoot.AllocationFailureContained;
+		SubsequentPhaseCalls := _RunnerNextRoot.WorkingCount;
+END_CASE
+
+Passed := injectionReached
+	AND_THEN EscapedOom
+	AND_THEN LatchSet
+	AND_THEN SubsequentPhaseCalls = 0
+	AND_THEN _RunnerExitCount = 0
+	AND_THEN NOT _OomRunner.ReadUnhandledException(targetError := snapshot);
+
+IF NOT Passed THEN
+	Diagnostic := 'Runner must propagate reached fatal OOM before the next phase, snapshot, or cleanup';
 END_IF
 
 Completed := TRUE;]]></ST>

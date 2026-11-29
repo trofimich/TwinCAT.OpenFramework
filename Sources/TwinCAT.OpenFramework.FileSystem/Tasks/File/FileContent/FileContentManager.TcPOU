@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="FileContentManager" Id="{bc2051e9-92a1-4c8e-a38d-beb02683c33f}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -16,9 +16,10 @@ Child tasks retain their own diagnostic destinations. The manager owns its embed
 objects, not the children. Keep each child alive until removed; keep this manager alive while any child or
 caller uses a borrowed resource reference. Queue removal does not clear a child's binding. Configure FilePath,
 ModeFlags, PathType, AmsNetId and Timeout before Start and keep them unchanged until STOPPED. Advance Execute
-through stopping and release. A completed best-effort close attempt does not prove physical close success. An
-exposed handle is not an acquisition guard and must not be retained across release. Reset from STOPPED clears
-queue entries and FilePath; it does not reset children. Reset in READY is a no-op. A removed STOPPED child can
+through child stopping, pending open and close, including after a child stopping failure. A completed close
+attempt does not prove physical close success. FileHandle is zero once the manager no longer holds a logical
+handle. Do not retain a handle across runs. Reset from STOPPED clears queue entries and FilePath; it does not
+reset children. Reset in READY is a no-op. A removed STOPPED child can
 Reset to clear its binding; a removed READY child must explicitly clear or replace its binding before the old
 owner is destroyed. Do not mutate borrowed resource data or close its handle directly. Before online change,
 stop producers from enqueueing or starting new work. For a running manager, set StopWhenNoPendingTasks to TRUE
@@ -40,13 +41,17 @@ END_VAR
 VAR
 	{attribute 'hide'} 
 	_FileHandleResourceManager : FileHandleResourceManager;
+
+	// Preserve the terminal queue result while native cleanup is still pending.
+	_QueueStoppingResult : TOF_Tasks.TASK_STOPPING_RESULT;
+	_ChildStoppingMessage : TOF_Core.ERROR_MESSAGE;
 END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
     </Implementation>
     <Folder Name="Inputs" Id="{bfacd55a-3afa-44c2-84dc-abf547a00bf3}" />
     <Folder Name="Outputs" Id="{9ba5e1c6-a771-4234-bb21-c0bdd9c29447}" />
-    <Folder Name="Overriden members" Id="{96230dd7-0bb3-48c9-8c38-e80bc28610bd}" />
+    <Folder Name="Overriden methods" Id="{96230dd7-0bb3-48c9-8c38-e80bc28610bd}" />
     <Property Name="AmsNetId" Id="{1c569c82-f0ee-422a-ab1a-6efc60d4b20b}" FolderPath="Inputs\">
       <Declaration><![CDATA[(*!
 <summary>Shared target for open, child operations and close. Configure before Start;</summary>
@@ -127,8 +132,8 @@ EnqueueTask(task := fileHandleTask);]]></ST>
       <Declaration><![CDATA[(*!
 <summary>Exposes the native handle associated with this manager.</summary>
 <description>
-This observation does not check acquisition or physical close success. Do not close it independently or reuse
-a saved value after release; file-content tasks use the manager-owned resource.
+Zero means there is no logical handle to borrow, including after a failed close. Use a nonzero handle only
+within the current run and under this manager's control. The value does not establish physical closure.
 </description>
 *)
 {attribute 'monitoring' := 'call'}
@@ -207,7 +212,7 @@ PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
         </Implementation>
       </Get>
     </Property>
-    <Method Name="OnReset" Id="{1acc0a62-c3a8-4414-bfbb-7dc3dc036945}" FolderPath="Overriden members\">
+    <Method Name="OnReset" Id="{1acc0a62-c3a8-4414-bfbb-7dc3dc036945}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(*!
 <summary>Clears queued references and the configured file path on Reset from STOPPED.</summary>
 <description>
@@ -223,26 +228,86 @@ METHOD PROTECTED OnReset ]]></Declaration>
 FilePath := '';]]></ST>
       </Implementation>
     </Method>
-    <Method Name="OnStopping" Id="{791680a9-1465-46a7-9d0d-334f98b2800a}" FolderPath="Overriden members\">
+    <Method Name="OnRunning" Id="{0e33b4df-a28a-4a6c-b34a-9c2f4594b442}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(*!
-<summary>Drains the current child and any pending file-open response before release.</summary>
+<summary>Opens the configured file before allowing the queue to start a child.</summary>
 <description>
-Runs for every stop reason. While the child is running, the base queue advances it without starting waiting
-children. After the child stops, this hook advances any pending open without starting another one. The manager
-retains a late handle for its normal close attempt. Readiness from this hook permits release to start.
+Advances at most one open step or one queue step. An open failure is captured by Task and prevents starting
+any child. Once a handle is held, the queue runs against that handle until stopping.
 </description>
-<param name="readyToRelease">TRUE after pending work has completed and release may begin.</param>
+<param name="processingState">BUSY while opening, otherwise the queue step's result.</param>
+<param name="stopReasonMessage">Receives the terminal queue diagnostic, when supplied.</param>
 *)
-
-METHOD PROTECTED OnStopping
+METHOD PROTECTED OnRunning
 VAR_OUTPUT
-	readyToRelease : BOOL;
+	processingState : TOF_Tasks.TASK_PROCESSING_STATE;
+END_VAR
+VAR_IN_OUT
+	stopReasonMessage : TOF_Core.ERROR_MESSAGE;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[SUPER^.OnStopping(readyToRelease => readyToRelease);
+        <ST><![CDATA[IF _FileHandleResourceManager.FileHandle = 0 THEN
+	_FileHandleResourceManager.AdvanceOpen();
+	RETURN;
+END_IF
 
-IF readyToRelease THEN
-	readyToRelease := _FileHandleResourceManager.FinishPendingAcquire();
+SUPER^.OnRunning(processingState => processingState, stopReasonMessage := stopReasonMessage);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="OnStopping" Id="{791680a9-1465-46a7-9d0d-334f98b2800a}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(*!
+<summary>Drains the active child and pending open, then closes the owned file.</summary>
+<description>
+Waiting children stay queued. The active child's buffer and borrowed handle must remain valid until its
+native I/O finishes. Once the child has stopped, preserve any new child failure and finish polling an open
+already in flight. Any late handle is closed. Submit close once, then poll it until done. A native close error
+is logged with its error code under the best-effort contract. An exception from close ends the attempt with an
+unknown physical outcome and no retry. A terminal child or close failure determines the final result after
+cleanup, with both causes identified if both fail. The original stop reason and message are preserved.
+</description>
+<param name="stopReasonMessage">Receives the final stopping diagnostic if child stopping or close fails.</param>
+*)
+METHOD PROTECTED OnStopping : TOF_Tasks.TASK_STOPPING_RESULT
+VAR_IN_OUT
+	stopReasonMessage : TOF_Core.ERROR_MESSAGE;
+END_VAR
+VAR
+	closeMessage : TOF_Core.ERROR_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _QueueStoppingResult = TOF_Tasks.TASK_STOPPING_RESULT.BUSY THEN
+	_QueueStoppingResult := SUPER^.OnStopping(stopReasonMessage := _ChildStoppingMessage);
+
+	IF _QueueStoppingResult = TOF_Tasks.TASK_STOPPING_RESULT.BUSY THEN
+		RETURN;
+	END_IF
+END_IF
+
+IF NOT _FileHandleResourceManager.FinishPendingOpen() THEN
+	RETURN;
+END_IF
+
+// A pending open can return a valid handle after cancellation. Close it even though no child started.
+OnStopping := _FileHandleResourceManager.AdvanceClose(stopReasonMessage := closeMessage);
+
+IF OnStopping = TOF_Tasks.TASK_STOPPING_RESULT.BUSY THEN
+	RETURN;
+END_IF
+
+IF _QueueStoppingResult = TOF_Tasks.TASK_STOPPING_RESULT.ERROR THEN
+	IF OnStopping = TOF_Tasks.TASK_STOPPING_RESULT.ERROR THEN
+		// Put both failure sources before variable text. AdvanceClose supplies at most 255 characters.
+		stopReasonMessage := "Child stopping and file close failed. ";
+		TOF_Core.WideStrings.TryAppendFit(targetString := stopReasonMessage, sourceString := closeMessage);
+		TOF_Core.WideStrings.TryAppendFit(targetString := stopReasonMessage, sourceString := " Child stopping: ");
+		TOF_Core.WideStrings.TryAppendFit(targetString := stopReasonMessage, sourceString := _ChildStoppingMessage);
+	ELSE
+		stopReasonMessage := _ChildStoppingMessage;
+	END_IF
+
+	OnStopping := TOF_Tasks.TASK_STOPPING_RESULT.ERROR;
+ELSE
+	stopReasonMessage := closeMessage;
 END_IF]]></ST>
       </Implementation>
     </Method>
@@ -268,22 +333,6 @@ PROPERTY PathType : Tc2_System.E_OpenPath]]></Declaration>
           <ST><![CDATA[_FileHandleResourceManager.PathType := PathType;]]></ST>
         </Implementation>
       </Set>
-    </Property>
-    <Property Name="ResourceManager" Id="{adb82134-36e0-452b-abeb-a0acb3733da6}">
-      <Declaration><![CDATA[(*!
-<summary>Exposes the file-resource manager borrowed by this task queue.</summary>
-<description>
-Keep this FileContentManager alive while using the interface. Use it for resource observations; do not
-independently request acquisition or release, execute it, or delete it while the queue owns its lifecycle.
-</description>
-*)
-PROPERTY ResourceManager : TOF_Core.IResourceManager]]></Declaration>
-      <Get Name="Get" Id="{4bf105e6-40ee-4ebc-b949-d3bac16988f3}">
-        <Declaration><![CDATA[]]></Declaration>
-        <Implementation>
-          <ST><![CDATA[ResourceManager := _FileHandleResourceManager;]]></ST>
-        </Implementation>
-      </Get>
     </Property>
     <Property Name="SelfSize" Id="{aa575a10-da54-44bb-a1d2-ac20af742a7b}">
       <Declaration><![CDATA[(*!
@@ -321,9 +370,9 @@ PROPERTY Timeout : TIME]]></Declaration>
         </Implementation>
       </Set>
     </Property>
-    <Method Name="OnBeforeStart" Id="{b94ab692-57fc-4f5a-9c3f-0e6bb62ec0a7}">
+    <Method Name="OnBeforeStart" Id="{b94ab692-57fc-4f5a-9c3f-0e6bb62ec0a7}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(*!
-<summary>Binds the file-resource diagnostic destination before the manager starts.</summary>
+<summary>Prepares file-resource diagnostics and clears the previous run's cleanup state.</summary>
 <description>
 Preserves inherited start preparation. Copies the borrowed DiagnosticLogger to the embedded resource manager
 without logging, I/O or ownership transfer. Keep it alive and stable through release.
@@ -332,19 +381,22 @@ without logging, I/O or ownership transfer. Keep it alive and stable through rel
 METHOD PROTECTED OnBeforeStart]]></Declaration>
       <Implementation>
         <ST><![CDATA[SUPER^.OnBeforeStart();
-_FileHandleResourceManager.DiagnosticLogger := THIS^.DiagnosticLogger;]]></ST>
+_FileHandleResourceManager.DiagnosticLogger := THIS^.DiagnosticLogger;
+_QueueStoppingResult := TOF_Tasks.TASK_STOPPING_RESULT.BUSY;
+_ChildStoppingMessage := TOF_Core.WideStrings.Empty;]]></ST>
       </Implementation>
     </Method>
     <Method Name="FB_reinit" Id="{91a3b939-9bc0-4e81-ab6e-1720c94054f8}">
       <Declaration><![CDATA[(*!
 <summary>Restores inherited task views and diagnostic routing after online-change relocation.</summary>
 <description>
-Calls SUPER^.FB_reinit and resynchronizes the embedded resource manager's borrowed diagnostic logger route.
+Calls SUPER^.FB_reinit, restores the embedded handle view and resynchronizes its borrowed diagnostic route.
 </description>
 *)
 METHOD FB_reinit : BOOL]]></Declaration>
       <Implementation>
         <ST><![CDATA[SUPER^.FB_reinit();
+_FileHandleResourceManager.FB_reinit();
 _FileHandleResourceManager.DiagnosticLogger := THIS^.DiagnosticLogger;
 
 FB_reinit := TRUE;]]></ST>

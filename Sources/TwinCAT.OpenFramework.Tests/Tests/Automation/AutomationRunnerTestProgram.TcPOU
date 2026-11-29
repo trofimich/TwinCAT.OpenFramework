@@ -8,11 +8,12 @@ License: https://opensource.org/license/mit
 *)
 
 (*
-Exercises automation runners at the outer boundary of the dedicated runner test task.
+Exercises automation runners in the dedicated runner test task.
 
 Only the scheduled task advances the fixtures. Each scan calls at most one runner.
 The test task reads the immutable final diagnostics through ReadResults after synchronized publication.
-Reinitialize the test application to repeat both cases.
+The boundary-failure scenarios catch only to inspect propagation and cleanup.
+Reinitialize the test application to repeat the scenarios.
 *)
 
 {attribute 'no_explicit_call' := 'do not call this function block directly'}
@@ -36,6 +37,16 @@ VAR
 	_SecondProbe : MockLeafAutomationComponent(name := "SecondProbe", parent := _Parent);
 	_DuplicateRoots : ARRAY [-1..1] OF TOF_Automation.IAutomationComponent := [_FirstProbe, _SecondProbe, _FirstProbe];
 	_DuplicateRunner : TOF_Automation.AutomationRunner(components := _DuplicateRoots);
+
+	_InitializeFaultRoot : AutomationRunnerFaultRoot(name := "InitializeFaultRoot");
+	_ExecuteFaultRoot : AutomationRunnerFaultRoot(name := "ExecuteFaultRoot");
+	_BoundaryNextRoot : MockLeafAutomationComponent(name := "BoundaryNextRoot", parent := _Parent);
+	_InitializeFaultRoots : ARRAY [0..1] OF TOF_Automation.IAutomationComponent :=
+		[_InitializeFaultRoot, _BoundaryNextRoot];
+	_ExecuteFaultRoots : ARRAY [0..1] OF TOF_Automation.IAutomationComponent :=
+		[_ExecuteFaultRoot, _BoundaryNextRoot];
+	_InitializeFaultRunner : TOF_Automation.AutomationRunner(components := _InitializeFaultRoots);
+	_ExecuteFaultRunner : TOF_Automation.AutomationRunner(components := _ExecuteFaultRoots);
 
 	_HappyPathFailure : STRING(255);
 	_InvalidRootsFailure : STRING(255);
@@ -122,6 +133,37 @@ CASE _Phase OF
 			END_IF
 		END_IF
 
+		_Phase := RUNNER_TEST_PHASE.CHECK_INITIALIZE_EXCEPTION;
+
+	RUNNER_TEST_PHASE.CHECK_INITIALIZE_EXCEPTION:
+		_InitializeFaultRoot.ThrowOnInitialize := TRUE;
+		checkCycleException(
+			runner := _InitializeFaultRunner,
+			faultRoot := _InitializeFaultRoot,
+			fromInitialize := TRUE
+		);
+		_Phase := RUNNER_TEST_PHASE.PREPARE_EXECUTE_EXCEPTION;
+
+	RUNNER_TEST_PHASE.PREPARE_EXECUTE_EXCEPTION:
+		_ExecuteFaultRunner.Execute();
+
+		IF _HappyPathFailure = ''
+			AND_THEN (_ExecuteFaultRunner.State <> TOF_Automation.AUTOMATION_RUNNER_STATE.RUNNING
+				OR_ELSE _BoundaryNextRoot.InitializeCount <> 1)
+		THEN
+			_HappyPathFailure := 'Exception fixture must initialize both roots before testing Execute';
+		END_IF
+
+		_Phase := RUNNER_TEST_PHASE.CHECK_EXECUTE_EXCEPTION;
+
+	RUNNER_TEST_PHASE.CHECK_EXECUTE_EXCEPTION:
+		_ExecuteFaultRoot.ThrowOnExecute := TRUE;
+		_ExecuteFaultRoot.ThrowOnGetMessage := TRUE;
+		checkCycleException(
+			runner := _ExecuteFaultRunner,
+			faultRoot := _ExecuteFaultRoot,
+			fromInitialize := FALSE
+		);
 		_Phase := RUNNER_TEST_PHASE.PUBLISH_RESULTS;
 
 	RUNNER_TEST_PHASE.PUBLISH_RESULTS:
@@ -138,14 +180,100 @@ CASE _Phase OF
 		RETURN;
 END_CASE]]></ST>
     </Implementation>
+    <Method Name="checkCycleException" Id="{3819d182-3b9c-455d-a543-2814c7f207f9}">
+      <Declaration><![CDATA[(* Observes the re-raised code and the independent diagnostic after the release probe has exited. *)
+METHOD PRIVATE checkCycleException
+VAR_INPUT
+	runner : REFERENCE TO TOF_Automation.AutomationRunner;
+	faultRoot : REFERENCE TO AutomationRunnerFaultRoot;
+	fromInitialize : BOOL;
+END_VAR
+VAR
+	escaped : BOOL;
+	escapedCode : __SYSTEM.ExceptionCode;
+	primaryCode : __SYSTEM.ExceptionCode;
+	diagnosticCode : __SYSTEM.ExceptionCode;
+	cleanupCode : __SYSTEM.ExceptionCode;
+	snapshot : TOF_Core.ERROR;
+	captured : BOOL;
+	exitCountBeforeTestCleanup : UDINT;
+END_VAR
+VAR CONSTANT
+	// Build 4026 can report this native code for a framework raise.
+	_RuntimeFrameworkCode : UDINT := 3902013441;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF runner.ReadUnhandledException(targetError := snapshot) AND_THEN _HappyPathFailure = '' THEN
+	_HappyPathFailure := 'A fresh runner or successful initialization must have no exception snapshot';
+END_IF
+
+__TRY
+	runner.Execute();
+__CATCH(escapedCode)
+	escaped := TRUE;
+__ENDTRY
+
+TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
+exitCountBeforeTestCleanup := faultRoot.ExitCount;
+
+IF exitCountBeforeTestCleanup = 0 THEN
+	// Leave the test task clean even when a broken runner bypasses cleanup.
+	TOF_Core.DynamicMemoryManager.CleanupMemory();
+END_IF
+
+captured := runner.ReadUnhandledException(
+	targetError := snapshot,
+	exceptionCode => primaryCode,
+	diagnosticExceptionCode => diagnosticCode,
+	cleanupExceptionCode => cleanupCode
+);
+
+IF _HappyPathFailure <> '' THEN
+	RETURN;
+END_IF
+
+IF NOT escaped OR_ELSE NOT captured THEN
+	_HappyPathFailure := 'Runner must propagate the cycle exception and retain a diagnostic';
+ELSIF (primaryCode <> __SYSTEM.ExceptionCode.RTSEXCPT_USER_EXCEPTION_BASE
+		AND_THEN TO_UDINT(primaryCode) <> _RuntimeFrameworkCode)
+	OR_ELSE (escapedCode <> primaryCode
+		AND_THEN escapedCode <> __SYSTEM.ExceptionCode.RTSEXCPT_USER_EXCEPTION_BASE
+		AND_THEN TO_UDINT(escapedCode) <> _RuntimeFrameworkCode)
+THEN
+	_HappyPathFailure := 'Runner must capture and re-raise the framework exception code';
+ELSIF exitCountBeforeTestCleanup <> 1 OR_ELSE cleanupCode <> __SYSTEM.ExceptionCode.RTSEXCPT_NOEXCEPTION THEN
+	_HappyPathFailure := 'Runner must release the registered probe once before propagation';
+ELSIF snapshot.Severity <> TOF_Core.ERROR_SEVERITY.CRITICAL THEN
+	_HappyPathFailure := 'Runner must retain a critical error snapshot';
+ELSIF fromInitialize THEN
+	IF _BoundaryNextRoot.InitializeCount <> 0 THEN
+		_HappyPathFailure := 'Initialize failure must skip the following root';
+	ELSIF diagnosticCode <> __SYSTEM.ExceptionCode.RTSEXCPT_NOEXCEPTION
+		OR_ELSE snapshot.TopMessage <> "Runner root failure"
+		OR_ELSE snapshot.TopSource = ''
+	THEN
+		_HappyPathFailure := 'Initialize failure must retain the primary message and source after cleanup';
+	END_IF
+ELSE
+	IF _BoundaryNextRoot.WorkingCount <> 0 THEN
+		_HappyPathFailure := 'Execute failure must skip the following root';
+	ELSIF diagnosticCode = __SYSTEM.ExceptionCode.RTSEXCPT_NOEXCEPTION
+		OR_ELSE snapshot.TopMessage <> "Automation cycle exception (diagnostic unavailable)"
+	THEN
+		_HappyPathFailure := 'Failing formatter must leave a fallback and a secondary exception code';
+	END_IF
+END_IF]]></ST>
+      </Implementation>
+    </Method>
     <Method Name="ReadResults" Id="{c0f91b4d-d98f-483a-a72d-0ac745a3908f}">
       <Declaration><![CDATA[(*
-Copies final runner test diagnostics to the caller when both scenarios have completed.
+Copies final runner test diagnostics to the caller when all scenarios have completed.
 
 Returns FALSE until publication or if the lock cannot be acquired. Consume outputs only on TRUE.
 Publication and observation use the same lock. Published messages remain immutable until reinitialization.
 
-happyPathFailure — First failed happy-path expectation, or empty on success.
+happyPathFailure — First failed happy-path or exception-boundary expectation, or empty on success.
 invalidRootsFailure — First failed invalid-root expectation, or empty on success.
 *)
 METHOD ReadResults : BOOL

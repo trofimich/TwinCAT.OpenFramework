@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="ExclusiveCompositeActivity" Id="{13ce720f-cc4b-4c1a-8e26-2a31330dfb74}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -24,7 +24,11 @@ FUNCTION_BLOCK ABSTRACT ExclusiveCompositeActivity EXTENDS Activity	IMPLEMENTS I
     <Folder Name="Service methods" Id="{760a10bf-9189-41b6-af5c-f9a53d374520}" />
     <Method Name="OnFailing" Id="{c25e4d9f-3b60-48d1-ae99-2f5f6b3c8d02}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(*!
-<summary>Drives any still-busy selected child activity to stop before this composite enters PASSIVE_FAILED.</summary>
+<summary>Requests cancellation of the selected child and advances its stopping or failure phase.</summary>
+<description>
+The child remains selected while a cancellation refusal is unresolved. A stopping exception is reported
+separately so the original failure remains visible.
+</description>
 <param name="startFailing">TRUE on the initial failure call; FALSE on cyclic Execute calls in ACTIVE_FAILING.</param>
 *)
 METHOD PROTECTED OnFailing : ACTIVITY_FAILING_STATE
@@ -33,31 +37,64 @@ VAR_INPUT
 END_VAR
 VAR
 	activeChild : IActivity;
+	childState : WORKFLOW_ELEMENT_STATE;
+	shouldCancelChild : BOOL;
+	exceptionCode : __SYSTEM.ExceptionCode;
+	stopError : TOF_Core.ERROR;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[activeChild := CurrentActivity;
+OnFailing := ACTIVITY_FAILING_STATE.WORK_FAILED;
 
-IF activeChild = 0 OR_ELSE NOT activeChild.Busy THEN
-	OnFailing := ACTIVITY_FAILING_STATE.WORK_FAILED;
+IF activeChild = 0 THEN
 	RETURN;
 END_IF
 
-IF startFailing THEN
-	IF Workflows.ValidateTransition(
-		currentState := activeChild.State,
-		newState := WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING
-	) THEN
-		activeChild.RequestCancel(reason := "Parent composite activity failed");
-	END_IF
-ELSE
-	activeChild.Execute();
-END_IF
+OnFailing := ACTIVITY_FAILING_STATE.WORK_IN_PROGRESS;
 
-IF activeChild.Busy THEN
-	OnFailing := ACTIVITY_FAILING_STATE.WORK_IN_PROGRESS;
-ELSE
-	OnFailing := ACTIVITY_FAILING_STATE.WORK_FAILED;
-END_IF]]></ST>
+__TRY
+	childState := activeChild.State;
+
+	IF startFailing THEN
+		shouldCancelChild := Workflows.ValidateTransition(
+			currentState := childState,
+			newState := WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING
+		);
+	ELSIF WorkflowElementHelper.IsStoppingState(state := childState) THEN
+		activeChild.Execute();
+		shouldCancelChild := activeChild.State = WORKFLOW_ELEMENT_STATE.PASSIVE_SUSPENDED;
+	END_IF
+
+	IF shouldCancelChild AND_THEN NOT activeChild.RequestCancel(reason := "Parent composite activity failed") THEN
+		TOF_Core.LogManager.TryLogMessage(
+			message := "Child activity refused cancellation during parent failure",
+			category := TOF_Core.LOG_CATEGORY.ERROR,
+			topic1 := "Workflow",
+			topic2 := TO_WSTRING(ClassName)
+		);
+		TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+	END_IF
+
+	childState := activeChild.State;
+
+	IF NOT activeChild.Busy AND_THEN childState <> WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING
+		AND_THEN childState <> WORKFLOW_ELEMENT_STATE.PASSIVE_SUSPENDED
+	THEN
+		OnFailing := ACTIVITY_FAILING_STATE.WORK_FAILED;
+	END_IF
+__CATCH(exceptionCode)
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+	CaptureExecutionExceptionInto(
+		exceptionCode := exceptionCode,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION(),
+		fallbackMessage := "Child stopping diagnostics are unavailable",
+		targetError := stopError
+	);
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+	TOF_Core.LogManager.TryLogError(error := stopError, topic1 := "Workflow", topic2 := TO_WSTRING(ClassName));
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+__ENDTRY]]></ST>
       </Implementation>
     </Method>
     <Property Name="CurrentActivity" Id="{f87026db-b40e-41a2-b4b1-af04873341d9}">
@@ -191,11 +228,10 @@ END_CASE]]></ST>
     </Method>
     <Method Name="ResetChildActivity" Id="{5b6c11e9-473a-41b3-9f90-2e5779ca1841}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*!
-<summary>Advances resetting of a child activity toward PASSIVE_READY by one step.</summary>
+<summary>Advances child shutdown and reset toward PASSIVE_READY.</summary>
 <description>
-Returns WORK_RESET immediately when childActivity is 0 or already in PASSIVE_READY. If the child was left in
-PASSIVE_SUSPENDED or ACTIVE_CANCELLING, drives cancellation to PASSIVE_CANCELLED before invoking RequestReset.
-In ACTIVE_RESETTING, advances the child via Execute; in finished passive states, invokes RequestReset.
+Returns WORK_RESET when the child is absent or ready. Advances cancellation or failure handling before
+requesting reset. Executes the first step of an accepted child cancellation or reset in this call.
 </description>
 <param name="childActivity">Child activity to reset, or 0.</param>
 *)

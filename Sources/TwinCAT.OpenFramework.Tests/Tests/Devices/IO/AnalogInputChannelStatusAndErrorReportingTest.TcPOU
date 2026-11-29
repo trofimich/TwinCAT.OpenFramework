@@ -20,6 +20,9 @@ FUNCTION_BLOCK AnalogInputChannelStatusAndErrorReportingTest EXTENDS TOF_Testing
 VAR CONSTANT
 	// Bit 6 is the simulated channel measurement or hardware error.
 	_ChannelErrorStatus : WORD := WORD#16#0040;
+	// EL3001 revision 0x00160000, TxPDO 0x1A00: bit 14 invalid, bit 15 sample toggle.
+	_InvalidPdoStatus : WORD := WORD#16#4000;
+	_ToggledPdoStatus : WORD := WORD#16#8000;
 	// Expected diagnostic for a sampled channel error.
 	_ChannelErrorMessage : WSTRING := "Analog input channel reports error";
 END_VAR
@@ -34,11 +37,12 @@ END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
     </Implementation>
-    <Method Name="ExecuteTest" Id="{691d9366-d9db-4f30-8380-919274080ec6}">
-      <Declaration><![CDATA[(* Checks channel diagnostics across processing, execution and rebinding. *)
+    <Folder Name="Overriden methods" Id="{924d611f-67fd-4f6b-9ee5-2e35c77d0e28}" />
+    <Method Name="ExecuteTest" Id="{691d9366-d9db-4f30-8380-919274080ec6}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(* Checks channel diagnostics, verified PDO validity, conversion and rebinding. *)
 METHOD PROTECTED ExecuteTest
 VAR
-	converter : TOF_Devices_IO.DirectAnalogValueConverter;
+	converter : AnalogInputConverterProbe;
 	analogInput : AnalogInputRecoveryProbe(name := "AI_Chan", parent := _AutomationRoot, converter := converter);
 	// Status word at offset 0 and signed 16-bit value bits at offset 1.
 	channelData : ARRAY [0..1] OF WORD;
@@ -70,18 +74,52 @@ Assert.ThatBool(
 	actual := channelData[0] = WORD#16#0000 AND_THEN channelData[1] = WORD#1000,
 	message := "Binding must leave both source words unchanged"
 ).IsTrue();
+analogInput.UseTxPDOState := TRUE;
+channelData[0] := _InvalidPdoStatus;
+converter.failureMessage := "Invalid PDO must skip conversion";
+analogInput.ProcessInput();
+Assert.ThatBool(
+	actual := NOT analogInput.SampleValid
+		AND_THEN analogInput.Value = LREAL#0.0
+		AND_THEN analogInput.StatusWord = _InvalidPdoStatus
+		AND_THEN NOT analogInput.HasError,
+	message := "An invalid first PDO must publish invalid status without invoking the converter"
+).IsTrue();
+
+channelData[0] := WORD#0;
+converter.failureMessage := "";
 analogInput.ProcessInput();
 analogInput.Execute();
 
 Assert.ThatBool(
-	actual := analogInput.HasError,
-	message := "A healthy channel must have no error after the full cycle"
-).IsFalse();
+	actual := analogInput.SampleValid AND_THEN NOT analogInput.HasError,
+	message := "A healthy channel must produce a valid sample without error after the full cycle"
+).IsTrue();
 
 Assert.ThatLongReal(
 	actual := analogInput.Value,
 	message := "The bound component must read the simulated raw value"
 ).ToBe(expected := LREAL#1000.0);
+
+channelData[0] := _InvalidPdoStatus OR _ToggledPdoStatus;
+channelData[1] := WORD#1500;
+converter.failureMessage := "Invalid PDO must skip conversion";
+analogInput.ProcessInput();
+Assert.ThatBool(
+	actual := NOT analogInput.SampleValid
+		AND_THEN analogInput.Value = LREAL#1000.0
+		AND_THEN analogInput.StatusWord = (_InvalidPdoStatus OR _ToggledPdoStatus)
+		AND_THEN NOT analogInput.HasError,
+	message := "Bit 14 must invalidate the sample and retain the last valid engineering value"
+).IsTrue();
+
+channelData[0] := _ToggledPdoStatus;
+converter.failureMessage := "";
+analogInput.ProcessInput();
+Assert.ThatBool(
+	actual := analogInput.SampleValid AND_THEN analogInput.Value = LREAL#1500.0,
+	message := "Bit 15 alone must allow conversion and refresh the retained value"
+).IsTrue();
 
 // Hold bit 6 across two complete input and execution phases.
 channelData[0] := _ChannelErrorStatus;
@@ -137,16 +175,23 @@ analogInput.BindToInt16IO(rawValues := unboundChannel);
 
 Assert.ThatBool(
 	actual := NOT analogInput.BoundToIO
+		AND_THEN NOT analogInput.SampleValid
 		AND_THEN analogInput.StatusWord = _ChannelErrorStatus
 		AND_THEN analogInput.HasError,
 	message := "Unbinding clears the value link while keeping the last sample until input processing"
 ).IsTrue();
 
+converter.failureMessage := "An unbound input must skip conversion";
 analogInput.ProcessInput();
+converter.failureMessage := "";
 
 Assert.ThatBool(
 	actual := NOT analogInput.Status.Error AND_THEN analogInput.StatusWord = WORD#0 AND_THEN NOT analogInput.HasError,
 	message := "Input processing without a status binding must clear the sampled status and channel error"
+).IsTrue();
+Assert.ThatBool(
+	actual := NOT analogInput.SampleValid AND_THEN analogInput.Value = LREAL#2000.0,
+	message := "Input processing without a binding must keep the last value invalid"
 ).IsTrue();
 
 analogInput.Execute();
@@ -166,8 +211,8 @@ channelData[0] := WORD#16#0000;
 analogInput.BindToInt16IO(rawValues := channel^);
 analogInput.ProcessInput();
 Assert.ThatBool(
-	actual := analogInput.BoundToIO,
-	message := "A valid channel must bind again after unbinding"
+	actual := analogInput.BoundToIO AND_THEN analogInput.SampleValid,
+	message := "A valid channel must produce a sample again after unbinding"
 ).IsTrue();
 Assert.ThatLongReal(
 	actual := analogInput.Value,

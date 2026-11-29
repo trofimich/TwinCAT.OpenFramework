@@ -12,9 +12,9 @@ are closed first — the library does not pause or intercept TwinCAT's online-ch
 2. For each running `FileContentManager`, set `StopWhenNoPendingTasks := TRUE` and
    keep calling its `Execute()` every PLC cycle from its owning task. This lets already
    queued operations finish and then closes the file. If it is okay to drop waiting
-   operations, call `Cancel()` instead and keep calling `Execute()` until
-   `State.Stopped`. Remember: `Cancel()` only requests a stop — it does not finish or
-   undo partial work right away.
+   operations, call `Cancel()` and keep calling `Execute()` until `State.Stopped`. Cancellation
+   is accepted during `PROCESSING`. If it is refused during `STOPPING`, keep driving the
+   existing stop. Already submitted native work may still complete.
 3. Keep calling `Execute()` on standalone file and directory tasks until they stop
    (either normally or after `Cancel()`). For child tasks queued inside
    `FileContentManager`, let the manager drive them — do **not** call their `Execute()`
@@ -34,12 +34,12 @@ Before running online change, every active file task and manager must finish sto
 and closing: there should be no pending open, read, write, directory listing, or close
 call, and no open file handle left behind.
 
-Look at task results and error logs carefully. If a low-level close or directory-abort
-call fails, the library stops trying to clean up that resource right away, so
-`State.Stopped` or `ResourceAcquired = FALSE` does not guarantee TwinCAT actually
-released the OS file handle. Because log messages can also be dropped if logging fails,
-having no logged errors is not proof either. There is no single flag that guarantees the
-file was closed physically after a low-level error.
+Read both stop reasons and check the file diagnostics. A native close error is logged
+as a best-effort outcome. An exception during close publishes a separate final failure
+and ends the attempt. In either case `FileHandle = 0` only describes the manager's
+logical bookkeeping. Confirm physical closure independently before treating an error
+as resolved. For a Windows target, an exclusive file-open probe can be used after
+checking that the same probe detects the known-open file on that target.
 
 If cleanup fails, gets stuck, or you are not sure it completed, fix the underlying file
 or server problem before running online change — the library does not retry automatically.

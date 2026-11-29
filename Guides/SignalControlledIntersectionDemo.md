@@ -2,6 +2,24 @@
 
 This guide walks through the `Intersection` demo application in `Sources/TwinCAT.OpenFramework.Samples/Intersection/`, built using `TwinCAT_OpenFramework_Automation` (`TOF_Automation`), `TwinCAT_OpenFramework_Devices_IO` (`TOF_Devices_IO`), `TwinCAT_OpenFramework_IO_Models` (`TOF_IOModels`), and `TwinCAT_OpenFramework_Timers` (`TOF_Timers`).
 
+## Follow a command from the controller to the output
+
+1. `IntersectionController.setTrafficLigtsColor` calls `TrySetLight` for each member of a signal group. In the
+   working phase, `OnBeforeChildrenWorking` runs the active mode, and `updateTraficLights` applies the phase to
+   the groups. [IntersectionController.TcPOU](../Sources/TwinCAT.OpenFramework.Samples/Intersection/IntersectionController/IntersectionController.TcPOU)
+2. `TrafficLight.TrySetLight` asks `Parent.RequestActionPermission` before setting the three `DigitalOutput.Value`
+   commands. The parent checks its configured permission policy and can delegate up the parent chain. A denial
+   returns `FALSE` and its reason before any of the three commands change.
+   [TrafficLight.TcPOU](../Sources/TwinCAT.OpenFramework.Samples/Intersection/IntersectionController/TrafficLight/TrafficLight.TcPOU) ·
+   [BranchAutomationComponent.TcPOU](../Sources/TwinCAT.OpenFramework.Automation/AutomationComponent/Branches/BranchAutomationComponent.TcPOU)
+3. After the working or stopped phase, `AutomationController.OnAfterExecute` processes outputs of the enabled
+   controller. `CompositeAutomationComponent.ProcessOutput` forwards the pass to the traffic light's output
+   devices. `DigitalOutput.OnProcessOutput` writes to the bound `BOOL` in `TerminalModels` when the device is
+   in `WORKING` or `STOPPED` and the binding is valid.
+   [AutomationController.TcPOU](../Sources/TwinCAT.OpenFramework.Automation/AutomationComponent/Branches/AutomationController/AutomationController.TcPOU) ·
+   [CompositeAutomationComponent.TcPOU](../Sources/TwinCAT.OpenFramework.Automation/AutomationComponent/Branches/Composite/CompositeAutomationComponent.TcPOU) ·
+   [DigitalOutput.TcPOU](../Sources/TwinCAT.OpenFramework.Devices.IO/Digital/Output/DigitalOutput.TcPOU)
+
 ---
 
 ## 1. Enumeration and Range Types
@@ -16,7 +34,8 @@ Defines the signal phase of the four traffic lights: `ALL_OFF`, `ALL_YELLOW`, `G
 Defines the color state of a single traffic light: `NO_COLOR`, `RED`, `YELLOW`, `GREEN`.
 
 ### 1.4. `SPEED_CORRECTION_PERCENT`
-Subrange `SINT` defining the switching-interval speed correction percentage (`-20..+20`, bounded by `IntersectionConstants`).
+The HMI command and status use `SPEED_CORRECTION_PERCENT` (−30 % to +30 %). The analog adjuster supplies −20 % to +20 %.
+A positive correction lengthens the next timer interval. For example, +30 % changes the 5 s green interval to 6.5 s.
 
 ---
 
@@ -55,7 +74,7 @@ Key lifecycle and cyclic members:
 
 `HmiIntersectionController` extends `TOF_Automation.HmiAutomationComponentElement` and implements `TOF_Automation.IAutomationControllerPlugin`:
 
-* **`OnBeforeControllerExecute`**: calls `ProcessAutomationComponentCommands(automationComponent := controller)` first so `Enable`, `Disable`, and `Reset` HMI commands still work even while the controller is disabled. Machine-control commands (`TurnOn`, `TurnOff`, flashing mode, speed correction, and manual traffic-light overrides via `HmiTrafficLight`) only run when `controller.Enabled` is `TRUE`.
+* **`OnBeforeControllerExecute`**: calls `ProcessAutomationComponentCommands(automationComponent := controller)` first so `Enable`, `Disable`, and `Reset` HMI commands still work even while the controller is disabled. Controller commands (`TurnOn`, `TurnOff`, flashing mode and speed correction) and the individual traffic lights' lifecycle commands run when `controller.Enabled` is `TRUE`.
 * **`OnAfterControllerExecute`**: calls `UpdateAutomationComponentStatuses(automationComponent := controller)` and refreshes intersection and per-light statuses on every serviced cycle (`WORKING` and `STOPPED`).
 
 ---
