@@ -13,7 +13,7 @@ License: https://opensource.org/license/mit
 <h2>Build and own the activity graph</h2>
 <ol>
 <li>For dynamic or recipe-driven graphs, construct each dynamic activity or condition, check allocation,
-and call <c>RegisterChild</c> before configuring or attaching the node. Registration uses its address and
+and call <c>RegisterDynamicElement</c> before configuring or attaching the node. Registration uses its address and
 transfers ownership to the workflow until disposal. <c>Activity</c> and <c>Condition</c> do not register in
 <c>FB_init</c>. Attach configured nodes to their parents and assign the root with <c>SetRootActivity</c>.</li>
 <li>For static or mixed graphs, the application owner declares static elements as fields and
@@ -33,15 +33,15 @@ Terminal allocation failures propagate. Diagnostic string inputs
 are borrowed during each call, and retained text is copied into the workflow's storage.
 <h2>Observe and reset variables</h2>
 The variable dictionary uses default key equality and hashing. Named variable lookup reports failure
-without propagating exceptions. Its output is usable only on success. Workflow declarations reset in
-place when the root completes resetting.
+without propagating exceptions. Its output is usable only on success. The workflow restores its own declarations
+in place when the root reaches PASSIVE_READY after an accepted workflow reset.
 </description>
 *)
 
 {attribute 'no_assign'}
 {attribute 'no_explicit_call' := 'do not call this function block directly'}
 {attribute 'enable_dynamic_creation'}
-FUNCTION_BLOCK Workflow EXTENDS StatefulWorkflowObject IMPLEMENTS IWorkflow, TOF_Core.IConfigurationSerializable, IEmbeddedDependencyOwner
+FUNCTION_BLOCK Workflow EXTENDS StatefulWorkflowObject IMPLEMENTS IWorkflow, TOF_Core.IConfigurationSerializable
 VAR_STAT
 	{attribute 'hide'}
 	_ClassName : STRING := __POUNAME();
@@ -61,6 +61,35 @@ END_VAR]]></Declaration>
     </Implementation>
     <Folder Name="Methods to override" Id="{0a85699b-0877-4f46-87b6-cd53ff5cc628}" />
     <Folder Name="Overriden members" Id="{7102e9a5-813c-42ef-9cb4-8a48ef0392fa}" />
+    <Folder Name="Service methods" Id="{14e98053-9778-4954-b8e0-c53fc3ef1896}" />
+    <Method Name="appendDynamicChildIfAbsent" Id="{274c8acc-a07a-4739-8c3c-09c3acde1930}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Transfers ownership on insertion. Returns FALSE for an address already in the registry. *)
+METHOD PRIVATE appendDynamicChildIfAbsent : BOOL
+VAR_INPUT
+	childObject : TOF_Core.IObject;
+	address : PVOID;
+END_VAR
+VAR
+	i : DINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[FOR i := 0 TO _DynamicChildren.Length - 1 DO
+	IF _DynamicChildren.Get(index := i).Address = address THEN
+		RETURN;
+	END_IF
+END_FOR
+
+_DynamicChildren.AppendGeneric(
+	value := TOF_Core.GenericValueFactory.FromParts(
+		genericTypeClass := TOF_Core.GENERIC_TYPE_CLASS.OBJECT,
+		address := address,
+		size := childObject.SelfSize,
+		memoryManagementBehavior := TOF_Core.GENERIC_MEMORY_MANAGEMENT_BEHAVIOR.STORE_ORIGINAL_REFERENCE_AND_OWNS_MEMORY
+	)
+);
+appendDynamicChildIfAbsent := TRUE;]]></ST>
+      </Implementation>
+    </Method>
     <Method Name="AttachEmbeddedDependency" Id="{025ec813-8fd9-4acc-9815-7c83f859ab36}">
       <Declaration><![CDATA[(*!
 <summary>Attaches a fresh dynamic task or comparer to this workflow owner.</summary>
@@ -80,7 +109,6 @@ VAR
 	address : PVOID;
 	ownerWorkflow : IWorkflow;
 	nodeWorkflow : IWorkflow;
-	i : DINT;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[ownerWorkflow := THIS^;
@@ -125,26 +153,15 @@ END_IF
 
 address := dependency.SelfAddress;
 
-FOR i := 0 TO _DynamicChildren.Length - 1 DO
-	IF _DynamicChildren.Get(index := i).Address = address THEN
-		WorkflowExceptions.ThrowWorkflowConfiguration(
-			sourceNamespaceName := NamespaceName,
-			sourceClassName := ClassName,
-			sourcePOUName := __POUNAME(),
-			sourcePosition := __POSITION(),
-			message := TOF_Core.WideStrings.Concat255("Dependency already owned by this workflow at ", node.Name)
-		);
-	END_IF
-END_FOR
-
-_DynamicChildren.AppendGeneric(
-	value := TOF_Core.GenericValueFactory.FromParts(
-		genericTypeClass := TOF_Core.GENERIC_TYPE_CLASS.OBJECT,
-		address := address,
-		size := dependency.SelfSize,
-		memoryManagementBehavior := TOF_Core.GENERIC_MEMORY_MANAGEMENT_BEHAVIOR.STORE_ORIGINAL_REFERENCE_AND_OWNS_MEMORY
-	)
-);]]></ST>
+IF NOT appendDynamicChildIfAbsent(childObject := dependency, address := address) THEN
+	WorkflowExceptions.ThrowWorkflowConfiguration(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := TOF_Core.WideStrings.Concat255("Dependency already owned by this workflow at ", node.Name)
+	);
+END_IF]]></ST>
       </Implementation>
     </Method>
     <Property Name="Busy" Id="{bab15e3d-0210-4a1d-9bb4-41a96adad825}">
@@ -179,7 +196,7 @@ PROPERTY FINAL CancellingAllowed : BOOL]]></Declaration>
 	RETURN;
 END_IF
 
-CancellingAllowed := Workflows.ValidateTransition(
+CancellingAllowed := Workflows.IsTransitionAllowed(
 	currentState := State,
 	newState := WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING
 );]]></ST>
@@ -253,15 +270,15 @@ VAR_INPUT
 	context : TOF_Core.IConfigurationDeserializationContext;
 END_VAR
 VAR
-	loader : IWorkflowLoader;
+	workflowContext : IWorkflowDeserializationContext;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[loader := WorkflowConfigurationSerializer.ResolveWorkflowLoader(context := context);
-Workflows.ReadConfigurationHeader(reader := reader, node := node, target := THIS^, scope := THIS^);
+        <ST><![CDATA[workflowContext := WorkflowConfiguration.ResolveDeserializationContext(context := context);
+WorkflowConfiguration.ReadNodeHeader(reader := reader, node := node, target := THIS^, scope := THIS^);
 
 SetRootActivity(
-	rootActivity := Workflows.ReadActivity(
-		loader := loader,
+	rootActivity := WorkflowConfiguration.ReadActivity(
+		loader := workflowContext,
 		node := reader.GetField(node := node, name := 'root')
 	)
 );]]></ST>
@@ -289,7 +306,7 @@ METHOD DisposeDynamicChildren]]></Declaration>
         <ST><![CDATA[disposeDynamicChildrenInternal();]]></ST>
       </Implementation>
     </Method>
-    <Method Name="disposeDynamicChildrenInternal" Id="{5f3f72e6-107b-4f62-a2a0-b68dc247b4ea}">
+    <Method Name="disposeDynamicChildrenInternal" Id="{5f3f72e6-107b-4f62-a2a0-b68dc247b4ea}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
 Detaches workflow state and releases registered dynamic nodes without throwing exceptions.
 
@@ -312,9 +329,9 @@ Invokes <c>OnBeforeRootActivityExecute</c>, advances the assigned root if presen
 <c>OnAfterRootActivityExecute</c>. Without a root, only the workflow hooks run. Non-terminal exceptions from
 the root or hooks update <c>FailError</c> and are logged via <c>LogManager</c>. The after-hook still runs
 after an ordinary exception in the preceding step. Completion of a root reset clears the previous workflow
-diagnostic and restores declarations in place. Execute acts as the standalone workflow task boundary: terminal allocation failures are not handled
-as ordinary errors and propagate, including when nested <c>Try*</c> calls return FALSE with the fatal allocation
-latch set and without throwing.
+diagnostic and restores declarations in place. As the standalone task boundary, Execute checks the fatal
+allocation latch before running hooks or advancing the root and after each of those callbacks. A latched
+failure propagates before the next phase or reset completion, even after a nested <c>Try*</c> returns FALSE.
 </description>
 *)
 METHOD FINAL Execute
@@ -323,12 +340,17 @@ VAR
 	exceptionCode : __SYSTEM.ExceptionCode;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[__TRY
+        <ST><![CDATA[TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
+__TRY
 	OnBeforeRootActivityExecute();
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 
 	IF _RootActivity <> 0 THEN
 		wasResetting := _RootActivity.State = WORKFLOW_ELEMENT_STATE.ACTIVE_RESETTING;
+		TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 		_RootActivity.Execute();
+		TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 
 		IF wasResetting THEN
 			finishRootResetStep();
@@ -411,7 +433,7 @@ VAR
 	childEntry : TOF_Core.GENERIC_VALUE;
 	childObjectPointer : POINTER TO TOF_Core.Object;
 	childObject : TOF_Core.IObject;
-	associationTarget : IWorkflowAssociationTarget;
+	rebindTarget : IWorkflowRebindTarget;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[SUPER^.FB_reinit();
@@ -425,8 +447,8 @@ FOR i := 0 TO _DynamicChildren.Length - 1 DO
 		childObjectPointer := childEntry.Address;
 		childObject := childObjectPointer^;
 
-		IF __QUERYINTERFACE(childObject, associationTarget) THEN
-			associationTarget.RebindWorkflow(workflow := selfWorkflow);
+		IF __QUERYINTERFACE(childObject, rebindTarget) THEN
+			rebindTarget.RebindWorkflow(workflow := selfWorkflow);
 		END_IF
 	END_IF
 END_FOR
@@ -457,24 +479,34 @@ END_IF]]></ST>
         </Implementation>
       </Get>
     </Property>
-    <Method Name="finishRootResetStep" Id="{e18d273e-2b12-4a06-8880-08c85420d50f}">
+    <Method Name="finishRootResetStep" Id="{e18d273e-2b12-4a06-8880-08c85420d50f}" FolderPath="Service methods\">
       <Declaration><![CDATA[(* Publishes completed reset or exposes a new failure reported directly by a custom root. *)
-METHOD PRIVATE finishRootResetStep]]></Declaration>
+METHOD PRIVATE finishRootResetStep
+VAR
+	rootState : WORKFLOW_ELEMENT_STATE;
+	rootHasError : BOOL;
+END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[CASE _RootActivity.State OF
+        <ST><![CDATA[rootState := _RootActivity.State;
+TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
+CASE rootState OF
 	WORKFLOW_ELEMENT_STATE.PASSIVE_READY:
 		_FailError.Clear();
 		_VariableScope.Restore();
 
 	WORKFLOW_ELEMENT_STATE.ACTIVE_FAILING,
 	WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED:
-		IF _RootActivity.FailError.HasError THEN
+		rootHasError := _RootActivity.FailError.HasError;
+		TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
+		IF rootHasError THEN
 			_FailError.Clear();
 		END_IF
 END_CASE]]></ST>
       </Implementation>
     </Method>
-    <Method Name="handleException" Id="{a21c7e4b-5d91-4f88-9b30-7c4e18f2b6a1}">
+    <Method Name="handleException" Id="{a21c7e4b-5d91-4f88-9b30-7c4e18f2b6a1}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
 Records and logs an uncaught non-terminal exception at the workflow boundary.
 
@@ -567,7 +599,35 @@ METHOD PROTECTED OnReinitVariables]]></Declaration>
         <ST><![CDATA[]]></ST>
       </Implementation>
     </Method>
-    <Property Name="LogStateChanges" Id="{7e04d520-1b6f-4c49-8d58-0a43b61f9e75}">
+    <Method Name="logRequest" Id="{d74babf7-1218-49e3-8800-0637124bc7ea}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Logs a lifecycle request or veto with the initiating method's topic. *)
+METHOD PRIVATE logRequest
+VAR_INPUT
+	messagePrefix : WSTRING;
+	requestPOUName : STRING(255);
+	messageSuffix : WSTRING := "'";
+	requestTopic : WSTRING := "";
+END_VAR
+VAR
+	formattedLogMessage : TOF_Core.ERROR_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF NOT _LogStateChanges THEN
+	RETURN;
+END_IF
+
+formattedLogMessage := TOF_Core.WideStrings.Concat255(messagePrefix, Name, messageSuffix);
+TOF_Core.LogManager.TryLogMessage(
+	message := formattedLogMessage,
+	category := TOF_Core.LOG_CATEGORY.INFORMATION,
+	topic1 := TO_WSTRING(ClassName),
+	topic2 := TO_WSTRING(requestPOUName),
+	topic3 := requestTopic
+);
+TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="LogLifecycleRequestsAndTransitions" Id="{7e04d520-1b6f-4c49-8d58-0a43b61f9e75}">
       <Declaration><![CDATA[(*!
 <summary>Controls whether informational lifecycle request and state-transition messages are emitted to LogManager.</summary>
 <description>
@@ -576,36 +636,19 @@ while preserving unhandled failure logging via TryLogException.
 </description>
 *)
 {attribute 'monitoring' := 'call'}
-PROPERTY FINAL LogStateChanges : BOOL]]></Declaration>
+PROPERTY FINAL LogLifecycleRequestsAndTransitions : BOOL]]></Declaration>
       <Get Name="Get" Id="{8f15e631-2c70-4d5a-9e69-1b54c720af86}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[LogStateChanges := _LogStateChanges;]]></ST>
+          <ST><![CDATA[LogLifecycleRequestsAndTransitions := _LogStateChanges;]]></ST>
         </Implementation>
       </Get>
       <Set Name="Set" Id="{9026f742-3d81-4e6b-af7a-2c65d831b097}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[_LogStateChanges := LogStateChanges;]]></ST>
+          <ST><![CDATA[_LogStateChanges := LogLifecycleRequestsAndTransitions;]]></ST>
         </Implementation>
       </Set>
-    </Property>
-    <Property Name="NamespaceName" Id="{556d9f39-ce40-4931-99f4-9b47c3d967a0}">
-      <Declaration><![CDATA[(*!
-<summary>Borrows the compiler-initialized library namespace.</summary>
-<description>
-Borrows storage from the live internal namespace provider. Reacquire references after application
-reinitialization or relocation. Treat the reference as read-only; no ownership or synchronization is provided.
-</description>
-*)
-{attribute 'monitoring' := 'call'}
-PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
-      <Get Name="Get" Id="{0067a9e1-ebf4-4b39-809e-932261087b8e}">
-        <Declaration><![CDATA[]]></Declaration>
-        <Implementation>
-          <ST><![CDATA[NamespaceName REF= CurrentNamespace.Name;]]></ST>
-        </Implementation>
-      </Get>
     </Property>
     <Method Name="OnAfterRootActivityExecute" Id="{dea40369-d161-4fc1-bc15-7686100c5bae}" FolderPath="Methods to override\">
       <Declaration><![CDATA[(*!
@@ -677,61 +720,49 @@ END_VAR]]></Declaration>
         <ST><![CDATA[]]></ST>
       </Implementation>
     </Method>
-    <Method Name="RegisterChild" Id="{d5ebe690-8ae4-4f6f-8bba-5616c293b52c}">
+    <Method Name="RegisterDynamicElement" Id="{d5ebe690-8ae4-4f6f-8bba-5616c293b52c}">
       <Declaration><![CDATA[(*!
 <summary>Accepts ownership of a constructed dynamic workflow element.</summary>
 <description>
-Call after successful __NEW, outside FB_init/FB_exit/FB_reinit, before configuring or exposing the child. Null
-and static children are ignored. Requires a live child exclusively owned by the caller and associated with
-this workflow. On success the workflow owns the child until DisposeDynamicChildren or destruction; callers
+Call after successful __NEW, outside FB_init/FB_exit/FB_reinit, before configuring or exposing the element. Null
+and static elements are ignored. Requires a live element exclusively owned by the caller and associated with
+this workflow. On success the workflow owns the element until DisposeDynamicChildren or destruction; callers
 only borrow it. Duplicate addresses are ignored; distinct addresses are retained regardless of payload
-equality. Before ownership transfer, a registration exception triggers an attempt to delete the child and is
+equality. Before ownership transfer, a registration exception triggers an attempt to delete the element and is
 propagated; the caller must not reuse its pointer. Destructors must not raise. Non-terminal post-registration
 diagnostic failures do not undo ownership; terminal allocation failures propagate. Registration and disposal
 must not run concurrently or reenter this workflow.
 </description>
-<param name="child">Constructed workflow element to register.</param>
+<param name="element">Constructed workflow element to register.</param>
 *)
-METHOD FINAL RegisterChild
+METHOD FINAL RegisterDynamicElement
 VAR_INPUT
-	child : IWorkflowElement;
+	element : IWorkflowElement;
 END_VAR
 VAR
 	formattedLogMessage : TOF_Core.ERROR_MESSAGE;
 
 	childObject : TOF_Core.IObject;
 	childAddress : PVOID;
-	i : DINT;
 	exceptionCode : __SYSTEM.ExceptionCode;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF child = 0 THEN
+        <ST><![CDATA[IF element = 0 THEN
 	RETURN;
 END_IF
 
-childObject := child;
+childObject := element;
 
 __TRY
-	IF NOT child.IsDynamicInstance THEN
+	IF NOT element.IsDynamicInstance THEN
 		RETURN;
 	END_IF
 
-	childAddress := child.SelfAddress;
+	childAddress := element.SelfAddress;
 
-	FOR i := 0 TO _DynamicChildren.Length - 1 DO
-		IF _DynamicChildren.Get(index := i).Address = childAddress THEN
-			RETURN;
-		END_IF
-	END_FOR
-
-	_DynamicChildren.AppendGeneric(
-		value := TOF_Core.GenericValueFactory.FromParts(
-			genericTypeClass := TOF_Core.GENERIC_TYPE_CLASS.OBJECT,
-			address := childAddress,
-			size := child.SelfSize,
-			memoryManagementBehavior := TOF_Core.GENERIC_MEMORY_MANAGEMENT_BEHAVIOR.STORE_ORIGINAL_REFERENCE_AND_OWNS_MEMORY
-		)
-	);
+	IF NOT appendDynamicChildIfAbsent(childObject := childObject, address := childAddress) THEN
+		RETURN;
+	END_IF
 __CATCH(exceptionCode)
 	TOF_Core.Memory.TryReleaseDynamicObject(instance := childObject);
 
@@ -781,51 +812,16 @@ VAR_INPUT
 	reason : WSTRING(255);
 END_VAR
 VAR
-	formattedLogMessage : TOF_Core.ERROR_MESSAGE;
-
+	allowed : BOOL;
 	abortRequest : BOOL;
 
 	exceptionCode : __SYSTEM.ExceptionCode;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF _LogStateChanges THEN
-	formattedLogMessage := TOF_Core.WideStrings.Concat255("Cancel requested for workflow '", Name, "'");
+        <ST><![CDATA[TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+logRequest(messagePrefix := "Cancel requested for workflow '", requestPOUName := __POUNAME());
 
-	TOF_Core.LogManager.TryLogMessage(
-		message := formattedLogMessage,
-		category := TOF_Core.LOG_CATEGORY.INFORMATION,
-		topic1 := TO_WSTRING(ClassName),
-		topic2 := TO_WSTRING(__POUNAME())
-	);
-END_IF
-
-IF _RootActivity <> 0 THEN
-	IF Workflows.ValidateTransition(currentState := State, newState := WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING) THEN
-		__TRY
-			OnRootActivityRequestCancel(abortRequest => abortRequest);
-
-			IF NOT abortRequest THEN
-				RequestCancel := _RootActivity.RequestCancel(reason := reason);
-			ELSIF _LogStateChanges THEN
-				formattedLogMessage := TOF_Core.WideStrings.Concat255("Request cancel for workflow '", Name, "' was cancelled");
-
-				TOF_Core.LogManager.TryLogMessage(
-					message := formattedLogMessage,
-					category := TOF_Core.LOG_CATEGORY.INFORMATION,
-					topic1 := TO_WSTRING(ClassName),
-					topic2 := TO_WSTRING(__POUNAME()),
-					topic3 := "Cancelled"
-				);
-			END_IF
-		__CATCH(exceptionCode)
-			handleException(
-				exceptionCode := exceptionCode,
-				catchPointPOUName := __POUNAME(),
-				catchPointPosition := __POSITION()
-			);
-		__ENDTRY
-	END_IF
-ELSE
+IF _RootActivity = 0 THEN
 	TOF_Core.Exceptions.ThrowDataMemberNotSpecified(
 		sourceNamespaceName := NamespaceName,
 		sourceClassName := ClassName,
@@ -833,7 +829,38 @@ ELSE
 		sourcePosition := __POSITION(),
 		dataMemberName := 'RootActivity'
 	);
-END_IF]]></ST>
+END_IF
+
+allowed := CancellingAllowed;
+TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
+IF NOT allowed THEN
+	RETURN;
+END_IF
+
+__TRY
+	OnRootActivityRequestCancel(abortRequest => abortRequest);
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
+	IF abortRequest THEN
+		logRequest(
+			messagePrefix := "Request cancel for workflow '",
+			requestPOUName := __POUNAME(),
+			messageSuffix := "' was cancelled",
+			requestTopic := "Cancelled"
+		);
+		RETURN;
+	END_IF
+
+	RequestCancel := _RootActivity.RequestCancel(reason := reason);
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+__CATCH(exceptionCode)
+	handleException(
+		exceptionCode := exceptionCode,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+__ENDTRY]]></ST>
       </Implementation>
     </Method>
     <Method Name="RequestReset" Id="{124b6f2b-6165-4e5c-803c-4a849401ae4a}">
@@ -851,60 +878,56 @@ recorded in <c>FailError</c> and logged.
 *)
 METHOD FINAL RequestReset : BOOL
 VAR
-	formattedLogMessage : TOF_Core.ERROR_MESSAGE;
-
+	allowed : BOOL;
 	abortRequest : BOOL;
 	accepted : BOOL;
 
 	exceptionCode : __SYSTEM.ExceptionCode;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF _LogStateChanges THEN
-	formattedLogMessage := TOF_Core.WideStrings.Concat255("Reset requested for workflow '", Name, "'");
+        <ST><![CDATA[TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+logRequest(messagePrefix := "Reset requested for workflow '", requestPOUName := __POUNAME());
 
-	TOF_Core.LogManager.TryLogMessage(
-		message := formattedLogMessage,
-		category := TOF_Core.LOG_CATEGORY.INFORMATION,
-		topic1 := TO_WSTRING(ClassName),
-		topic2 := TO_WSTRING(__POUNAME())
-	);
-END_IF
-
-IF NOT Configured THEN
+IF _RootActivity = 0 THEN
 	RETURN;
 END_IF
 
-IF Workflows.ValidateTransition(currentState := State, newState := WORKFLOW_ELEMENT_STATE.ACTIVE_RESETTING) THEN
-	__TRY
-		OnRootActivityRequestReset(abortRequest => abortRequest);
+allowed := ResettingAllowed;
+TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 
-		IF NOT abortRequest THEN
-			accepted := _RootActivity.RequestReset();
+IF NOT allowed THEN
+	RETURN;
+END_IF
 
-			IF accepted THEN
-				finishRootResetStep();
-			END_IF
+__TRY
+	OnRootActivityRequestReset(abortRequest => abortRequest);
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 
-			RequestReset := accepted;
-		ELSIF _LogStateChanges THEN
-			formattedLogMessage := TOF_Core.WideStrings.Concat255("Request reset for workflow '", Name, "' was cancelled");
-
-			TOF_Core.LogManager.TryLogMessage(
-				message := formattedLogMessage,
-				category := TOF_Core.LOG_CATEGORY.INFORMATION,
-				topic1 := TO_WSTRING(ClassName),
-				topic2 := TO_WSTRING(__POUNAME()),
-				topic3 := "Cancelled"
-			);
-		END_IF
-	__CATCH(exceptionCode)
-		handleException(
-			exceptionCode := exceptionCode,
-			catchPointPOUName := __POUNAME(),
-			catchPointPosition := __POSITION()
+	IF abortRequest THEN
+		logRequest(
+			messagePrefix := "Request reset for workflow '",
+			requestPOUName := __POUNAME(),
+			messageSuffix := "' was cancelled",
+			requestTopic := "Cancelled"
 		);
-	__ENDTRY
-END_IF]]></ST>
+		RETURN;
+	END_IF
+
+	accepted := _RootActivity.RequestReset();
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
+	IF accepted THEN
+		finishRootResetStep();
+	END_IF
+
+	RequestReset := accepted;
+__CATCH(exceptionCode)
+	handleException(
+		exceptionCode := exceptionCode,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+__ENDTRY]]></ST>
       </Implementation>
     </Method>
     <Method Name="RequestStart" Id="{8bafec37-0963-43f8-ba1c-3151d45bcb5a}">
@@ -920,59 +943,17 @@ Throws <c>DataMemberNotSpecifiedException</c> when <c>RootActivity</c> is zero. 
 *)
 METHOD FINAL RequestStart : BOOL
 VAR
-	formattedLogMessage : TOF_Core.ERROR_MESSAGE;
-
+	allowed : BOOL;
 	abortRequest : BOOL;
 	previousError : TOF_Core.ERROR;
 
 	exceptionCode : __SYSTEM.ExceptionCode;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF _LogStateChanges THEN
-	formattedLogMessage := TOF_Core.WideStrings.Concat255("Start requested for workflow '", Name, "'");
+        <ST><![CDATA[TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+logRequest(messagePrefix := "Start requested for workflow '", requestPOUName := __POUNAME());
 
-	TOF_Core.LogManager.TryLogMessage(
-		message := formattedLogMessage,
-		category := TOF_Core.LOG_CATEGORY.INFORMATION,
-		topic1 := TO_WSTRING(ClassName),
-		topic2 := TO_WSTRING(__POUNAME())
-	);
-END_IF
-
-IF _RootActivity <> 0 THEN
-	IF Workflows.ValidateTransition(currentState := State, newState := WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING) THEN
-		__TRY
-			OnRootActivityRequestStart(abortRequest => abortRequest);
-
-			IF NOT abortRequest THEN
-				// Expose any new root diagnostic during the call, but roll back a refusal.
-				previousError := _FailError;
-				_FailError.Clear();
-				RequestStart := _RootActivity.RequestStart();
-
-				IF NOT RequestStart THEN
-					_FailError := previousError;
-				END_IF
-			ELSIF _LogStateChanges THEN
-				formattedLogMessage := TOF_Core.WideStrings.Concat255("Request start for workflow '", Name, "' was cancelled");
-
-				TOF_Core.LogManager.TryLogMessage(
-					message := formattedLogMessage,
-					category := TOF_Core.LOG_CATEGORY.INFORMATION,
-					topic1 := TO_WSTRING(ClassName),
-					topic2 := TO_WSTRING(__POUNAME()),
-					topic3 := "Cancelled"
-				);
-			END_IF
-		__CATCH(exceptionCode)
-			handleException(
-				exceptionCode := exceptionCode,
-				catchPointPOUName := __POUNAME(),
-				catchPointPosition := __POSITION()
-			);
-		__ENDTRY
-	END_IF
-ELSE
+IF _RootActivity = 0 THEN
 	TOF_Core.Exceptions.ThrowDataMemberNotSpecified(
 		sourceNamespaceName := NamespaceName,
 		sourceClassName := ClassName,
@@ -980,7 +961,45 @@ ELSE
 		sourcePosition := __POSITION(),
 		dataMemberName := 'RootActivity'
 	);
-END_IF]]></ST>
+END_IF
+
+allowed := StartingAllowed;
+TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
+IF NOT allowed THEN
+	RETURN;
+END_IF
+
+__TRY
+	OnRootActivityRequestStart(abortRequest => abortRequest);
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
+	IF abortRequest THEN
+		logRequest(
+			messagePrefix := "Request start for workflow '",
+			requestPOUName := __POUNAME(),
+			messageSuffix := "' was cancelled",
+			requestTopic := "Cancelled"
+		);
+		RETURN;
+	END_IF
+
+	// Expose any new root diagnostic during the call, but roll back a refusal.
+	previousError := _FailError;
+	_FailError.Clear();
+	RequestStart := _RootActivity.RequestStart();
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
+	IF NOT RequestStart THEN
+		_FailError := previousError;
+	END_IF
+__CATCH(exceptionCode)
+	handleException(
+		exceptionCode := exceptionCode,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+__ENDTRY]]></ST>
       </Implementation>
     </Method>
     <Method Name="RequestSuspend" Id="{d3ff2a73-061d-479e-8566-a8cc52ec948c}">
@@ -996,51 +1015,16 @@ when <c>RootActivity</c> is not configured. Non-terminal exceptions from
 *)
 METHOD FINAL RequestSuspend : BOOL
 VAR
-	formattedLogMessage : TOF_Core.ERROR_MESSAGE;
-
+	allowed : BOOL;
 	abortRequest : BOOL;
 
 	exceptionCode : __SYSTEM.ExceptionCode;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF _LogStateChanges THEN
-	formattedLogMessage := TOF_Core.WideStrings.Concat255("Request suspend for workflow '", Name, "'");
+        <ST><![CDATA[TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+logRequest(messagePrefix := "Request suspend for workflow '", requestPOUName := __POUNAME());
 
-	TOF_Core.LogManager.TryLogMessage(
-		message := formattedLogMessage,
-		category := TOF_Core.LOG_CATEGORY.INFORMATION,
-		topic1 := TO_WSTRING(ClassName),
-		topic2 := TO_WSTRING(__POUNAME())
-	);
-END_IF
-
-IF _RootActivity <> 0 THEN
-	IF Workflows.ValidateTransition(currentState := State, newState := WORKFLOW_ELEMENT_STATE.ACTIVE_SUSPENDING) THEN
-		__TRY
-			OnRootActivityRequestSuspend(abortRequest => abortRequest);
-
-			IF NOT abortRequest THEN
-				RequestSuspend := _RootActivity.RequestSuspend();
-			ELSIF _LogStateChanges THEN
-				formattedLogMessage := TOF_Core.WideStrings.Concat255("Request suspend for workflow '", Name, "' was cancelled");
-
-				TOF_Core.LogManager.TryLogMessage(
-					message := formattedLogMessage,
-					category := TOF_Core.LOG_CATEGORY.INFORMATION,
-					topic1 := TO_WSTRING(ClassName),
-					topic2 := TO_WSTRING(__POUNAME()),
-					topic3 := "Cancelled"
-				);
-			END_IF
-		__CATCH(exceptionCode)
-			handleException(
-				exceptionCode := exceptionCode,
-				catchPointPOUName := __POUNAME(),
-				catchPointPosition := __POSITION()
-			);
-		__ENDTRY
-	END_IF
-ELSE
+IF _RootActivity = 0 THEN
 	TOF_Core.Exceptions.ThrowDataMemberNotSpecified(
 		sourceNamespaceName := NamespaceName,
 		sourceClassName := ClassName,
@@ -1048,7 +1032,38 @@ ELSE
 		sourcePosition := __POSITION(),
 		dataMemberName := 'RootActivity'
 	);
-END_IF]]></ST>
+END_IF
+
+allowed := SuspendingAllowed;
+TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
+IF NOT allowed THEN
+	RETURN;
+END_IF
+
+__TRY
+	OnRootActivityRequestSuspend(abortRequest => abortRequest);
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
+	IF abortRequest THEN
+		logRequest(
+			messagePrefix := "Request suspend for workflow '",
+			requestPOUName := __POUNAME(),
+			messageSuffix := "' was cancelled",
+			requestTopic := "Cancelled"
+		);
+		RETURN;
+	END_IF
+
+	RequestSuspend := _RootActivity.RequestSuspend();
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+__CATCH(exceptionCode)
+	handleException(
+		exceptionCode := exceptionCode,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+__ENDTRY]]></ST>
       </Implementation>
     </Method>
     <Property Name="ResettingAllowed" Id="{7f3a18d2-5b64-4c91-8e20-1d4f6a9c3b82}">
@@ -1065,7 +1080,7 @@ PROPERTY FINAL ResettingAllowed : BOOL]]></Declaration>
 	RETURN;
 END_IF
 
-ResettingAllowed := Workflows.ValidateTransition(
+ResettingAllowed := Workflows.IsTransitionAllowed(
 	currentState := State,
 	newState := WORKFLOW_ELEMENT_STATE.ACTIVE_RESETTING
 );]]></ST>
@@ -1121,15 +1136,16 @@ END_VAR]]></Declaration>
 	data := ADR(version),
 	size := SIZEOF(version)
 );
-Workflows.WriteConfigurationHeader(writer := writer, source := THIS^, displayName := Name, scope := THIS^);
-Workflows.WriteConfigurationObject(writer := writer, name := 'root', source := _RootActivity);]]></ST>
+WorkflowConfiguration.WriteNodeHeader(writer := writer, source := THIS^, displayName := Name, scope := THIS^);
+WorkflowConfiguration.WriteNestedObject(writer := writer, name := 'root', source := _RootActivity);]]></ST>
       </Implementation>
     </Method>
     <Method Name="SetRootActivity" Id="{c98e2b1c-fc8c-4d20-ba30-5596dcd42dcd}">
       <Declaration><![CDATA[(*!
 <summary>Assigns the root activity of the workflow and initializes workflow variables on first assignment.</summary>
 <description>
-Throws <c>WorkflowConfigurationException</c> when the workflow is busy. Throws
+Changing or detaching the root throws <c>WorkflowConfigurationException</c> when the workflow is busy
+or the current root is suspended. Reassigning the same root is a no-op. Throws
 <c>WorkflowAttachmentException</c> when <c>rootActivity</c> already has a parent, has no workflow association
 or belongs to another workflow. Install the root after configuring and attaching its descendants.
 Invokes <c>InitializeVariables</c> before the first root assignment. A failed hook removes only bindings
@@ -1155,11 +1171,11 @@ END_VAR]]></Declaration>
 	RETURN;
 END_IF
 
-IF Busy THEN
+IF Busy OR_ELSE State = WORKFLOW_ELEMENT_STATE.PASSIVE_SUSPENDED THEN
 	formattedExceptionMessage := TOF_Core.WideStrings.Concat255(
 		"Unable to change root activity for workflow '",
 		Name,
-		"': workflow is busy"
+		"': workflow is busy or suspended"
 	);
 
 	WorkflowExceptions.ThrowWorkflowConfiguration(
@@ -1247,7 +1263,7 @@ PROPERTY FINAL StartingAllowed : BOOL]]></Declaration>
 	RETURN;
 END_IF
 
-StartingAllowed := Workflows.ValidateTransition(
+StartingAllowed := Workflows.IsTransitionAllowed(
 	currentState := State,
 	newState := WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING
 );]]></ST>
@@ -1288,7 +1304,7 @@ PROPERTY FINAL SuspendingAllowed : BOOL]]></Declaration>
 	RETURN;
 END_IF
 
-SuspendingAllowed := Workflows.ValidateTransition(
+SuspendingAllowed := Workflows.IsTransitionAllowed(
 	currentState := State,
 	newState := WORKFLOW_ELEMENT_STATE.ACTIVE_SUSPENDING
 );]]></ST>

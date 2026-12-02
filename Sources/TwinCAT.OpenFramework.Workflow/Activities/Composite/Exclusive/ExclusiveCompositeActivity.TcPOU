@@ -12,56 +12,182 @@ License: https://opensource.org/license/mit
 <description>
 Provides state translation helpers for mapping a child activity's state into the parent composite's running,
 stopping or resetting result, as well as single-parent attachment validation and child resetting.
+Use <c>AdvanceChildRunning</c> to advance the selected child and handle any loop-control command before
+changing the selection.
 </description>
 *)
 
 {attribute 'no_explicit_call' := 'do not call this function block directly'}
-FUNCTION_BLOCK ABSTRACT ExclusiveCompositeActivity EXTENDS Activity	IMPLEMENTS IExclusiveCompositeActivity]]></Declaration>
+FUNCTION_BLOCK ABSTRACT ExclusiveCompositeActivity EXTENDS Activity IMPLEMENTS IExclusiveCompositeActivity
+VAR
+	{attribute 'hide'}
+	_LoopControlChild : IActivity;
+	{attribute 'hide'}
+	_ChildLoopControlReason : ACTIVITY_COMPLETION_REASON;
+END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
     </Implementation>
     <Folder Name="Overriden methods" Id="{b14d3c8e-2a5f-47c0-9d88-1f4e5a2b7c01}" />
     <Folder Name="Service methods" Id="{760a10bf-9189-41b6-af5c-f9a53d374520}" />
-    <Method Name="OnFailing" Id="{c25e4d9f-3b60-48d1-ae99-2f5f6b3c8d02}" FolderPath="Overriden methods\">
+    <Method Name="AdvanceChildRunning" Id="{35587034-de44-48dd-9a9f-a2970c6a0137}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*!
-<summary>Requests cancellation of the selected child and advances its stopping or failure phase.</summary>
+<summary>Starts or advances the selected child and handles its running result.</summary>
 <description>
-The child remains selected while a cancellation refusal is unresolved. A stopping exception is reported
-separately so the original failure remains visible.
+Call once in the running step with the active child selected. A successful child command is consumed once.
+For ordinary composites it is staged for forwarding, and the caller must return <c>WORK_COMPLETED</c>
+without selecting another child. An <c>ILoopActivity</c> consumes the command at its own iteration boundary.
+A terminal allocation failure takes precedence over a command. Use in the graph's owner task.
 </description>
-<param name="startFailing">TRUE on the initial failure call; FALSE on cyclic Execute calls in ACTIVE_FAILING.</param>
+<param name="childActivity">The selected, non-null child.</param>
+<param name="startChild">Requests start or resume before advancing the child.</param>
+<param name="haltReason">Receives the child's reason if it halted.</param>
+<param name="loopControl">Receives the child's command or <c>NORMAL</c>.</param>
 *)
-METHOD PROTECTED OnFailing : ACTIVITY_FAILING_STATE
+METHOD PROTECTED FINAL AdvanceChildRunning : ACTIVITY_RUNNING_STATE
 VAR_INPUT
-	startFailing : BOOL;
+	childActivity : IActivity;
+	startChild : BOOL;
+END_VAR
+VAR_OUTPUT
+	haltReason : WSTRING(255);
+	loopControl : ACTIVITY_COMPLETION_REASON;
 END_VAR
 VAR
+	composite : IActivity;
+	loopActivity : ILoopActivity;
+	childState : WORKFLOW_ELEMENT_STATE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[loopControl := ACTIVITY_COMPLETION_REASON.NORMAL;
+
+// A result can be observed only for the run and child that published it.
+IF _LoopControlChild <> 0
+	AND_THEN (_LoopControlChild <> childActivity OR_ELSE childActivity.State <> WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED)
+THEN
+	_LoopControlChild := 0;
+END_IF
+
+IF startChild THEN
+	IF childActivity.RequestStart() AND_THEN childActivity.Busy THEN
+		childActivity.Execute();
+	END_IF
+ELSE
+	childActivity.Execute();
+END_IF
+
+childState := childActivity.State;
+AdvanceChildRunning := MapChildRunningState(childState := childState);
+
+IF AdvanceChildRunning = ACTIVITY_RUNNING_STATE.WORK_HALTED THEN
+	haltReason := childActivity.HaltReason;
+ELSIF AdvanceChildRunning = ACTIVITY_RUNNING_STATE.WORK_COMPLETED
+	AND_THEN childState = WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED
+	AND_THEN _LoopControlChild = childActivity
+THEN
+	_LoopControlChild := 0;
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+	loopControl := _ChildLoopControlReason;
+	composite := THIS^;
+
+	IF NOT __QUERYINTERFACE(composite, loopActivity) THEN
+		StageChildLoopControl(reason := loopControl);
+	END_IF
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="ReceiveChildLoopControl" Id="{29bbc325-2b44-4e4e-9ccb-27e3bbaf6352}">
+      <Declaration><![CDATA[(*!
+<summary>Receives a loop-control command from the selected child on its successful completion path.</summary>
+<description>
+Called by the child in its last running step, after success and path validation and before it publishes
+<c>PASSIVE_COMPLETED</c>. The parent handles the command only after observing that completed state.
+The parent and its selected child must both be running, and the command must be <c>EXIT_LOOP</c> or
+<c>NEXT_ITERATION</c>. Invalid calls raise <c>WorkflowConfigurationException</c>. Use in the graph's owner task.
+</description>
+<param name="childActivity">The selected child publishing its completion.</param>
+<param name="reason">The command this child is delivering.</param>
+*)
+METHOD FINAL ReceiveChildLoopControl
+VAR_INPUT
+	childActivity : IActivity;
+	reason : ACTIVITY_COMPLETION_REASON;
+END_VAR
+VAR
+	selectedChild : IActivity;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[selectedChild := CurrentActivity;
+
+IF childActivity = 0
+	OR_ELSE childActivity <> selectedChild
+	OR_ELSE State <> WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING
+	OR_ELSE childActivity.State <> WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING
+	OR_ELSE (reason <> ACTIVITY_COMPLETION_REASON.EXIT_LOOP AND_THEN reason <> ACTIVITY_COMPLETION_REASON.NEXT_ITERATION)
+THEN
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+	WorkflowExceptions.ThrowWorkflowConfiguration(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "Loop control requires a running composite, its running selected child, and a valid command"
+	);
+	RETURN;
+END_IF
+
+_LoopControlChild := childActivity;
+_ChildLoopControlReason := reason;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="AdvanceChildFailure" Id="{2d0442ac-7dbe-45af-852c-92773125d781}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*!
+<summary>Requests cancellation or advances the stopping phase of the child involved in a failure.</summary>
+<description>
+Call from <c>OnFailing</c> with the same child until the method reports <c>WORK_FAILED</c>.
+The initial failure call can request cancellation. A subsequent call can execute an existing stop or failure phase.
+When tracking a reset target, it can also finish an already accepted reset of an independent child implementation
+that remains in <c>ACTIVE_RESETTING</c>. It never issues another reset request.
+A stopping exception is reported separately, preserving the composite's original error.
+</description>
+<param name="activeChild">The borrowed child involved in the failure, or 0.</param>
+<param name="startFailing">TRUE on the initial failure call; FALSE on cyclic Execute calls in ACTIVE_FAILING.</param>
+<param name="resetInProgress">Allows advancing a reset already accepted by this child.</param>
+*)
+METHOD PROTECTED FINAL AdvanceChildFailure : ACTIVITY_FAILING_STATE
+VAR_INPUT
 	activeChild : IActivity;
+	startFailing : BOOL;
+	resetInProgress : BOOL := FALSE;
+END_VAR
+VAR
 	childState : WORKFLOW_ELEMENT_STATE;
 	shouldCancelChild : BOOL;
 	exceptionCode : __SYSTEM.ExceptionCode;
 	stopError : TOF_Core.ERROR;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[activeChild := CurrentActivity;
-OnFailing := ACTIVITY_FAILING_STATE.WORK_FAILED;
+        <ST><![CDATA[AdvanceChildFailure := ACTIVITY_FAILING_STATE.WORK_FAILED;
 
 IF activeChild = 0 THEN
 	RETURN;
 END_IF
 
-OnFailing := ACTIVITY_FAILING_STATE.WORK_IN_PROGRESS;
+AdvanceChildFailure := ACTIVITY_FAILING_STATE.WORK_IN_PROGRESS;
 
 __TRY
 	childState := activeChild.State;
 
 	IF startFailing THEN
-		shouldCancelChild := Workflows.ValidateTransition(
+		shouldCancelChild := Workflows.IsTransitionAllowed(
 			currentState := childState,
 			newState := WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING
 		);
-	ELSIF WorkflowElementHelper.IsStoppingState(state := childState) THEN
+	ELSIF WorkflowElementHelper.IsStoppingState(state := childState)
+		OR_ELSE (resetInProgress AND_THEN childState = WORKFLOW_ELEMENT_STATE.ACTIVE_RESETTING)
+	THEN
 		activeChild.Execute();
+		TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 		shouldCancelChild := activeChild.State = WORKFLOW_ELEMENT_STATE.PASSIVE_SUSPENDED;
 	END_IF
 
@@ -80,7 +206,7 @@ __TRY
 	IF NOT activeChild.Busy AND_THEN childState <> WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING
 		AND_THEN childState <> WORKFLOW_ELEMENT_STATE.PASSIVE_SUSPENDED
 	THEN
-		OnFailing := ACTIVITY_FAILING_STATE.WORK_FAILED;
+		AdvanceChildFailure := ACTIVITY_FAILING_STATE.WORK_FAILED;
 	END_IF
 __CATCH(exceptionCode)
 	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
@@ -95,6 +221,23 @@ __CATCH(exceptionCode)
 	TOF_Core.LogManager.TryLogError(error := stopError, topic1 := "Workflow", topic2 := TO_WSTRING(ClassName));
 	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 __ENDTRY]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="OnFailing" Id="{c25e4d9f-3b60-48d1-ae99-2f5f6b3c8d02}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(*!
+<summary>Requests cancellation of the selected child and advances its stopping or failure phase.</summary>
+<description>
+The child remains selected while a cancellation refusal is unresolved. A stopping exception is reported
+separately so the original failure remains visible.
+</description>
+<param name="startFailing">TRUE on the initial failure call; FALSE on cyclic Execute calls in ACTIVE_FAILING.</param>
+*)
+METHOD PROTECTED OnFailing : ACTIVITY_FAILING_STATE
+VAR_INPUT
+	startFailing : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[OnFailing := AdvanceChildFailure(activeChild := CurrentActivity, startFailing := startFailing);]]></ST>
       </Implementation>
     </Method>
     <Property Name="CurrentActivity" Id="{f87026db-b40e-41a2-b4b1-af04873341d9}">
@@ -151,7 +294,8 @@ END_CASE]]></ST>
 <summary>Translates a child activity state after a running step into the parent composite's running result.</summary>
 <description>
 ACTIVE_RUNNING maps to WORK_IN_PROGRESS, PASSIVE_COMPLETED to WORK_COMPLETED, and PASSIVE_HALTED to
-WORK_HALTED. Any other state raises InvalidNestedWorkflowStateException.
+WORK_HALTED. Any other state raises InvalidNestedWorkflowStateException. Use <c>AdvanceChildRunning</c>
+to handle a selected child's running step, including loop control.
 </description>
 <param name="childState">Observed state of the active child activity.</param>
 *)
@@ -254,7 +398,7 @@ END_VAR]]></Declaration>
 Verifies that a candidate child activity can be attached to this composite without cycles or shared parents.
 </summary>
 <description>
-Delegates to Workflows.ValidateElementAttachment for readiness, cycles, existing parent, root exclusion and
+Delegates to WorkflowElementHelper.ValidateElementAttachment for readiness, cycles, existing parent, root exclusion and
 fixed workflow association. Reusing the same link during Configure is allowed; append methods must reject
 occupied slots separately. No topology or ownership mutation is performed.
 </description>

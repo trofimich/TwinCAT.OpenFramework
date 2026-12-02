@@ -1,0 +1,499 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="ForActivity" Id="{30a2eb70-2ce6-44a7-b895-d6636bc7a8f1}" SpecialFunc="None">
+    <Declaration><![CDATA[(*
+SPDX-FileCopyrightText: © 2026 Oleksandr Tiutyk <trofimich@gmail.com>
+SPDX-License-Identifier: MIT
+License: https://opensource.org/license/mit
+*)
+
+(*!
+<summary>Executes one body activity for each counter value in an inclusive signed range.</summary>
+<description>
+Advances at most one running body step per Execute. The next iteration resets the same
+body to <c>PASSIVE_READY</c> before starting it with the new counter. A multi-cycle reset delays the
+next iteration. A reset failure keeps the loop busy until the body finishes failure cleanup.
+A body Break completes the loop immediately. Continue uses the ordinary iteration boundary.
+Uses the graph's owner task and borrows the body for the lifetime of the configuration.
+</description>
+*)
+
+{attribute 'no_explicit_call' := 'do not call this function block directly'}
+{attribute 'enable_dynamic_creation'}
+FUNCTION_BLOCK ForActivity EXTENDS ExclusiveCompositeActivity
+	IMPLEMENTS IForActivity, TOF_Core.IConfigurationSerializable
+VAR_STAT
+	{attribute 'hide'}
+	_ClassName : STRING := __POUNAME();
+END_VAR
+VAR
+	{attribute 'hide'}
+	_Body : IActivity;
+	{attribute 'hide'}
+	_StartValue : DINT;
+	{attribute 'hide'}
+	_EndValue : DINT;
+	{attribute 'hide'}
+	_Step : DINT := 1;
+
+	{attribute 'hide'}
+	_Counter : DINT;
+	// The candidate can go beyond DINT on the final increment.
+	_NextCounter : LINT;
+	{attribute 'hide'}
+	_CurrentActivity : IActivity;
+	_ResettingBody : BOOL;
+END_VAR]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[]]></ST>
+    </Implementation>
+    <Folder Name="Overriden methods" Id="{aa89e18b-049a-4852-b4ef-ce2e071fe5f4}" />
+    <Property Name="Body" Id="{96ce5743-7002-4673-a6bf-f1cfe3052f43}">
+      <Declaration><![CDATA[(*!
+<summary>Returns the configured body, or 0 before configuration.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL Body : IActivity]]></Declaration>
+      <Get Name="Get" Id="{19affaa6-c1a4-42df-8b45-0f2cfd66eb6f}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[Body := _Body;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="ClassName" Id="{8d627030-fb66-4327-93ea-983a6539dbec}">
+      <Declaration><![CDATA[(*!
+<summary>Borrows the initialized concrete class name for diagnostics.</summary>
+<description>
+Treat the reference as read-only. Descendants overriding this property must return distinct initialized static storage.
+</description>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{6099d328-113d-4f78-8837-bf645bd309cf}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[ClassName REF= _ClassName;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="Configure" Id="{b7b9f961-0a5a-426e-80c2-02381605deef}">
+      <Declaration><![CDATA[(*!
+<summary>Configures the counted loop and attaches its body.</summary>
+<description>
+Call in <c>PASSIVE_READY</c> in the graph's owner task. The body is required and remains borrowed.
+The same body may be configured again. Replaced bodies retain their existing parent link.
+Invalid state, body attachment or a zero step raises before changing the configuration.
+</description>
+<param name="body">Activity to start for each iteration.</param>
+<param name="startValue">Counter value for the first iteration.</param>
+<param name="endValue">Inclusive bound in the direction of the step.</param>
+<param name="step">Nonzero signed increment between iterations. Defaults to +1.</param>
+*)
+METHOD Configure
+VAR_INPUT
+	body : IActivity;
+	startValue : DINT;
+	endValue : DINT;
+	step : DINT := 1;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF State <> WORKFLOW_ELEMENT_STATE.PASSIVE_READY THEN
+	WorkflowExceptions.ThrowWorkflowConfiguration(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "Cannot configure ForActivity outside PASSIVE_READY"
+	);
+END_IF
+
+IF step = TOF_Core.SignedInt32.ZERO THEN
+	WorkflowExceptions.ThrowWorkflowConfiguration(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "ForActivity step must be nonzero"
+	);
+END_IF
+
+ValidateChildActivityAttachment(childActivity := body, argumentName := 'body');
+body.ParentActivity := THIS^;
+
+_Body := body;
+_StartValue := startValue;
+_EndValue := endValue;
+_Step := step;
+_Counter := startValue;]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="StartValue" Id="{48ebd3d2-3746-43d2-a2fd-d59cfd7aa161}">
+      <Declaration><![CDATA[(*!
+<summary>Returns the configured first counter value.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL StartValue : DINT]]></Declaration>
+      <Get Name="Get" Id="{e2429fde-60e3-401f-aac7-8b491f3ca504}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[StartValue := _StartValue;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="EndValue" Id="{265041f2-0f2d-463f-960b-ad6f45e2e697}">
+      <Declaration><![CDATA[(*!
+<summary>Returns the configured inclusive counter bound.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL EndValue : DINT]]></Declaration>
+      <Get Name="Get" Id="{2ee1a1fc-8f48-4c8a-bc4c-343fb1204475}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[EndValue := _EndValue;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="Step" Id="{e2f17357-9ddc-4e32-84cb-d8fe0db7d852}">
+      <Declaration><![CDATA[(*!
+<summary>Returns the configured signed increment.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL Step : DINT]]></Declaration>
+      <Get Name="Get" Id="{dc193bec-38a9-4a62-bf2f-d134c0295c9e}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[Step := _Step;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="Counter" Id="{416cc880-c7c9-43b5-9c36-87c65eb0bc22}">
+      <Declaration><![CDATA[(*!
+<summary>Returns the counter value selected for the body.</summary>
+<description>
+The value is stable while a body is running, suspended or waiting to be reset.
+Before the first iteration is selected, or after a successful reset, it equals <c>StartValue</c>.
+</description>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL Counter : DINT]]></Declaration>
+      <Get Name="Get" Id="{f07c3549-e817-4390-91a8-bfab48596b00}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[Counter := _Counter;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="CurrentActivity" Id="{41c627d9-cb67-4411-87cd-e33e5d1f8e52}">
+      <Declaration><![CDATA[(*!
+<summary>Returns the selected body, or 0 between iterations or when no iteration has started.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL CurrentActivity : IActivity]]></Declaration>
+      <Get Name="Get" Id="{11611865-af0e-45c9-86cf-030d509b514c}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[CurrentActivity := _CurrentActivity;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="Deserialize" Id="{bff4abea-520d-4fb6-abbb-fa39a369cafa}">
+      <Declaration><![CDATA[(*!
+<summary>Restores the counter range and nested body of a fresh loop.</summary>
+<description>
+The reader, node and context are borrowed for this call. The recipe requires <c>startValue</c>,
+<c>endValue</c> and <c>body</c>. Omitted <c>step</c> defaults to +1. On failure discard the partial instance.
+</description>
+<param name="reader">Active configuration reader.</param>
+<param name="node">Configuration node for this activity.</param>
+<param name="context">Deserialization context providing workflow reconstruction services.</param>
+*)
+METHOD Deserialize
+VAR_INPUT
+	reader : TOF_Core.IConfigurationReader;
+	node : TOF_Core.CONFIGURATION_NODE;
+	context : TOF_Core.IConfigurationDeserializationContext;
+END_VAR
+VAR
+	workflowContext : IWorkflowDeserializationContext;
+	startValue : DINT;
+	endValue : DINT;
+	step : DINT;
+	stepNode : TOF_Core.CONFIGURATION_NODE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[workflowContext := WorkflowConfiguration.ResolveDeserializationContext(context := context);
+WorkflowConfiguration.ReadNodeHeader(reader := reader, node := node, target := THIS^, scope := THIS^);
+
+reader.ReadValue(
+	node := reader.GetField(node := node, name := 'startValue'),
+	valueType := TOF_Core.CONFIGURATION_VALUE_TYPE.TYPE_DINT,
+	data := ADR(startValue),
+	size := SIZEOF(startValue)
+);
+reader.ReadValue(
+	node := reader.GetField(node := node, name := 'endValue'),
+	valueType := TOF_Core.CONFIGURATION_VALUE_TYPE.TYPE_DINT,
+	data := ADR(endValue),
+	size := SIZEOF(endValue)
+);
+step := 1;
+stepNode := reader.FindField(node := node, name := 'step');
+
+IF reader.IsPresent(node := stepNode) THEN
+	reader.ReadValue(
+		node := stepNode,
+		valueType := TOF_Core.CONFIGURATION_VALUE_TYPE.TYPE_DINT,
+		data := ADR(step),
+		size := SIZEOF(step)
+	);
+END_IF
+
+Configure(
+	body := WorkflowConfiguration.ReadActivity(
+		loader := workflowContext,
+		node := reader.GetField(node := node, name := 'body')
+	),
+	startValue := startValue,
+	endValue := endValue,
+	step := step
+);]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="NamespaceName" Id="{c67d2516-9d1e-4f9c-a7bd-bb6b964ec5fb}">
+      <Declaration><![CDATA[(*!
+<summary>Borrows the compiler-initialized library namespace.</summary>
+<description>Treat the reference as read-only. Reacquire it after reinitialization or relocation.</description>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{b5c8624f-f6c3-4a3c-9d2f-572c610e3400}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[NamespaceName REF= CurrentNamespace.Name;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="OnFailing" Id="{d1053d0c-f718-4430-a6c1-5122e603e379}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(*!
+<summary>Drains a body reset failure or delegates cleanup of the selected body.</summary>
+<param name="startFailing">TRUE on the initial failure call.</param>
+*)
+METHOD PROTECTED OnFailing : ACTIVITY_FAILING_STATE
+VAR_INPUT
+	startFailing : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF NOT _ResettingBody THEN
+	OnFailing := SUPER^.OnFailing(startFailing := startFailing);
+	RETURN;
+END_IF
+
+OnFailing := AdvanceChildFailure(activeChild := _Body, startFailing := startFailing, resetInProgress := TRUE);
+
+IF OnFailing = ACTIVITY_FAILING_STATE.WORK_FAILED THEN
+	_ResettingBody := FALSE;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="OnResetting" Id="{f52df45a-c73e-4229-b9e6-06f0184b9e05}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(*!
+<summary>Resets the body and restores the counter to its configured start.</summary>
+<param name="startResetting">TRUE on the first Execute after RequestReset.</param>
+*)
+METHOD PROTECTED OnResetting : ACTIVITY_RESETTING_STATE
+VAR_INPUT
+	startResetting : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF NOT advanceBodyReset() THEN
+	OnResetting := ACTIVITY_RESETTING_STATE.WORK_IN_PROGRESS;
+	RETURN;
+END_IF
+
+_CurrentActivity := 0;
+_Counter := _StartValue;
+OnResetting := ACTIVITY_RESETTING_STATE.WORK_RESET;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="OnRunning" Id="{f0c15e36-b155-47cb-9a1a-7f756f18c02a}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(*!
+<summary>Advances the active body or starts one iteration at the next counter value.</summary>
+<param name="startRunning">TRUE on the initial call of a fresh start.</param>
+<param name="startResuming">TRUE on the initial call when resuming from suspension.</param>
+<param name="haltReason">Receives the halt reason of the body.</param>
+*)
+METHOD PROTECTED OnRunning : ACTIVITY_RUNNING_STATE
+VAR_INPUT
+	startRunning : BOOL;
+	startResuming : BOOL;
+END_VAR
+VAR_OUTPUT
+	haltReason : WSTRING(255);
+END_VAR
+VAR
+	startBody : BOOL;
+	loopControl : ACTIVITY_COMPLETION_REASON;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _Body = 0 THEN
+	TOF_Core.Exceptions.ThrowArgumentNotSpecified(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		argumentName := 'Body'
+	);
+END_IF
+
+IF startRunning THEN
+	_NextCounter := TO_LINT(_StartValue);
+END_IF
+
+IF _CurrentActivity = 0 THEN
+	IF (_Step > TOF_Core.SignedInt32.ZERO AND_THEN _NextCounter > TO_LINT(_EndValue))
+		OR_ELSE (_Step < TOF_Core.SignedInt32.ZERO AND_THEN _NextCounter < TO_LINT(_EndValue))
+	THEN
+		OnRunning := ACTIVITY_RUNNING_STATE.WORK_COMPLETED;
+		RETURN;
+	END_IF
+
+	IF NOT advanceBodyReset() THEN
+		OnRunning := ACTIVITY_RUNNING_STATE.WORK_IN_PROGRESS;
+		RETURN;
+	END_IF
+
+	// Monotonic progression and the inclusive bound keep every selected counter inside DINT.
+	_Counter := TO_DINT(_NextCounter);
+	_CurrentActivity := _Body;
+	startBody := TRUE;
+END_IF
+
+OnRunning := AdvanceChildRunning(
+	childActivity := _CurrentActivity,
+	startChild := startBody OR_ELSE startResuming,
+	haltReason => haltReason,
+	loopControl => loopControl
+);
+
+IF OnRunning = ACTIVITY_RUNNING_STATE.WORK_COMPLETED THEN
+	_CurrentActivity := 0;
+
+	IF loopControl <> ACTIVITY_COMPLETION_REASON.EXIT_LOOP THEN
+		_NextCounter := TO_LINT(_Counter) + TO_LINT(_Step);
+		OnRunning := ACTIVITY_RUNNING_STATE.WORK_IN_PROGRESS;
+	END_IF
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="OnStopping" Id="{d8b43d57-6ed9-4fb0-9a34-00058ea89da5}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(*!
+<summary>Finishes a pending body reset or advances stopping of the selected body.</summary>
+<param name="startCancelling">TRUE on the first Execute after RequestCancel.</param>
+<param name="startSuspending">TRUE on the first Execute after RequestSuspend.</param>
+<param name="haltReason">Receives the halt reason of the body.</param>
+*)
+METHOD PROTECTED OnStopping : ACTIVITY_STOPPING_STATE
+VAR_INPUT
+	startCancelling : BOOL;
+	startSuspending : BOOL;
+END_VAR
+VAR_OUTPUT
+	haltReason : WSTRING(255);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _ResettingBody AND_THEN NOT advanceBodyReset() THEN
+	OnStopping := ACTIVITY_STOPPING_STATE.WORK_IN_PROGRESS;
+	RETURN;
+END_IF
+
+IF _CurrentActivity = 0 THEN
+	OnStopping := ACTIVITY_STOPPING_STATE.WORK_STOPPED;
+	RETURN;
+END_IF
+
+IF startCancelling THEN
+	IF _CurrentActivity.RequestCancel(reason := _CancelReason) AND_THEN _CurrentActivity.Busy THEN
+		_CurrentActivity.Execute();
+	END_IF
+ELSIF startSuspending THEN
+	IF _CurrentActivity.RequestSuspend() AND_THEN _CurrentActivity.Busy THEN
+		_CurrentActivity.Execute();
+	END_IF
+ELSIF _CurrentActivity.Busy THEN
+	_CurrentActivity.Execute();
+END_IF
+
+OnStopping := MapChildStoppingState(childState := _CurrentActivity.State);
+
+IF OnStopping = ACTIVITY_STOPPING_STATE.WORK_HALTED THEN
+	haltReason := _CurrentActivity.HaltReason;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="SelfSize" Id="{04485c9c-cb82-47e6-af03-474a4b9116f0}">
+      <Declaration><![CDATA[(*!
+<summary>Reports the concrete function block instance size in bytes.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY SelfSize : ULINT]]></Declaration>
+      <Get Name="Get" Id="{e29cf091-fc8b-4692-a539-b27e1cd251a3}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[SelfSize := XSIZEOF(THIS^);]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="Serialize" Id="{25f8155d-18c0-4520-a7d9-6400c8857136}">
+      <Declaration><![CDATA[(*!
+<summary>Writes the configured range, step and nested body.</summary>
+<description>
+The writer is borrowed for this call. The loop must have a configured body.
+Only configuration is saved. A failure invalidates the current output document.
+</description>
+<param name="writer">Target configuration writer.</param>
+*)
+METHOD Serialize
+VAR_INPUT
+	writer : TOF_Core.IConfigurationWriter;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[WorkflowConfiguration.WriteNodeHeader(writer := writer, source := THIS^, displayName := Name, scope := THIS^);
+
+writer.WriteValue(
+	name := 'startValue',
+	valueType := TOF_Core.CONFIGURATION_VALUE_TYPE.TYPE_DINT,
+	data := ADR(_StartValue),
+	size := SIZEOF(_StartValue)
+);
+writer.WriteValue(
+	name := 'endValue',
+	valueType := TOF_Core.CONFIGURATION_VALUE_TYPE.TYPE_DINT,
+	data := ADR(_EndValue),
+	size := SIZEOF(_EndValue)
+);
+writer.WriteValue(
+	name := 'step',
+	valueType := TOF_Core.CONFIGURATION_VALUE_TYPE.TYPE_DINT,
+	data := ADR(_Step),
+	size := SIZEOF(_Step)
+);
+WorkflowConfiguration.WriteNestedObject(writer := writer, name := 'body', source := _Body);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="advanceBodyReset" Id="{0766b77f-10ac-4a18-aa29-2d0176726351}">
+      <Declaration><![CDATA[(* Keeps the reset target identifiable if resetting raises before it reaches READY. *)
+METHOD PRIVATE advanceBodyReset : BOOL]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_ResettingBody := TRUE;
+
+IF ResetChildActivity(childActivity := _Body) = ACTIVITY_RESETTING_STATE.WORK_IN_PROGRESS THEN
+	RETURN;
+END_IF
+
+_ResettingBody := FALSE;
+advanceBodyReset := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+  </POU>
+</TcPlcObject>

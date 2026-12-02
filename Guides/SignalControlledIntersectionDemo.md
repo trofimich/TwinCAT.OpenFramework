@@ -77,6 +77,10 @@ Key lifecycle and cyclic members:
 * **`OnBeforeControllerExecute`**: calls `ProcessAutomationComponentCommands(automationComponent := controller)` first so `Enable`, `Disable`, and `Reset` HMI commands still work even while the controller is disabled. Controller commands (`TurnOn`, `TurnOff`, flashing mode and speed correction) and the individual traffic lights' lifecycle commands run when `controller.Enabled` is `TRUE`.
 * **`OnAfterControllerExecute`**: calls `UpdateAutomationComponentStatuses(automationComponent := controller)` and refreshes intersection and per-light statuses on every serviced cycle (`WORKING` and `STOPPED`).
 
+`Throw exception` deliberately raises a `DemoException` to demonstrate exception handling. Its `#E1` or `#C1`
+record in the TwinCAT log is an expected result of the demonstration. A non-critical exception lets the intersection
+continue running; a critical exception stops it and requires a reset. The intersection HMI shows the current state.
+
 ---
 
 ## 5. Implement I/O Terminal Models: `TerminalModels`

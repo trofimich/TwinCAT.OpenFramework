@@ -17,7 +17,7 @@ Register each root instance with one runner only. The caller must enforce this b
 marker or registry for detecting shared roots. Keep the <c>Children</c> storage valid and its list unchanged
 throughout the runner lifetime.
 Call <c>Execute</c> once per PLC cycle until <c>IsFinished</c>. Each run validates roots in <c>STARTING</c>
-before any direct reset or report callback. After startup, each call advances at most one leaf body without
+before preparing roots or calling the reporter. After startup, each call advances at most one leaf body without
 repeating topology checks. Empty runs pass with zero tests.
 
 <h2>Read results and recover</h2>
@@ -81,6 +81,7 @@ END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
     </Implementation>
+    <Folder Name="Service methods" Id="{393f664d-82ed-4a28-b8dc-33fb2e809b21}" />
     <Property Name="ChildCount" Id="{fb2404b9-8810-47cd-84cc-6c2560676849}">
       <Declaration><![CDATA[(*!
 <summary>Reports the generic number of direct children.</summary>
@@ -318,12 +319,13 @@ IF cleanupTaskMemory THEN
 END_IF]]></ST>
       </Implementation>
     </Method>
-    <Method Name="executeCycle" Id="{7ad9db35-ffed-4112-af38-569da8694e93}">
+    <Method Name="executeCycle" Id="{7ad9db35-ffed-4112-af38-569da8694e93}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
 Advances one direct child and synchronously delivers run-level reporter callbacks.
 
-Validates the fixed roots once in STARTING before direct Reset or reporting; callbacks may partially reset the tree.
-After all roots reset successfully, reports the summed leaf count, including tests that may later be skipped.
+Validates the fixed roots once in STARTING before calling PrepareForRun or the reporter.
+A failure in PrepareForRun can leave the tree partially prepared. After all roots are prepared, reports the summed leaf
+count, including tests that may later be skipped.
 *)
 METHOD PRIVATE executeCycle
 VAR
@@ -348,13 +350,13 @@ CASE _State OF
 		_Duration := LTIME#0NS;
 
 		FOR i := 0 TO _ChildCount - 1 DO
-			Children[i].Reset(reporter := activeReporter);
+			Children[i].PrepareForRun(reporter := activeReporter);
 		END_FOR
 
 		testCount := 0;
 
 		FOR i := 0 TO _ChildCount - 1 DO
-			testCount := testCount + Children[i].TestCount;
+			testCount := testCount + Children[i].TotalTestCount;
 		END_FOR
 
 		activeReporter.ReportRunStart(testCount := testCount);
@@ -449,13 +451,14 @@ _Reporter := Reporter;]]></ST>
 again, then check <c>AllPassed</c>, <c>ExitCode</c> and the totals.</li>
 </ol>
 <c>Reset</c> clears the previous run's observations and preserves the same test instances and PLC application.
-The next <c>Execute</c> resets the tree. An existing terminal allocation failure remains latched.
+The next <c>Execute</c> prepares the tree with the active reporter.
+An existing terminal allocation failure remains latched.
 
 <h2>Recover from an external callback abort</h2>
 First recover any user resources that scenario teardown did not cover. <c>Reset</c> validates root storage and topology
-and recursively resets the same tree immediately without setup, body, teardown or reporter callbacks.
+and immediately prepares the same tree with <c>reporter := 0</c>, without setup, body, teardown or reporter callbacks.
 Running roots are allowed during abort recovery. A validation failure calls no child and retains the aborted observations.
-Custom element <c>Reset</c> callbacks can throw. The runner observations remain aborted and recovery can be retried.
+If a custom <c>PrepareForRun</c> throws, the runner retains its aborted observations and the caller can retry recovery.
 </description>
 *)
 METHOD FINAL Reset
@@ -471,7 +474,7 @@ IF _ExitCode = -1 THEN
 	validateChildren(rejectRunningChildren := FALSE);
 
 	FOR i := 0 TO _ChildCount - 1 DO
-		Children[i].Reset(reporter := 0);
+		Children[i].PrepareForRun(reporter := 0);
 	END_FOR
 END_IF
 
@@ -493,13 +496,13 @@ _CurrentChildIndex := 0;
 _Duration := LTIME#0NS;]]></ST>
       </Implementation>
     </Method>
-    <Method Name="validateChildren" Id="{52fe5a49-60d2-40a8-9277-f34550e65449}">
+    <Method Name="validateChildren" Id="{52fe5a49-60d2-40a8-9277-f34550e65449}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
 Checks the fixed root array before startup or explicit abort recovery.
 
 Missing storage or null slots raise DataMemberNotSpecifiedException; duplicate or group-owned roots raise
-StandardException. Startup also rejects running roots. Abort recovery permits running roots so their Reset
-callbacks can recover execution state after the caller has made user resources safe. Failures propagate
+StandardException. Startup also rejects running roots. Abort recovery permits running roots so PrepareForRun
+can recover execution state after the caller has made user resources safe. Failures propagate
 without calling any child or changing runner observations. No allocation occurs for a valid composition.
 
 rejectRunningChildren — TRUE for startup; FALSE for explicit recovery of an aborted tree.

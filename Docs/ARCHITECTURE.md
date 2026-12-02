@@ -25,7 +25,12 @@
   - `Loggers` реалізує `SimpleTextFileLogger` (кільцевий буфер без динамічної пам'яті, незалежні `AdsLogger` для внутрішніх задач), `EventLogger` (на базі `Core.EventLoggerMessage`) та `QueuedLogger` (безпечний міст для shared backend з однією owner-task).
 - **`JSON` (`TOF_JSON`) & `Workflow` (`TOF_Workflow`)**:
   - `JSON`: `AutomaticJsonSerializer` (`ANY`/`VAR_INFO`) та `JsonConfigurationReader` / `JsonConfigurationWriter` (потокове читання/запис `IConfigurationSerializable`). Обидва та `EventLoggerMessage` вимагають одного owner-task на екземпляр без реентрантності ([Guides/JsonAndEventLoggerOwnership.md](../Guides/JsonAndEventLoggerOwnership.md)).
-  - `Workflow` виконує сценарії з активностей, умов і лексичних областей змінних (`IVariableLookup`/`IVariableBinder`/`ILocalVariableLookup`). Прикладний власник складає статичний або динамічний граф у ST, а `WorkflowLoader` відновлює граф із конфігурації через `IConfigurationSerializable`. Встановлений корінь позначає готовність у всіх трьох випадках. [Рішення Workflow](Decisions/Workflow.md#external-workflow-construction)
+  - `Workflow` виконує сценарії з активностей, умов і областей змінних активностей і Workflow (`IWorkflowLifecycle.TryGetVariable`, `IOwnedVariableScope`, `IExternalVariableBinder`). Прикладний власник складає статичний або динамічний граф у ST, а `WorkflowLoader` відновлює граф із конфігурації через `IConfigurationSerializable`. Встановлений корінь позначає готовність у всіх трьох випадках. [Рішення Workflow](Decisions/Workflow.md#external-workflow-construction)
+  - `ILoopActivity` визначає межу найближчого циклу для Break і Continue. `IExclusiveCompositeActivity`
+    передає успішний перехід від активної дитини перед вибором наступної. Parallel утворює межу передавання.
+  - `Workflows` надає операції складання зі ST, прив’язки задач і компараторів для рецептів та доступ до таблиці переходів. `WorkflowConfiguration`
+    читає й записує спільні поля вузлів, вкладені конфігурації та прив’язки, а також тлумачить IEC-типи
+    й оператори збереженого сценарію. [Рішення про поділ API](Decisions/Workflow.md#workflow-program-api-2026-12-04)
 - **`Testing` (`TOF_Testing`), `Tests`, `Samples`, `HowTo`**:
   - `Testing`: один FB на тест (`SingleCycleTest`/`MultiCycleTest` із `TEST_CYCLE_RESULT` `BUSY`/`DONE`), абстрактні `TestGroup<N>`/`TestRunner<N>` із фіксованими `Children` і `GetPath()`, 26 типізованих assertion-контекстів + generic `AssertionContext`, `AdsReporter` і `JUnitXmlReporter` ([Testing README](../Sources/TwinCAT.OpenFramework.Testing/README.md)).
   - `Tests`: регресійні набори `TwinCAT.OpenFramework.Testing` і окремий `TestRunnerContractTest` для перевірки самого фреймворку.

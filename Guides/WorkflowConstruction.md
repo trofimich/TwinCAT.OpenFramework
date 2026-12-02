@@ -9,9 +9,9 @@ owning PLC task during application initialization, outside the TwinCAT lifecycle
 
 ```iecst
 METHOD Build
-_Workflow.DeclareVariable(name := 'Counter', initialValue := _InitialCounter);
+_Workflow.CreateLocalVariable(name := 'Counter', initialValue := _InitialCounter);
 _Wait.Interval := T#1S;
-_SetCounter.Configure(targetVariableName := 'Counter', value := _CompletedCounter);
+_SetCounter.ConfigureFromValue(targetVariableName := 'Counter', value := _CompletedCounter);
 _Sequence.AddChildActivity(activity := _Wait);
 _Sequence.AddChildActivity(activity := _SetCounter);
 _Workflow.SetRootActivity(rootActivity := _Sequence);
@@ -79,8 +79,87 @@ keep the logic in the owning PLC task or automation component.
 
 Built-in elements in `TOF_Workflow` include the following.
 
-* **Activities**: `SequenceActivity`, `WhileActivity` (single `Body : IActivity`), `IfElseActivity`, `WaitAndPickActivity`, `ParallelActivity`, `TryCatchActivity` + `CatchActivity`, `DelayActivity`, `WaitConditionActivity`, `WaitVariableValueActivity`, `AssignVariableActivity`, `InvokeTaskActivity` (supports `ConfigureEmbeddedTask` for tasks owned by the workflow and `ConfigureExternalTask` for existing tasks looked up by name).
-* **Conditions**: `TrueCondition`, `NotCondition`, `CompositeCondition`, `VariableHasValueCondition`, `CompareVariableCondition` (supports `ConfigureEmbeddedComparer` / `ConfigureExternalComparer`, or compares numbers/strings/objects automatically with `GENERIC_VALUE.CompareTo` if no comparer is set).
+* **Activities**: `SequenceActivity`, `WhileActivity`, `ForActivity`, `BreakActivity`, `ContinueActivity`, `IfElseActivity`, `WaitAndPickActivity`, `ParallelActivity`, `TryCatchActivity` + `CatchActivity`, `DelayActivity`, `WaitConditionActivity`, `AssignVariableActivity`, `ReadAdsVariableActivity`, `WriteAdsVariableActivity`, `InvokeTaskActivity`.
+* **Conditions**: `TrueCondition`, `NotCondition`, `CompositeCondition`, `VariableEqualsValueCondition`, `CompareVariableCondition`.
+
+To wait for a variable to reach a specific value, configure a `VariableEqualsValueCondition`
+and pass it to `WaitConditionActivity.Configure`. Add the wait activity to the
+sequence. In a JSON v1 recipe, the wait node has type `TOF_Workflow.WaitConditionActivity`
+and its `condition` object has type `TOF_Workflow.VariableEqualsValueCondition`.
+
+## Repeating a body over a counter range
+
+Configure `ForActivity` with its body and two `DINT` bounds. For example,
+`loop.Configure(body := body, startValue := 1, endValue := 3)` starts the body
+at 1, 2 and 3. The default step is +1. For a descending range, pass a negative
+`step`. A range whose first value already lies past the end in the direction
+of the step completes without starting the body. Read `Counter` to observe
+the iteration value. The body can span multiple PLC scans.
+
+In a JSON recipe, use type `TOF_Workflow.ForActivity` with a nested `body`,
+`startValue` and `endValue`. Omit `step` to use +1.
+
+## Ending or continuing a loop
+
+`BreakActivity` completes the nearest `ILoopActivity` on the leaf's first working
+`Execute` and skips the rest of its body. `ContinueActivity` skips the rest of the
+body and reaches the ordinary iteration boundary on the loop's next `Execute`.
+For `WhileActivity`, Break finishes before the next condition check. After
+Continue, While checks the condition and resets and starts the body if another
+iteration is due. For `ForActivity`, Break preserves the counter of the interrupted
+iteration. Continue uses the configured step and starts the body again if the next
+value is within the range.
+
+Declare both leaves as FB fields and connect the body before installing the
+root. This example uses application-provided conditions and an action that
+applies the current result.
+
+```iecst
+VAR
+	_Workflow : TOF_Workflow.Workflow;
+	_Loop : TOF_Workflow.WhileActivity(workflow := _Workflow);
+	_Body : TOF_Workflow.SequenceActivity(workflow := _Workflow);
+	_CheckStop : TOF_Workflow.IfElseActivity(workflow := _Workflow);
+	_CheckRetry : TOF_Workflow.IfElseActivity(workflow := _Workflow);
+	_Break : TOF_Workflow.BreakActivity(workflow := _Workflow);
+	_Continue : TOF_Workflow.ContinueActivity(workflow := _Workflow);
+END_VAR
+```
+
+```iecst
+_CheckStop.Configure(condition := _StopRequested, trueActivity := _Break, falseActivity := 0);
+_CheckRetry.Configure(condition := _RetryRequested, trueActivity := _Continue, falseActivity := 0);
+_Body.AddChildActivity(activity := _CheckStop);
+_Body.AddChildActivity(activity := _CheckRetry);
+_Body.AddChildActivity(activity := _ApplyResult);
+_Loop.Configure(condition := _MoreResults, body := _Body);
+_Workflow.SetRootActivity(rootActivity := _Loop);
+```
+
+A parallel branch may contain its own loop, so `Parallel → While → Break`
+works. `While → Parallel → Break` raises a configuration error in both
+parallel join modes. The same rule applies to `Continue`. The first working
+`Execute` checks the selected child at each exclusive composite up to the
+nearest `ILoopActivity`. A branch that has yet to run can be assembled before
+attaching it to its loop.
+
+A custom leaf derived from `Activity` calls `PublishLoopControl` in
+`OnRunning` with `EXIT_LOOP` or `NEXT_ITERATION` and returns
+`WORK_COMPLETED`. The activity validates the path and delivers the command on
+successful completion.
+
+An exclusive composite keeps the running child selected through `CurrentActivity` and
+handles its result before choosing a successor. Descendants of `ExclusiveCompositeActivity`
+use `AdvanceChildRunning` and finish in the same step when it reports a command.
+A custom loop implements `ILoopActivity` and uses the command from its body to
+finish or reach its own iteration boundary.
+
+If the body fails while resetting for the next iteration, the workflow
+stays busy while the affected child runs its failure cleanup. The loop
+fails with the original reset diagnostic after cleanup finishes.
+
+Both leaves are available through `Workflows.CreateElement` and can be
+saved and loaded through the standard Workflow configuration APIs.
 
 ## Migrating command callers
 
@@ -102,6 +181,43 @@ the next child upon completion and starts it on its next call. Workflow
 application effects in the execution path when they should follow the deferred
 lifecycle.
 
+## Limiting activity execution
+
+Set `ExecutionTimeout` through `IActivity` before starting the activity. The default `T#0S` disables the limit.
+
+```iecst
+waitForSensor.ExecutionTimeout := T#5S;
+recoveryBranch.ExecutionTimeout := T#2S;
+```
+
+The budget starts with the first working `Execute`. A successful Suspend request preserves the remaining
+budget, and the first working step after Resume continues it. Reset prepares a fresh budget and keeps the
+configured value. The next running step that observes expiry raises `TimeoutException` before it advances
+the activity. Keep calling the workflow while it stops and cleans up.
+
+A composite budget covers its running phase, including time spent waiting for or advancing children. Set a
+budget on the Try branch to allow the local Catch to recover from its timeout. Set a budget on the Catch
+branch to bound recovery separately. A failure during Catch propagates to the enclosing caller. A budget
+on the `TryCatchActivity` itself covers the whole block and can expire while either branch is active.
+That expiry aborts the current branch and also propagates to the enclosing caller. The budgets are
+independent, so whichever node observes expiry first determines the initial failure.
+
+Custom FBs implementing `IActivity` directly must implement the new property and its running-phase
+contract. Descendants of `Activity` inherit both.
+
+## Stopping parallel branches
+
+Keep calling the workflow's `Execute` while parallel branches stop. If one branch rejects
+cancellation or raises before it starts stopping, Parallel holds that branch and continues
+advancing the other branches. A branch that remains suspended also keeps the failure pending.
+Parallel reaches `PASSIVE_FAILED` after the held branches have stopped. This applies to
+`WAIT_ANY` when cancellation fails after a winner completes.
+
+To keep diagnostic data across a reset or graph disposal, call `CopyFailError` on your
+`IWorkflow` or `IActivity` with a caller-owned `TOF_Core.ERROR`.
+Read `ICatchActivity.CaughtError` for the current diagnostic passed to a Catch branch, or call
+`ICatchActivity.CopyCaughtError` to keep an independent copy.
+
 ## Implementing a custom activity
 
 Every `Activity` descendant implements `OnStopping`. Return `WORK_STOPPED` on
@@ -122,10 +238,17 @@ longer running. Cancellation discards the run. A subsequent fresh start uses the
 full interval. Coordinates keep the values written before stopping.
 [MoveFromToActivity](../Sources/TwinCAT.OpenFramework.Samples/Workflow/Classes/MoveFromToActivity/MoveFromToActivity.TcPOU)
 
-An ordinary exception takes the failure path. Use `OnFail` for immediate local
-actions and `OnFailing` to drain pending operations. `TryCatchActivity` waits until
-its Try child is passive and non-busy before handing a copied `ERROR` to Catch and
-starting recovery. Design recovery for the effects that Try may have already applied.
+Handle recoverable stop failures in the activity's stopping lifecycle. For example, after a
+communication timeout, an activity can check the remote state or repeat a command that the
+protocol permits it to repeat. Return `WORK_IN_PROGRESS` from `OnStopping` while that recovery
+is pending. Raise an exception when the stop has failed and use `OnFailing` to finish any
+outstanding cleanup across scans.
+
+`TryCatchActivity` waits until its Try child is passive and non-busy before handing a copied
+`ERROR` to Catch and starting recovery. Design recovery for the effects that Try may have
+already applied. If stopping Try itself fails, Catch is skipped and the composite retains the
+busy child and the stop diagnostic. It continues driving the child's stopping or failure
+cleanup through `Execute`.
 The owning task continues calling `Execute` and performs task-boundary exception
 cleanup. A terminal allocation failure propagates through that boundary.
 
@@ -137,9 +260,10 @@ and continues driving the task until it can read the final result.
 
 ## Declaring a local variable in a workflow
 
-`Workflow`, `Activity`, and `Condition` all implement `IDeclaredVariableContainer`.
-During setup, pass a typed PLC variable holding the starting value (that local variable
-only needs to exist during `DeclareVariable`, because its value is copied):
+`Workflow` and `Activity` implement `IOwnedVariableScope`.
+Use `CreateLocalVariable` during setup to create a writable scalar that the node owns.
+Pass a typed PLC variable holding the starting value. The source only needs to stay
+alive for the call because the node copies the value.
 
 ```iecst
 VAR
@@ -148,27 +272,113 @@ END_VAR
 ```
 
 ```iecst
-_Sequence.DeclareVariable(name := 'RetryCount', initialValue := initialRetryCount);
+_Sequence.CreateLocalVariable(name := 'RetryCount', initialValue := initialRetryCount);
 ```
 
-The sequence stores both the current value and a separate copy of the starting value.
-Use `TryGetVariable` to get a pointer/reference to the variable while it runs (inner steps
-can see variables declared on enclosing steps). Every time `_Sequence` resets, the value
-is reset back to its starting value at the same memory address; resetting a single child
-step inside a loop leaves `_Sequence`'s counter intact across loop iterations. Variables
-declared on a `Condition` reset together with the step that owns that condition.
+The sequence stores the current value and a separate copy of the starting value.
+Use `TryGetVariable` to borrow the live value. Each activity restores its own scalars
+and arrays in place just before its successful transition from `ACTIVE_RESETTING`
+to `PASSIVE_READY`. A composite advances its children's resets through their own
+lifecycle. A local reset of one child leaves the counters on its siblings, enclosing
+activities and Workflow at their current values. Workflow restores its own values
+after the root successfully completes an accepted workflow reset. The owner's
+current values remain in place when its reset is refused, pending or fails.
 
-To link an existing external PLC signal instead of copying a value, use
-`BindPlcVariable`. Declared variables and PLC bindings share the same name scope on that
-step, so duplicate names throw an error. Basic numeric types, bit types, dates/times,
-strings, and `BOOL` are supported (strings keep the declared max length of the initial
-variable).
+Use `BindPlcVariable` through `IExternalVariableBinder` to share an existing PLC
+signal from a workflow, activity or condition. The application owns the referenced
+memory and keeps it alive for the binding's lifetime. Reset leaves this memory
+intact. An activity or workflow uses a shared namespace for declarations and
+bindings, and duplicate local names raise an error. Scalar declarations support
+numeric types, bit types, dates, times, strings and `BOOL`. Strings retain the
+declared capacity of the initial variable.
+
+`CreateLocalVariableFromBuffer` is the low-level entry point for deserializing a recipe.
+For workflow construction in ST, use `CreateLocalVariable` or `CreateLocalArray`.
+
+## How workflow variable names are resolved
+
+Lookup stops at the first matching name. Names are case-sensitive, so `Limit` and
+`limit` are different. Each scope contains only the names explicitly declared or bound
+there. Bind a PLC field or global with `BindPlcVariable` before referring to it by name.
+
+| Where the lookup starts | Search order for standard elements |
+| --- | --- |
+| `Workflow.TryGetVariable` | The workflow's own scope. |
+| `Activity.TryGetVariable` | This activity → parent activities, nearest first → the associated workflow. `AssignVariableActivity` uses this order for both its target and its named source. |
+| Attached condition | PLC bindings on this condition → PLC bindings on parent conditions, nearest first → the enclosing activity's lookup. The enclosing activity takes priority over the argument to `Evaluate`. |
+| Condition with no enclosing activity | The same chain of condition bindings → the activity passed to `Evaluate`. With `Evaluate(activity := 0)` or `Condition.TryGetVariable`, lookup continues in the condition's associated workflow, if any. |
+
+Activity lookup goes up the containing hierarchy. It skips sibling branches, child
+activities and attached conditions. Put shared names on the nearest common parent
+activity, or on `Workflow` for recipe-wide names.
+Within an activity or workflow, owned declarations and PLC bindings share the same
+namespace. Across scopes, a nearer name shadows a matching name farther up.
+
+For example, declare `Limit` as `10` on `Workflow`, `20` on a `SequenceActivity`,
+and `30` on a `WaitConditionActivity` inside that sequence. A condition attached to
+the wait step sees `30`. If the leaf sits inside a `CompositeCondition` that binds a
+PLC signal under `Limit`, the leaf sees that live signal instead. A `Limit` binding on
+the leaf itself takes first priority. A read directly on `Workflow` still returns `10`.
+
+For troubleshooting, call `TryGetVariable` on the activity or condition that uses the
+name. A missing name returns `FALSE`. On `TRUE` the descriptor borrows the live value.
+During execution, a missing named operand in a standard variable comparison or
+assignment raises `WorkflowVariableNotFoundException`. For a JSON recipe,
+`WorkflowLoader` builds the tree, calls `IWorkflowVariableBinder` if supplied, and
+checks that required names resolve from the nodes that use them. A missing name
+aborts the load with `Unresolved workflow variable` in the configuration error.
+
+Custom activities control the search they receive through `TryGetVariable`. The
+standard resolver delegates to that method and uses its result.
+[Activity and workflow contract](../Sources/TwinCAT.OpenFramework.Workflow/Workflow/IWorkflowLifecycle.TcIO) ·
+[Condition contract](../Sources/TwinCAT.OpenFramework.Workflow/Conditions/ICondition.TcIO)
+
+## Transferring workflow variables over ADS
+
+Use `ReadAdsVariableActivity` to fill a named workflow variable and `WriteAdsVariableActivity` to send
+a named workflow variable. The activity resolves its local operand through the usual workflow scope.
+Use a fixed-size scalar or an owned one-dimensional array of fixed-size scalar elements. Declare the local array
+with `CreateLocalArray` on a workflow or activity. Both endpoints must use the same byte representation. For an
+array, match the element type and count and keep the total payload within 4096 bytes.
+
+```iecst
+readPressure.ConfigureBySymbolPath(
+	amsNetId := '1.2.3.4.5.6',
+	amsPort := 851,
+	symbolPath := 'GVL_Process.Pressure',
+	targetVariableName := 'MeasuredPressure'
+);
+```
+
+Set `amsNetId := ''` for the local router. For data exposed under a device-defined numeric address,
+use `ConfigureByIndex` with that device's index group and offset. ADS recipes carry `amsNetId`,
+`amsPort`, `adsTimeout` and a workflow operand named `target` or `source`. The two address forms
+are `symbolPath` or the pair `indexGroup` and `indexOffset`.
+
+A write uses the complete value captured at its first working scan. A read updates its destination after
+a complete successful transfer and any handle release. One ADS data request transfers the entire array.
+The ADS timeout applies to each request,
+including handle lookup and release. Use `ExecutionTimeout` for a separate active execution budget.
+After a stop request, keep advancing the workflow while it waits for any submitted ADS command and
+releases its handle. A confirmed write can finish during stopping. A lost write reply can leave the
+remote outcome unknown. Drain the activity before Online Change or disposal.
+
+## Comparing workflow variables
+
+Use `ConfigureWithValue` when the comparison should keep a snapshot of the reference value.
+Pass a typed ST variable as the source of the snapshot. Use `ConfigureWithVariable` when the
+right-hand value should be read from a named workflow variable each time the condition is evaluated.
+
+Automatic comparison is the default. For a custom comparer used only during execution,
+call `SetComparer` and keep the comparer alive while the condition uses it. Pass zero to
+restore automatic comparison. For a persisted custom comparer, use the
+[recipe binding methods](#loading-and-saving-workflow-configurations-json).
 
 ## Declaring and reading an array
 
-`DeclareArray` takes a pointer to a table of `__SYSTEM.AnyType` descriptions (one per
+`CreateLocalArray` takes a pointer to a table of `__SYSTEM.AnyType` descriptions (one per
 array item) and the number of items (`elementCount > 0`). Make sure all referenced
-variables stay alive during the `DeclareArray` call — the workflow copies all values
+variables stay alive during the `CreateLocalArray` call — the workflow copies all values
 into its own storage.
 
 ```iecst
@@ -180,24 +390,49 @@ END_VAR
 ```
 
 ```iecst
-elements[0] := TOF_Workflow.Workflows.GetValueDescriptor(value := firstLimit);
-elements[1] := TOF_Workflow.Workflows.GetValueDescriptor(value := secondLimit);
-_Sequence.DeclareArray(name := 'RetryLimits', initialValues := ADR(elements[0]), elementCount := 2);
+elements[0] := TOF_Workflow.Workflows.GetBorrowedValueDescriptor(value := firstLimit);
+elements[1] := TOF_Workflow.Workflows.GetBorrowedValueDescriptor(value := secondLimit);
+_Sequence.CreateLocalArray(name := 'RetryLimits', initialValues := ADR(elements[0]), elementCount := 2);
 ```
 
 Every item in the array must have the same PLC type and byte size (including string max
-length). Call `GetDeclaredElement` to get a writable reference to one array item by
+length). Call `GetOwnedVariableElement` to get a writable reference to one array item by
 name and zero-based index. Even a 1-item array keeps its array shape. Looking up the
 variable by name without an index returns the whole array block, so use indexed access
 for reading or writing single elements.
 
-To inspect all declared variables on a step or condition, set `position := 0` and keep
-calling `ReadNextDeclaration` until it returns `FALSE` (this skips bound external PLC
+To inspect all declared variables on a step or workflow, set `position := 0` and keep
+calling `ReadNextVariableDeclaration` until it returns `FALSE` (this skips bound external PLC
 signals). `ElementType` gives the exact TwinCAT type (for example `BYTE` vs `USINT`),
 `ElementSize` gives its byte size, and `IsArray` distinguishes a single value from a
 1-item array. To read each starting element from `0` to `ElementCount - 1`, pass a
-matching destination variable wrapped with `Workflows.GetValueDescriptor(value := destination)`
-to `CopyInitialElement`.
+matching destination variable wrapped with `Workflows.GetBorrowedValueDescriptor(value := destination)`
+to `CopyInitialElement`. Keep that variable live and writable through the copy.
+
+## Migrating condition variables
+
+Move owned scalars and arrays to the activity or workflow that should restore
+them. For example, replace `_Check.CreateLocalVariable(...)` with a declaration on
+the activity that holds the condition.
+
+```iecst
+_Wait.CreateLocalVariable(name := 'Limit', initialValue := initialLimit);
+_Check.Configure(monitoredVariableName := 'Limit', referenceValue := initialLimit);
+_Wait.Configure(condition := _Check);
+```
+
+A name on an activity is visible to its conditions and descendants. Check which
+operands resolve the name after moving a declaration. Conditions can use
+`BindPlcVariable` for borrowed PLC signals and configured operands or private
+fields for condition-specific settings.
+
+For v1 recipes, the writer emits `"variables": []` on conditions. The loader
+accepts an absent field or an empty array and rejects old condition declarations
+with a configuration error. Move each declaration manually to the chosen owner and
+update every affected operand name. For loaded recipes, use `IWorkflowVariableBinder`
+to reconnect external PLC variables before the loader validates operand names.
+
+Rebuild consumers of the workflow library against the updated interfaces.
 
 ## Building a dynamic or mixed workflow
 
@@ -206,7 +441,7 @@ order in which its child steps run, and the `Workflow` owns and frees the memory
 dynamically created blocks. You follow the same steps whether you create blocks in code
 or load them from a recipe.
 
-When creating steps from type names in a recipe (such as JSON), call
+When building the graph in ST from qualified PLC type names, call
 `Workflows.CreateElement`. Pass your `Workflow` and an optional
 `IWorkflowElementFactory` (for your own custom step or condition types). It creates the
 object, registers it in the workflow automatically, and returns an interface you can cast,
@@ -231,21 +466,21 @@ IF sequence = 0 THEN
 	TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
 END_IF
 
-workflow.RegisterChild(child := sequence^);
+workflow.RegisterDynamicElement(element := sequence^);
 delay := __NEW(TOF_Workflow.DelayActivity(workflow := workflow));
 
 IF delay = 0 THEN
 	TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
 END_IF
 
-workflow.RegisterChild(child := delay^);
+workflow.RegisterDynamicElement(element := delay^);
 delay^.Interval := T#1S;
 sequence^.AddChildActivity(activity := delay^);
 workflow.SetRootActivity(rootActivity := sequence^);
 ```
 
-Call `RegisterChild` right after `__NEW` for every new step or condition. If it raises,
-discard the local pointer. Before ownership transfers, `RegisterChild` attempts to
+Call `RegisterDynamicElement` right after `__NEW` for every new step or condition. If it raises,
+discard the local pointer. Before ownership transfers, `RegisterDynamicElement` attempts to
 release the instance. Terminal allocation failure can also surface after registration,
 when the instance already belongs to the workflow. Once registered, configure the block
 through the pointer, attach
@@ -262,12 +497,12 @@ variable bindings — so only call it when abandoning the entire workflow. If th
 runs out of dynamic memory during construction, the global out-of-memory flag is set
 and `RaiseIfAllocationFailed()` at the end of the cycle will stop the task safely.
 
-In a mixed graph, register dynamically created nodes with `RegisterChild()` and keep
+In a mixed graph, register dynamically created nodes with `RegisterDynamicElement()` and keep
 the static fields alive for as long as the graph uses them. Static interconnected nodes
 require reinitialization after relocation during Online Change.
 
 For a larger example with a custom activity and named variables, see
-[DemoWorkflowController](../Sources/TwinCAT.OpenFramework.Samples/Workflow/Classes/DemoWorkflowController.TcPOU).
+[DemoWorkflowController](../Sources/TwinCAT.OpenFramework.Samples/DynamicWorkflow/Classes/DemoWorkflowController.TcPOU).
 
 ## Migrating a Workflow subclass
 
@@ -275,12 +510,71 @@ Move the body of the former `OnConfigure()` override to the owner's explicit bui
 method and invoke it before publishing the workflow for use. If the subclass uses
 `InitializeVariables` or the execution hooks, it may still use those overrides.
 
+Use `Workflows.IsTransitionAllowed` to query the workflow state table and
+`Workflows.FormatAllowedTargetStateNames` to include the permitted targets in diagnostics.
+
 ## Loading and Saving Workflow Configurations (JSON)
 
-`TOF_Workflow` implements `TOF_Core.IConfigurationSerializable` independently of file format, and `TOF_JSON` adds JSON support (`JsonConfigurationReader` and `JsonConfigurationWriter`):
+`TOF_Workflow` implements `TOF_Core.IConfigurationSerializable` independently of file format.
+`TOF_JSON` adds JSON support through `JsonConfigurationReader` and `JsonConfigurationWriter`.
 
-* **Saving**: pass a `TOF_Workflow.Workflow` and a `TOF_Core.JSON_DOCUMENT` to `JsonConfigurationWriter.Serialize(source := workflow, document := jsonDocument)`. Variables save their starting `initialValue`, not temporary runtime values.
-* **Loading**: parse the text with `JsonConfigurationReader.Parse(document := jsonDocument)` to get a root `TOF_Core.CONFIGURATION_NODE`, then call `TOF_Workflow.WorkflowLoader.Load(reader := reader, root := rootNode, factory := ..., dependencyFactory := ..., resolver := ..., binder := ...)`.
-  * `Load` creates a new dynamic `Workflow` object that you own — remember to free it with `TOF_Core.Memory.TryReleaseDynamicObject` when you are done with it.
-  * Optional helpers (`IWorkflowElementFactory`, `IWorkflowDependencyFactory`, `IWorkflowDependencyResolver`, `IWorkflowVariableBinder`) let you supply custom steps/conditions, embedded tasks/comparers, named external tasks/comparers, and external PLC variable bindings.
-  * Required PLC variable bindings and embedded helpers are checked before returning; if anything fails, `Load` automatically frees the partially built workflow.
+For a recipe that uses built-in types and needs no application bindings, pass the active
+reader and the root node to `WorkflowLoader.Load`.
+
+```iecst
+rootNode := reader.Parse(document := jsonDocument);
+loadedWorkflow := loader.Load(reader := reader, root := rootNode);
+```
+
+`Load` returns a new dynamic workflow. Release it with `TOF_Core.Memory.TryReleaseDynamicObject`
+when finished. If loading fails, the loader disposes of the partial graph before propagating the failure.
+
+Pass the optional arguments when the recipe needs application support.
+
+| Argument | When to pass it |
+| --- | --- |
+| `factory` (`IWorkflowElementFactory`) | The recipe names an application-specific activity or condition. The same factory can create nodes through `Workflows.CreateElement` when assembling the graph from ST. |
+| `dependencyFactory` (`IWorkflowDependencyFactory`) | The recipe names a custom root workflow or an embedded task or comparer. The factory supplies a fresh instance. |
+| `resolver` (`IWorkflowDependencyResolver`) | A task or comparer is stored by key. The resolver returns an existing instance that the application keeps alive. |
+| `binder` (`IWorkflowVariableBinder`) | The recipe needs live PLC variables. The binder runs after the graph is built, before required variable names are checked. |
+
+To save a workflow, call `writer.Serialize(source := workflow, document := jsonDocument)` on a
+`JsonConfigurationWriter`. Variable declarations store their `initialValue` for the next load.
+Activity nodes with an enabled execution budget store the optional TIME field `executionTimeout` in v1.
+Older recipes without that field load with the budget disabled. Custom node serializers using
+`WorkflowConfiguration.ReadNodeHeader` and `WriteNodeHeader` get the same behavior.
+
+A task supplied directly through `InvokeTaskActivity.Configure` is available for execution. To save that
+step in a recipe, use `Workflows.BindExternalTask` for an application-owned task resolved by key, or
+`Workflows.BindEmbeddedTask` for a fresh dynamic task the workflow owns. Embedded tasks implement
+`IConfigurationSerializable` and need a dependency factory when the recipe is loaded. A custom task
+activity that supports these recipe bindings implements `IWorkflowTaskBindingTarget`.
+
+For a comparer used in a saved recipe, use `Workflows.BindExternalComparer` with a stable key
+for an application-owned instance, or `Workflows.BindEmbeddedComparer` for a fresh dynamic
+serializable instance that the workflow takes ownership of. A custom comparison condition
+that supports these bindings implements `IWorkflowComparerBindingTarget`.
+
+To migrate a saved v1 node of type `TOF_Workflow.WaitVariableValueActivity`, change its
+`type` to `TOF_Workflow.WaitConditionActivity` and keep its nested `condition` object.
+
+To migrate an existing JSON v1 recipe, update every condition object whose `type` is
+`TOF_Workflow.VariableHasValueCondition` to `TOF_Workflow.VariableEqualsValueCondition`.
+Include conditions nested in activity branches and inside other conditions. Keep the
+recipe version and the `variable` and `value` fields. Load the migrated recipe with the
+updated library. In ST, replace `VariableHasValueCondition` and `IVariableHasValueCondition`
+with `VariableEqualsValueCondition` and `IVariableEqualsValueCondition`.
+
+Custom `Serialize` and `Deserialize` implementations can use `TOF_Workflow.WorkflowConfiguration`
+to write and read node headers, nested elements, literals and dependency bindings. Use
+`WriteNodeHeader` and `ReadNodeHeader` for the common fields. `ReadOwnedLiteral` hands the
+caller a buffer to release after use. This buffer has its own lifetime, while a descriptor from
+`Workflows.GetBorrowedValueDescriptor` refers to an existing PLC variable.
+
+In custom deserializers that need graph services, query `IWorkflowDeserializationContext` from the
+`context` passed to `Deserialize` with `__QUERYINTERFACE` and reject a missing or incompatible context.
+When migrating from `IWorkflowLoader`, replace `BindDependency` with `BindTask` or `BindComparer`
+and pass the target's recipe-binding interface. Rebuild ST clients that use the former interface.
+
+For existing ST consumers, switch configuration helpers previously on `Workflows` to
+`WorkflowConfiguration` and rebuild against the updated library. [WorkflowConfiguration declarations](../Sources/TwinCAT.OpenFramework.Workflow/Configuration/WorkflowConfiguration.TcPOU)

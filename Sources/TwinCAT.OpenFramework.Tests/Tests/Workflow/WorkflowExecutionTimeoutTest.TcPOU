@@ -1,0 +1,472 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="WorkflowExecutionTimeoutTest" Id="{964daa32-b993-405f-bdc1-c10924b409b6}" SpecialFunc="None">
+    <Declaration><![CDATA[(*
+SPDX-FileCopyrightText: © 2026 Oleksandr Tiutyk <trofimich@gmail.com>
+SPDX-License-Identifier: MIT
+License: https://opensource.org/license/mit
+*)
+
+(* Exercises the active budget on a leaf, Try, Catch or the whole block using independent task timestamps. *)
+
+{attribute 'no_assign'}
+{attribute 'no_explicit_call' := 'do not call this function block directly'}
+FUNCTION_BLOCK WorkflowExecutionTimeoutTest EXTENDS TOF_Testing.MultiCycleTest
+VAR_STAT
+	{attribute 'hide'}
+	_ClassName : STRING := __POUNAME();
+END_VAR
+VAR CONSTANT
+	_LeafLimit : TIME := T#3S;
+	_BranchLimit : TIME := T#100MS;
+	_TicksPerMillisecond : ULINT := 10000;
+END_VAR
+VAR
+	_Scenario : WORKFLOW_EXECUTION_TIMEOUT_SCENARIO;
+	_Phase : WORKFLOW_EXECUTION_TIMEOUT_TEST_PHASE;
+	_TryStep : TryCatchProbeActivity(workflow := 0);
+	_RecoveryStep : TryCatchProbeActivity(workflow := 0);
+	_CatchBranch : TOF_Workflow.CatchActivity(workflow := 0);
+	_Block : TOF_Workflow.TryCatchActivity(workflow := 0);
+	_TestStartedAt : ULINT;
+	_PhaseStartedAt : ULINT;
+	_RemainingTicks : ULINT;
+END_VAR]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[]]></ST>
+    </Implementation>
+    <Folder Name="Overriden methods" Id="{917a664f-c1c3-4623-bd88-a0f43ea49954}" />
+    <Folder Name="Service methods" Id="{4e1709e3-4c18-4e5b-b03e-e914c19f6b2b}" />
+    <Method Name="FB_init" Id="{82b05d0f-0b84-490a-a762-1be5ee8b9ed6}">
+      <Declaration><![CDATA[METHOD FB_init : BOOL
+VAR_INPUT
+	bInitRetains: BOOL; // TRUE: the retain variables are initialized (reset warm / reset cold)
+	bInCopyCode: BOOL; // TRUE: the instance will be copied to the copy code afterward (online change)
+	name : WSTRING;
+	parent : TOF_Testing.ITestElement;
+	scenario : WORKFLOW_EXECUTION_TIMEOUT_SCENARIO;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF NOT bInCopyCode THEN
+	_Scenario := scenario;
+END_IF
+
+FB_init := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="OnBeforeTest" Id="{3acd0b97-a449-402a-afb7-dd1c2086d1de}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[METHOD PROTECTED OnBeforeTest]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Timeout := T#0S;
+_Phase := WORKFLOW_EXECUTION_TIMEOUT_TEST_PHASE.STARTING;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="ExecuteTest" Id="{8b9951da-1bd8-49e1-a77d-51cc7957b130}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[METHOD PROTECTED ExecuteTest : TOF_Testing.TEST_CYCLE_RESULT
+VAR
+	subject : TOF_Workflow.IActivity;
+	nowTicks : ULINT;
+	phaseTicks : ULINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.DONE;
+subject := getSubject();
+nowTicks := Tc2_System.F_GetTaskTime();
+
+IF _Phase = WORKFLOW_EXECUTION_TIMEOUT_TEST_PHASE.STARTING THEN
+	_TestStartedAt := nowTicks;
+	_PhaseStartedAt := nowTicks;
+	startScenario(subject := subject);
+	ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.BUSY;
+
+	RETURN;
+END_IF
+
+IF nowTicks - _TestStartedAt > TO_ULINT(T#30S) * _TicksPerMillisecond THEN
+	RecordFailure(message := "Workflow timeout scenario exceeded its independent deadline");
+
+	RETURN;
+END_IF
+
+ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.BUSY;
+phaseTicks := nowTicks - _PhaseStartedAt;
+
+CASE _Phase OF
+	WORKFLOW_EXECUTION_TIMEOUT_TEST_PHASE.WAITING_TO_SUSPEND:
+		IF phaseTicks >= TO_ULINT(T#1S) * _TicksPerMillisecond THEN
+			IF phaseTicks >= TO_ULINT(T#2500MS) * _TicksPerMillisecond THEN
+				RecordFailure(message := "Missed the independent observation window before suspension");
+				ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.DONE;
+
+				RETURN;
+			END_IF
+
+			_RemainingTicks := TO_ULINT(_LeafLimit) * _TicksPerMillisecond - phaseTicks;
+			Assert.ThatBool(actual := subject.RequestSuspend(), message := "Timed leaf must accept suspension").IsTrue();
+			subject.Execute();
+			Assert.ThatBool(
+				actual := subject.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_SUSPENDED,
+				message := "Timed leaf must settle into suspension"
+			).IsTrue();
+			_PhaseStartedAt := nowTicks;
+			_Phase := WORKFLOW_EXECUTION_TIMEOUT_TEST_PHASE.SUSPENDED;
+		END_IF
+
+	WORKFLOW_EXECUTION_TIMEOUT_TEST_PHASE.SUSPENDED:
+		IF phaseTicks > TO_ULINT(_LeafLimit) * _TicksPerMillisecond THEN
+			Assert.ThatBool(actual := subject.RequestStart(), message := "Timed leaf must accept resume").IsTrue();
+			subject.Execute();
+			Assert.ThatBool(
+				actual := subject.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING
+					AND_THEN _TryStep.RunCount = 2 AND_THEN _TryStep.ResumeCount = 1,
+				message := "Suspended wall time must leave the active remainder and allow a resume step"
+			).IsTrue();
+			_PhaseStartedAt := nowTicks;
+			_Phase := WORKFLOW_EXECUTION_TIMEOUT_TEST_PHASE.WAITING_FOR_EXPIRY;
+		END_IF
+
+	WORKFLOW_EXECUTION_TIMEOUT_TEST_PHASE.WAITING_FOR_EXPIRY:
+		IF phaseTicks >= _RemainingTicks + TO_ULINT(T#50MS) * _TicksPerMillisecond THEN
+			IF _Scenario = WORKFLOW_EXECUTION_TIMEOUT_SCENARIO.LEAF THEN
+				Assert.ThatBool(
+					actual := phaseTicks < TO_ULINT(_LeafLimit) * _TicksPerMillisecond,
+					message := "Observe leaf expiry before a restarted full budget could expire"
+				).IsTrue();
+			END_IF
+
+			checkExpiry(subject := subject);
+			_Phase := WORKFLOW_EXECUTION_TIMEOUT_TEST_PHASE.DRAINING;
+		END_IF
+
+	WORKFLOW_EXECUTION_TIMEOUT_TEST_PHASE.DRAINING:
+		subject.Execute();
+
+		IF NOT subject.Busy THEN
+			checkCleanup(subject := subject);
+
+			IF _Phase = WORKFLOW_EXECUTION_TIMEOUT_TEST_PHASE.DRAINING THEN
+				ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.DONE;
+			END_IF
+		END_IF
+
+	WORKFLOW_EXECUTION_TIMEOUT_TEST_PHASE.VERIFYING_FRESH_BUDGET:
+		IF phaseTicks >= _RemainingTicks + TO_ULINT(T#50MS) * _TicksPerMillisecond THEN
+			Assert.ThatBool(
+				actual := phaseTicks < TO_ULINT(_LeafLimit) * _TicksPerMillisecond,
+				message := "Observe fresh-run completion between the old remainder and the full limit"
+			).IsTrue();
+			subject.Execute();
+			Assert.ThatBool(
+				actual := subject.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED
+					AND_THEN _TryStep.RunCount = 2 AND_THEN _TryStep.StartCount = 1,
+				message := "Fresh run must complete after the old remainder would have expired"
+			).IsTrue();
+			ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.DONE;
+		END_IF
+END_CASE]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="OnAfterTest" Id="{fe234668-531f-4230-b2b8-e29d41719d30}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[METHOD PROTECTED OnAfterTest
+VAR
+	subject : TOF_Workflow.IActivity;
+	i : DINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[subject := getSubject();
+
+FOR i := 1 TO 8 DO
+	IF subject.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY THEN
+		RETURN;
+	END_IF
+
+	IF subject.CancellingAllowed THEN
+		subject.RequestCancel(reason := "Workflow timeout test teardown");
+	ELSIF subject.ResettingAllowed THEN
+		subject.RequestReset();
+	END_IF
+
+	subject.Execute();
+END_FOR
+
+IF subject.State <> TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY THEN
+	RecordFailure(message := "Workflow timeout test fixture did not reset to READY");
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="getSubject" Id="{12f32e17-f102-4ada-9883-e1f05558735c}" FolderPath="Service methods\">
+      <Declaration><![CDATA[METHOD PRIVATE getSubject : TOF_Workflow.IActivity]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _Scenario = WORKFLOW_EXECUTION_TIMEOUT_SCENARIO.LEAF THEN
+	getSubject := _TryStep;
+ELSE
+	getSubject := _Block;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="startScenario" Id="{cdde18d9-5256-4c1f-9d36-6ef1b4b158e9}" FolderPath="Service methods\">
+      <Declaration><![CDATA[METHOD PRIVATE startScenario
+VAR_INPUT
+	subject : TOF_Workflow.IActivity;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_TryStep.Name := "Timed Try step";
+_CatchBranch.Name := "Timed Catch branch";
+_Block.Name := "Timed TryCatch block";
+_TryStep.RequiredRunCalls := 2;
+_TryStep.RequiredFailCalls := 2;
+_TryStep.RequiredStopCalls := 2;
+_TryStep.ThrowOnRunCall := 0;
+_RecoveryStep.RequiredRunCalls := 1;
+_RecoveryStep.RequiredStopCalls := 2;
+
+IF _Scenario = WORKFLOW_EXECUTION_TIMEOUT_SCENARIO.LEAF THEN
+	subject.ExecutionTimeout := _LeafLimit;
+	_TryStep.RequiredRunCalls := 3;
+	_TryStep.RequiredStopCalls := 1;
+	_Phase := WORKFLOW_EXECUTION_TIMEOUT_TEST_PHASE.WAITING_TO_SUSPEND;
+ELSE
+	_CatchBranch.Configure(recoveryActivity := _RecoveryStep);
+	_Block.Configure(tryActivity := _TryStep, catchActivity := _CatchBranch);
+	_RemainingTicks := TO_ULINT(_BranchLimit) * _TicksPerMillisecond;
+
+	CASE _Scenario OF
+		WORKFLOW_EXECUTION_TIMEOUT_SCENARIO.TRY_BRANCH:
+			_TryStep.ExecutionTimeout := _BranchLimit;
+
+		WORKFLOW_EXECUTION_TIMEOUT_SCENARIO.CATCH_BRANCH:
+			_TryStep.ThrowOnRunCall := 1;
+			_TryStep.RequiredFailCalls := 1;
+			_RecoveryStep.RequiredRunCalls := 2;
+			_CatchBranch.ExecutionTimeout := _BranchLimit;
+			subject.ExecutionTimeout := T#5S;
+
+		WORKFLOW_EXECUTION_TIMEOUT_SCENARIO.COMPOSITE:
+			subject.ExecutionTimeout := _BranchLimit;
+			_TryStep.ExecutionTimeout := _BranchLimit;
+	END_CASE
+
+	_Phase := WORKFLOW_EXECUTION_TIMEOUT_TEST_PHASE.WAITING_FOR_EXPIRY;
+END_IF
+
+Assert.ThatBool(actual := subject.RequestStart(), message := "Timeout fixture must accept a fresh start").IsTrue();
+
+IF _Scenario = WORKFLOW_EXECUTION_TIMEOUT_SCENARIO.LEAF THEN
+	checkConfigurationLock(subject := subject);
+END_IF
+
+subject.Execute();
+Assert.ThatBool(
+	actual := subject.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING AND_THEN _TryStep.RunCount = 1,
+	message := "First Execute must run the Try step without timing out"
+).IsTrue();
+
+IF _Scenario = WORKFLOW_EXECUTION_TIMEOUT_SCENARIO.CATCH_BRANCH THEN
+	Assert.ThatDInt(
+		actual := _RecoveryStep.RunCount,
+		message := "Catch must start at the Try failure"
+	).ToBe(expected := 1);
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="checkConfigurationLock" Id="{9a1af9ad-5930-4bf8-9c90-15c769c827f0}" FolderPath="Service methods\">
+      <Declaration><![CDATA[METHOD PRIVATE checkConfigurationLock
+VAR_INPUT
+	subject : TOF_Workflow.IActivity;
+END_VAR
+VAR
+	exceptionCode : __SYSTEM.ExceptionCode;
+	exception : TOF_Core.IException;
+	configurationError : TOF_Workflow.IWorkflowConfigurationException;
+	rejected : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[subject.ExecutionTimeout := _LeafLimit;
+
+__TRY
+	subject.ExecutionTimeout := T#0S;
+__CATCH(exceptionCode)
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+	exception := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejected := __QUERYINTERFACE(exception, configurationError);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := rejected AND_THEN subject.ExecutionTimeout = _LeafLimit,
+	message := "Changing the budget after start acceptance must preserve the configured value"
+).IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="checkExpiry" Id="{d02edbaf-eee6-4ecb-8397-07b5f821dae3}" FolderPath="Service methods\">
+      <Declaration><![CDATA[METHOD PRIVATE checkExpiry
+VAR_INPUT
+	subject : TOF_Workflow.IActivity;
+END_VAR
+VAR
+	exceptionCode : __SYSTEM.ExceptionCode;
+	exception : TOF_Core.IException;
+	timeout : TOF_Core.ITimeoutException;
+	exceptionRaised : BOOL;
+	timeoutRaised : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[__TRY
+	subject.Execute();
+__CATCH(exceptionCode)
+	exceptionRaised := TRUE;
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+	exception := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	timeoutRaised := __QUERYINTERFACE(exception, timeout);
+__ENDTRY
+
+CASE _Scenario OF
+	WORKFLOW_EXECUTION_TIMEOUT_SCENARIO.LEAF:
+		Assert.ThatBool(
+			actual := timeoutRaised AND_THEN subject.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_FAILING
+				AND_THEN _TryStep.RunCount = 2 AND_THEN _TryStep.FailCount = 1,
+			message := "Leaf timeout must raise before its completion step and begin async failure cleanup"
+		).IsTrue();
+
+	WORKFLOW_EXECUTION_TIMEOUT_SCENARIO.TRY_BRANCH:
+		Assert.ThatBool(
+			actual := NOT exceptionRaised AND_THEN _TryStep.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_FAILING
+				AND_THEN _TryStep.RunCount = 1 AND_THEN _RecoveryStep.RunCount = 0 AND_THEN _Block.Busy,
+			message := "Try timeout must use the local handler and wait for async Try cleanup"
+		).IsTrue();
+
+	WORKFLOW_EXECUTION_TIMEOUT_SCENARIO.CATCH_BRANCH:
+		Assert.ThatBool(
+			actual := timeoutRaised AND_THEN _Block.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_FAILING
+				AND_THEN _CatchBranch.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_FAILING
+				AND_THEN _RecoveryStep.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING
+				AND_THEN _RecoveryStep.RunCount = 1,
+			message := "Catch timeout must propagate and cancel Recovery before another work step"
+		).IsTrue();
+
+	WORKFLOW_EXECUTION_TIMEOUT_SCENARIO.COMPOSITE:
+		Assert.ThatBool(
+			actual := timeoutRaised AND_THEN _Block.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_FAILING
+				AND_THEN _TryStep.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING
+				AND_THEN _TryStep.RunCount = 1 AND_THEN _RecoveryStep.RunCount = 0,
+			message := "TryCatch's own timeout must cancel the running Try without entering Catch"
+		).IsTrue();
+END_CASE]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="checkCleanup" Id="{1ab0f404-4f53-4d5d-a74e-25f9f9341ecd}" FolderPath="Service methods\">
+      <Declaration><![CDATA[METHOD PRIVATE checkCleanup
+VAR_INPUT
+	subject : TOF_Workflow.IActivity;
+END_VAR
+VAR
+	caughtMessage : TOF_Core.ERROR_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[caughtMessage := _CatchBranch.CaughtError.TopMessage;
+
+IF _Scenario = WORKFLOW_EXECUTION_TIMEOUT_SCENARIO.TRY_BRANCH THEN
+	Assert.ThatBool(
+		actual := subject.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED
+			AND_THEN _TryStep.FailCount = 2 AND_THEN _RecoveryStep.RunCount = 1
+			AND_THEN TOF_Core.WideStrings.Contains(stringToSearchIn := caughtMessage, stringToFind := "Timed Try step"),
+		message := "Catch must see the Try timeout after cleanup and complete exactly once"
+	).IsTrue();
+
+	RETURN;
+END_IF
+
+Assert.ThatBool(
+	actual := subject.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED AND_THEN subject.FailError.HasError,
+	message := "Timeout must retain failure diagnostics once cleanup stops"
+).IsTrue();
+
+CASE _Scenario OF
+	WORKFLOW_EXECUTION_TIMEOUT_SCENARIO.LEAF:
+		Assert.ThatDInt(actual := _TryStep.FailCount, message := "Leaf must drain failure cleanup").ToBe(expected := 2);
+		subject.RequestReset();
+		subject.Execute();
+		Assert.ThatBool(
+			actual := subject.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY
+				AND_THEN subject.ExecutionTimeout = _LeafLimit AND_THEN NOT subject.FailError.HasError,
+			message := "Reset must preserve the configured limit and clear the failed run"
+		).IsTrue();
+		_TryStep.RequiredRunCalls := 2;
+		subject.RequestStart();
+		subject.RequestSuspend();
+		subject.Execute();
+		Assert.ThatBool(
+			actual := subject.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_SUSPENDED
+				AND_THEN _TryStep.RunCount = 0,
+			message := "Suspension before the first working step must leave that step pending"
+		).IsTrue();
+		subject.RequestStart();
+		_PhaseStartedAt := Tc2_System.F_GetTaskTime();
+		subject.Execute();
+		Assert.ThatBool(
+			actual := subject.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING
+				AND_THEN _TryStep.StartCount = 1 AND_THEN _TryStep.ResumeCount = 0,
+			message := "Resume before any work must start a fresh run"
+		).IsTrue();
+		_Phase := WORKFLOW_EXECUTION_TIMEOUT_TEST_PHASE.VERIFYING_FRESH_BUDGET;
+
+	WORKFLOW_EXECUTION_TIMEOUT_SCENARIO.CATCH_BRANCH:
+		Assert.ThatBool(
+			actual := _RecoveryStep.StopCount = 2 AND_THEN _RecoveryStep.StartCount = 1
+				AND_THEN _CatchBranch.FailError.HasError
+				AND_THEN TOF_Core.WideStrings.Contains(
+					stringToSearchIn := caughtMessage,
+					stringToFind := "Try probe failed during execution"
+				),
+			message := "Catch must stop Recovery, keep the original Try error and record its own timeout"
+		).IsTrue();
+
+	WORKFLOW_EXECUTION_TIMEOUT_SCENARIO.COMPOSITE:
+		Assert.ThatBool(
+			actual := _TryStep.StopCount = 2 AND_THEN _RecoveryStep.RunCount = 0 AND_THEN NOT _CatchBranch.CaughtError.HasError,
+			message := "Composite timeout must finish stopping Try without running its local Catch"
+		).IsTrue();
+END_CASE]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="ClassName" Id="{6e44f819-e142-4020-9643-b172c476faba}">
+      <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
+PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{4fea6b05-2df0-4e94-856f-927979ab1895}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[ClassName REF= _ClassName;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="NamespaceName" Id="{04be9694-df35-40e1-97b9-337cd74017dc}">
+      <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
+PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{891706d4-4a4f-49b2-8d11-432803f5f383}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[NamespaceName REF= CurrentNamespace.Name;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="SelfSize" Id="{487d253a-90ff-4baa-a934-5e4723289a00}">
+      <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
+PROPERTY SelfSize : ULINT]]></Declaration>
+      <Get Name="Get" Id="{ec9e7ac9-6cb0-4ed9-86bd-e2494243378f}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[SelfSize := XSIZEOF(THIS^);]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+  </POU>
+</TcPlcObject>

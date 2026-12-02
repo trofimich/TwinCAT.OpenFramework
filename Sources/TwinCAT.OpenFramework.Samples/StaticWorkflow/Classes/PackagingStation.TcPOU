@@ -1,0 +1,547 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="PackagingStation" Id="{fe7b70a6-a9d5-461a-afbd-c12419b51d8a}" SpecialFunc="None">
+    <Declaration><![CDATA[(*
+SPDX-FileCopyrightText: © 2026 Oleksandr Tiutyk <trofimich@gmail.com>
+SPDX-License-Identifier: MIT
+License: https://opensource.org/license/mit
+*)
+
+(*
+Owns a fixed workflow graph and publishes its results to the Samples visualization.
+The Samples PLC task owns Build, Execute and InhibitCommands. Use a full download for changes that
+relocate the assembled graph because the composites retain links to static nodes.
+*)
+
+{attribute 'no_assign'}
+{attribute 'no_explicit_call' := 'do not call this function block directly'}
+FUNCTION_BLOCK PackagingStation
+VAR_INPUT
+	UnreadableMode : BOOL;
+	// Each HMI click toggles its request. The PLC remembers the last value it consumed.
+	StartOrResumeRequest : BOOL;
+	SuspendRequest : BOOL;
+	CancelRequest : BOOL;
+	ResetRequest : BOOL;
+END_VAR
+VAR_OUTPUT
+	StartAllowed : BOOL;
+	SuspendAllowed : BOOL;
+	CancelAllowed : BOOL;
+	ResetAllowed : BOOL;
+
+	ModeName : STRING := 'Readable barcode';
+	WorkflowStatus : STRING := 'Initializing';
+	WeighingStatus : STRING := 'Ready';
+	ScannerStatus : STRING := 'Ready';
+	WeighingRunning : BOOL;
+	ScannerRunning : BOOL;
+	PrintingRunning : BOOL;
+	DivertingRunning : BOOL;
+	// Pixel offsets from the infeed on the station schematic.
+	BoxOffsetX : INT;
+	BoxOffsetY : INT;
+	WeightText : STRING := '-';
+	BarcodeResult : STRING := '-';
+	BoxResult : STRING := '-';
+	BoxDetails : STRING := '-';
+	LabelPrinted : BOOL;
+	BoxRejected : BOOL;
+	Diagnostic : STRING(255);
+END_VAR
+VAR_STAT
+	{attribute 'hide'}
+	_ClassName : STRING := __POUNAME();
+END_VAR
+VAR CONSTANT
+	_SelectedBarcodeName : STRING := 'SelectedBarcode';
+	_ScannedBarcodeName : STRING := 'ScannedBarcode';
+	_BoxResultName : STRING := 'BoxResult';
+	_ReadableBarcode : STRING := 'PKG-4026';
+	_UnreadableBarcode : STRING := 'Unreadable barcode';
+
+	// Pixel offsets from the carton origin to the stations in StaticWorkflow.TcVIS.
+	_InfeedOffsetX : INT := 0;
+	_InfeedOffsetY : INT := 0;
+	_ScaleOffsetX : INT := 210;
+	_JunctionOffsetX : INT := 310;
+	_PrinterOffsetX : INT := 410;
+	_ExitOffsetX : INT := 620;
+	_PrintOffsetY : INT := -52;
+	_RejectOffsetY : INT := 52;
+	// Fractions of the routing interval at the junction, branch lane and printer.
+	_JunctionArrival : LREAL := 0.22;
+	_LaneArrival : LREAL := 0.40;
+	_PrinterArrival : LREAL := 0.55;
+	_PrinterDeparture : LREAL := 0.75;
+END_VAR
+VAR
+	_Workflow : TOF_Workflow.Workflow;
+	_Root : TOF_Workflow.SequenceActivity(workflow := _Workflow);
+	_Feed : TOF_Workflow.DelayActivity(workflow := 0);
+	_Acquire : TOF_Workflow.ParallelActivity(workflow := 0);
+	_Weigh : WeighBoxActivity(workflow := 0);
+	_Scan : TOF_Workflow.SequenceActivity(workflow := 0);
+	_ScanDelay : TOF_Workflow.DelayActivity(workflow := 0);
+	_PublishBarcode : TOF_Workflow.AssignVariableActivity(workflow := 0);
+	_Decide : TOF_Workflow.IfElseActivity(workflow := 0);
+	_HasReadableBarcode : TOF_Workflow.VariableEqualsValueCondition(workflow := 0);
+	_PrintRoute : TOF_Workflow.SequenceActivity(workflow := 0);
+	_PrintDelay : TOF_Workflow.DelayActivity(workflow := 0);
+	_RejectRoute : TOF_Workflow.SequenceActivity(workflow := 0);
+	_DivertDelay : TOF_Workflow.DelayActivity(workflow := 0);
+	_Print : TOF_Workflow.AssignVariableActivity(workflow := 0);
+	_Reject : TOF_Workflow.AssignVariableActivity(workflow := 0);
+
+	_BoxMotionTimer : Tc2_Standard.TON;
+	_BoxMotionElapsed : TIME;
+
+	_BuildAttempted : BOOL;
+	_Built : BOOL;
+	_BuildError : TOF_Core.ERROR;
+END_VAR]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[]]></ST>
+    </Implementation>
+    <Property Name="BarcodeModeIndex" Id="{cf485464-4da9-4821-ab55-410a495c4607}">
+      <Declaration><![CDATA[(* The HMI selector uses index 0 for readable and index 1 for unreadable.
+Writes outside these indices leave the next box mode unchanged. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY BarcodeModeIndex : INT]]></Declaration>
+      <Get Name="Get" Id="{492889de-7bb1-43c5-ab5f-87fd5bb5c733}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[BarcodeModeIndex := TO_INT(UnreadableMode);]]></ST>
+        </Implementation>
+      </Get>
+      <Set Name="Set" Id="{77e82508-3601-4b54-a62b-26804fbfe518}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[CASE BarcodeModeIndex OF
+	0:
+		UnreadableMode := FALSE;
+	1:
+		UnreadableMode := TRUE;
+END_CASE]]></ST>
+        </Implementation>
+      </Set>
+    </Property>
+    <Folder Name="Service methods" Id="{9c7bc35c-438d-45e7-9f38-5f775c2932f3}" />
+    <Method Name="Build" Id="{b8a997c8-a4f1-4ad6-9204-eb4dd5cf699e}">
+      <Declaration><![CDATA[(* Builds once from the PLC task. Root publication and success follow all configuration. *)
+METHOD Build
+VAR
+	emptyValue : STRING;
+	readableBarcode : STRING;
+	printed : STRING := 'Label printed';
+	rejected : STRING := 'Rejected';
+	exceptionCode : __SYSTEM.ExceptionCode;
+	exception : TOF_Core.IException;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _BuildAttempted THEN
+	RETURN;
+END_IF
+
+_BuildAttempted := TRUE;
+
+__TRY
+	_Workflow.Name := "Packaging Station";
+	_Root.Name := "Package box";
+	_Feed.Name := "Feed box";
+	_Acquire.Name := "Weigh and scan";
+	_Weigh.Name := "Weighing";
+	_Scan.Name := "Barcode scan";
+	_ScanDelay.Name := "Wait for scanner";
+	_PublishBarcode.Name := "Publish barcode result";
+	_Decide.Name := "Select box outcome";
+	_PrintRoute.Name := "Label and release";
+	_PrintDelay.Name := "Print label";
+	_Print.Name := "Publish printed label";
+	_RejectRoute.Name := "Divert unreadable box";
+	_DivertDelay.Name := "Operate diverter";
+	_Reject.Name := "Reject unreadable box";
+
+	_Workflow.CreateLocalVariable(name := _SelectedBarcodeName, initialValue := emptyValue);
+	_Workflow.CreateLocalVariable(name := _ScannedBarcodeName, initialValue := emptyValue);
+	_Workflow.CreateLocalVariable(name := _BoxResultName, initialValue := emptyValue);
+
+	_Feed.Interval := T#2S;
+	_PrintDelay.Interval := T#2S;
+	_DivertDelay.Interval := T#2S;
+	_ScanDelay.Interval := T#8S;
+	_PublishBarcode.ConfigureFromVariable(
+		targetVariableName := _ScannedBarcodeName,
+		sourceVariableName := _SelectedBarcodeName
+	);
+	_Scan.AddChildActivity(activity := _ScanDelay);
+	_Scan.AddChildActivity(activity := _PublishBarcode);
+
+	_Acquire.JoinMode := TOF_Workflow.PARALLEL_JOIN_MODE.WAIT_ALL;
+	_Acquire.AddChildActivity(activity := _Weigh);
+	_Acquire.AddChildActivity(activity := _Scan);
+
+	readableBarcode := _ReadableBarcode;
+	_HasReadableBarcode.Configure(monitoredVariableName := _ScannedBarcodeName, referenceValue := readableBarcode);
+	_Print.ConfigureFromValue(targetVariableName := _BoxResultName, value := printed);
+	_Reject.ConfigureFromValue(targetVariableName := _BoxResultName, value := rejected);
+	_PrintRoute.AddChildActivity(activity := _PrintDelay);
+	_PrintRoute.AddChildActivity(activity := _Print);
+	_RejectRoute.AddChildActivity(activity := _DivertDelay);
+	_RejectRoute.AddChildActivity(activity := _Reject);
+	_Decide.Configure(condition := _HasReadableBarcode, trueActivity := _PrintRoute, falseActivity := _RejectRoute);
+
+	_Root.AddChildActivity(activity := _Feed);
+	_Root.AddChildActivity(activity := _Acquire);
+	_Root.AddChildActivity(activity := _Decide);
+	_Workflow.SetRootActivity(rootActivity := _Root);
+	_Built := TRUE;
+__CATCH(exceptionCode)
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
+	exception := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := CurrentNamespace.Name,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	exception.ToError(targetError := _BuildError, severity := TOF_Core.ERROR_SEVERITY.ERROR);
+	Diagnostic := TO_STRING(_BuildError.TopMessage);
+	WorkflowStatus := 'Build failed';
+__ENDTRY]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="Execute" Id="{86f679be-e936-40ff-87bb-13cf3dfccad7}">
+      <Declaration><![CDATA[(* Consumes at most one command before advancing the workflow and publishing observations. *)
+METHOD Execute
+VAR_INPUT
+	isOperational : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[ModeName := SEL(UnreadableMode, 'Readable barcode', 'Unreadable barcode');
+processCommands(isOperational := isOperational, discardRequests := FALSE);
+
+IF _Built THEN
+	_Workflow.Execute();
+	publishStatus(isOperational := isOperational);
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="FB_reinit" Id="{fe427f7d-013e-4a54-893c-ca4785e8a324}">
+      <Declaration><![CDATA[(* Withhold a copied graph until a full download can rebuild its static links. *)
+METHOD FB_reinit : BOOL]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _Built THEN
+	_Built := FALSE;
+	StartAllowed := FALSE;
+	SuspendAllowed := FALSE;
+	CancelAllowed := FALSE;
+	ResetAllowed := FALSE;
+	WeighingRunning := FALSE;
+	ScannerRunning := FALSE;
+	PrintingRunning := FALSE;
+	DivertingRunning := FALSE;
+	WorkflowStatus := 'Download required';
+	Diagnostic := 'Full download required after Online Change';
+END_IF
+
+FB_reinit := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="formatState" Id="{99d0082c-0e41-45ec-8377-7cca271c1b0d}" FolderPath="Service methods\">
+      <Declaration><![CDATA[METHOD PRIVATE formatState : STRING
+VAR_INPUT
+	state : TOF_Workflow.WORKFLOW_ELEMENT_STATE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[CASE state OF
+	TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY:
+		formatState := 'Ready';
+	TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING:
+		formatState := 'Running';
+	TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_SUSPENDING:
+		formatState := 'Suspending';
+	TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_SUSPENDED:
+		formatState := 'Suspended';
+	TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING:
+		formatState := 'Cancelling';
+	TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_CANCELLED:
+		formatState := 'Cancelled';
+	TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RESETTING:
+		formatState := 'Resetting';
+	TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED:
+		formatState := 'Completed';
+	TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_HALTED:
+		formatState := 'Halted';
+	TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_FAILING:
+		formatState := 'Failing';
+	TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED:
+		formatState := 'Failed';
+END_CASE]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="InhibitCommands" Id="{a34b4a6c-8cf8-4db9-a176-2b9bb5485ffc}">
+      <Declaration><![CDATA[(* Discards pending requests and blocks lifecycle buttons until the next Execute. *)
+METHOD InhibitCommands]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[processCommands(isOperational := FALSE, discardRequests := TRUE);
+StartAllowed := FALSE;
+SuspendAllowed := FALSE;
+CancelAllowed := FALSE;
+ResetAllowed := FALSE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="processCommands" Id="{302a7fb4-f207-4979-8a1b-4462b851cc8d}" FolderPath="Service methods\">
+      <Declaration><![CDATA[METHOD PRIVATE processCommands
+VAR_INPUT
+	isOperational : BOOL;
+	discardRequests : BOOL;
+END_VAR
+VAR
+	freshStart : BOOL;
+	selectedBarcode : STRING;
+	selectedValue : TOF_Core.GENERIC_VALUE;
+
+	cancelToggle : BOOL;
+	suspendToggle : BOOL;
+	resetToggle : BOOL;
+	startToggle : BOOL;
+	cancelRequested : BOOL;
+	suspendRequested : BOOL;
+	resetRequested : BOOL;
+	startRequested : BOOL;
+END_VAR
+VAR_INST
+	lastCancelToggle : BOOL;
+	lastSuspendToggle : BOOL;
+	lastResetToggle : BOOL;
+	lastStartToggle : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[cancelToggle := CancelRequest;
+suspendToggle := SuspendRequest;
+resetToggle := ResetRequest;
+startToggle := StartOrResumeRequest;
+
+cancelRequested := cancelToggle <> lastCancelToggle;
+suspendRequested := suspendToggle <> lastSuspendToggle;
+resetRequested := resetToggle <> lastResetToggle;
+startRequested := startToggle <> lastStartToggle;
+
+lastCancelToggle := cancelToggle;
+lastSuspendToggle := suspendToggle;
+lastResetToggle := resetToggle;
+lastStartToggle := startToggle;
+
+IF discardRequests OR_ELSE NOT _Built THEN
+	RETURN;
+END_IF
+
+IF (cancelRequested OR NOT isOperational) AND_THEN _Workflow.CancellingAllowed THEN
+	_Workflow.RequestCancel(reason := "Station cancelled");
+ELSIF NOT isOperational THEN
+	RETURN;
+ELSIF suspendRequested AND_THEN _Workflow.SuspendingAllowed THEN
+	_Workflow.RequestSuspend();
+ELSIF resetRequested AND_THEN _Workflow.ResettingAllowed THEN
+	_Workflow.RequestReset();
+ELSIF startRequested AND_THEN _Workflow.StartingAllowed THEN
+	freshStart := _Workflow.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY;
+
+	IF _Workflow.RequestStart() AND_THEN freshStart THEN
+		selectedBarcode := SEL(UnreadableMode, _ReadableBarcode, _UnreadableBarcode);
+		selectedValue := _Workflow.GetOwnedVariableElement(name := _SelectedBarcodeName, index := 0);
+		selectedValue.ChangeValueByAny(value := selectedBarcode);
+	END_IF
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="publishStatus" Id="{d3106a9d-2413-427f-a590-3032e7f6421d}" FolderPath="Service methods\">
+      <Declaration><![CDATA[METHOD PRIVATE publishStatus
+VAR_INPUT
+	isOperational : BOOL;
+END_VAR
+VAR
+	workflowState : TOF_Workflow.WORKFLOW_ELEMENT_STATE;
+	weighingState : TOF_Workflow.WORKFLOW_ELEMENT_STATE;
+	scannerState : TOF_Workflow.WORKFLOW_ELEMENT_STATE;
+	resultValue : TOF_Core.GENERIC_VALUE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[workflowState := _Workflow.State;
+weighingState := _Weigh.State;
+scannerState := _Scan.State;
+WeighingStatus := formatState(state := weighingState);
+ScannerStatus := formatState(state := scannerState);
+WeighingRunning := weighingState = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING;
+ScannerRunning := scannerState = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING;
+
+StartAllowed := isOperational AND_THEN _Workflow.StartingAllowed;
+SuspendAllowed := isOperational AND_THEN _Workflow.SuspendingAllowed;
+CancelAllowed := isOperational AND_THEN _Workflow.CancellingAllowed;
+ResetAllowed := isOperational AND_THEN _Workflow.ResettingAllowed;
+
+IF workflowState = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY THEN
+	WeightText := '-';
+	BarcodeResult := '-';
+	BoxResult := '-';
+	BoxDetails := '-';
+END_IF
+
+IF weighingState = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED THEN
+	WeightText := TOF_Core.Strings.Concat255(TO_STRING(_Weigh.WeightGrams), ' g');
+END_IF
+
+IF scannerState = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED THEN
+	resultValue := _Workflow.GetOwnedVariableElement(name := _ScannedBarcodeName, index := 0);
+	BarcodeResult := resultValue.AsString255();
+END_IF
+
+LabelPrinted := _Print.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED;
+BoxRejected := _Reject.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED;
+
+PrintingRunning := _PrintDelay.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING;
+DivertingRunning := _DivertDelay.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING;
+
+publishBoxPosition(workflowState := workflowState);
+
+IF LabelPrinted OR BoxRejected THEN
+	resultValue := _Workflow.GetOwnedVariableElement(name := _BoxResultName, index := 0);
+	BoxResult := resultValue.AsString255();
+
+	IF LabelPrinted THEN
+		BoxDetails := TOF_Core.Strings.Concat255(BarcodeResult, ' / ', WeightText);
+	ELSIF BoxRejected THEN
+		BoxDetails := BarcodeResult;
+	END_IF
+END_IF
+
+Diagnostic := TO_STRING(_Workflow.FailError.TopMessage);
+WorkflowStatus := formatState(state := workflowState);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="measureBoxMotion" Id="{7b5ec2f5-39fb-4b9e-826e-d91901af1cbd}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Advances the animation clock while a timed motion step is running. *)
+METHOD PRIVATE measureBoxMotion : LREAL
+VAR_INPUT
+	interval : TIME;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _BoxMotionElapsed >= interval THEN
+	measureBoxMotion := 1.0;
+	RETURN;
+END_IF
+
+_BoxMotionTimer(IN := TRUE, PT := interval - _BoxMotionElapsed);
+measureBoxMotion := TO_LREAL(TO_UDINT(_BoxMotionElapsed + _BoxMotionTimer.ET))
+	/ TO_LREAL(TO_UDINT(interval));]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="pauseBoxMotion" Id="{dd44fa50-4473-4f82-a2aa-afdb41d0ce99}" FolderPath="Service methods\">
+      <Declaration><![CDATA[METHOD PRIVATE pauseBoxMotion]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _BoxMotionTimer.IN THEN
+	_BoxMotionElapsed := _BoxMotionElapsed + _BoxMotionTimer.ET;
+	_BoxMotionTimer(IN := FALSE);
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="publishBoxPosition" Id="{57a31028-5e8a-4643-93fd-dc99d662d795}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Uses the active step interval. Workflow owns step completion. *)
+METHOD PRIVATE publishBoxPosition
+VAR_INPUT
+	workflowState : TOF_Workflow.WORKFLOW_ELEMENT_STATE;
+END_VAR
+VAR
+	progress : LREAL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF workflowState = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING THEN
+	IF _Feed.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING THEN
+		progress := measureBoxMotion(interval := _Feed.Interval);
+		BoxOffsetX := TO_INT(_ScaleOffsetX * progress);
+		RETURN;
+	END_IF
+
+	IF PrintingRunning OR DivertingRunning THEN
+		IF DivertingRunning THEN
+			progress := measureBoxMotion(interval := _DivertDelay.Interval);
+		ELSE
+			progress := measureBoxMotion(interval := _PrintDelay.Interval);
+		END_IF
+
+		publishRoutingPosition(progress := progress);
+		RETURN;
+	END_IF
+END_IF
+
+pauseBoxMotion();
+
+// Between moves, snap to the exact station when its travel step completes.
+// A paused or cancelled step keeps the last published coordinates.
+IF workflowState = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY THEN
+	_BoxMotionElapsed := TOF_Core.Times.MIN_VALUE;
+	BoxOffsetX := _InfeedOffsetX;
+	BoxOffsetY := _InfeedOffsetY;
+ELSIF _PrintDelay.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED THEN
+	_BoxMotionElapsed := TOF_Core.Times.MIN_VALUE;
+	BoxOffsetX := _ExitOffsetX;
+	BoxOffsetY := _PrintOffsetY;
+ELSIF _DivertDelay.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED THEN
+	_BoxMotionElapsed := TOF_Core.Times.MIN_VALUE;
+	BoxOffsetX := _ExitOffsetX;
+	BoxOffsetY := _RejectOffsetY;
+ELSIF _Feed.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED
+	AND_THEN (_Acquire.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY
+		OR _Acquire.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING)
+THEN
+	_BoxMotionElapsed := TOF_Core.Times.MIN_VALUE;
+	BoxOffsetX := _ScaleOffsetX;
+	BoxOffsetY := _InfeedOffsetY;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="publishRoutingPosition" Id="{42b38052-af98-4a46-9e97-66092b4d8117}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Reach the junction on the infeed, change lanes, then travel to the selected exit. *)
+METHOD PRIVATE publishRoutingPosition
+VAR_INPUT
+	progress : LREAL;
+END_VAR
+VAR
+	laneOffsetY : INT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF progress < _JunctionArrival THEN
+	BoxOffsetX := _ScaleOffsetX
+		+ TO_INT((_JunctionOffsetX - _ScaleOffsetX) * progress / _JunctionArrival);
+	BoxOffsetY := _InfeedOffsetY;
+	RETURN;
+END_IF
+
+laneOffsetY := SEL(DivertingRunning, _PrintOffsetY, _RejectOffsetY);
+
+IF progress < _LaneArrival THEN
+	BoxOffsetX := _JunctionOffsetX;
+	BoxOffsetY := _InfeedOffsetY
+		+ TO_INT((laneOffsetY - _InfeedOffsetY) * (progress - _JunctionArrival) / (_LaneArrival - _JunctionArrival));
+	RETURN;
+END_IF
+
+BoxOffsetY := laneOffsetY;
+
+IF DivertingRunning THEN
+	BoxOffsetX := _JunctionOffsetX
+		+ TO_INT((_ExitOffsetX - _JunctionOffsetX) * (progress - _LaneArrival) / (1.0 - _LaneArrival));
+ELSIF progress < _PrinterArrival THEN
+	BoxOffsetX := _JunctionOffsetX
+		+ TO_INT((_PrinterOffsetX - _JunctionOffsetX) * (progress - _LaneArrival) / (_PrinterArrival - _LaneArrival));
+ELSIF progress < _PrinterDeparture THEN
+	BoxOffsetX := _PrinterOffsetX;
+ELSE
+	BoxOffsetX := _PrinterOffsetX
+		+ TO_INT((_ExitOffsetX - _PrinterOffsetX) * (progress - _PrinterDeparture) / (1.0 - _PrinterDeparture));
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+  </POU>
+</TcPlcObject>

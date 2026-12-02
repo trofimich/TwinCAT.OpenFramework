@@ -40,6 +40,10 @@
   before mutating state (rollback of callback exceptions is not implied).
 - Give each component one responsibility, encapsulate state, and pass dependencies explicitly without forcing callers
   to traverse nested objects.
+- When consumers receive a base interface and need to recognize a distinct FB role, pair the FB with a role-specific
+  interface. Extend the appropriate base interface and declare `IMPLEMENTS` on the FB that fulfills the role.
+  A marker interface with only inherited members is sufficient when callers only need to recognize the role.
+  For example, `IBreakActivity` and `IContinueActivity` both extend `IActivity`.
 - Expose externally needed values (including for ADS clients) through the public API. Use properties when an FB
   implements any interface (even if used only with `__QUERYINTERFACE`), and `VAR_OUTPUT` only for direct outputs on FBs
   without interfaces.

@@ -38,8 +38,9 @@ VAR
 	_Branch : OomBranchProbe(name := "IsolatedOomBranch");
 	_InputLeaf : OomInputLeafProbe(name := "IsolatedOomInput", parent := _Root);
 	_OutputLeaf : OomOutputLeafProbe(name := "IsolatedOomOutput", parent := _Root);
-	_Workflow : TOF_Workflow.Workflow;
+	_Workflow : WorkflowContractWorkflow;
 	_TryStep : OomTryStepActivity(workflow := _Workflow);
+	_TryCondition : TOF_Workflow.TrueCondition(workflow := _Workflow);
 	_FailedFileLogger : TOF_Loggers.SimpleTextFileLogger(
 		directoryPath := '',
 		logFilePrefix := 'OomProbe',
@@ -58,6 +59,15 @@ VAR
 	_ParallelOomBranch : WorkflowRequestProbe(workflow := _ParallelOomWorkflow);
 	_ParallelOomPeer : WorkflowRequestProbe(workflow := _ParallelOomWorkflow);
 	_ParallelFailingBranch : WorkflowRequestProbe(workflow := _ParallelOomWorkflow);
+	_ParallelStopOomArmed : BOOL;
+	_LoopControlWorkflow : TOF_Workflow.Workflow;
+	_LoopControlRoot : TOF_Workflow.SequenceActivity(workflow := _LoopControlWorkflow);
+	_LoopControlTryCatch : TOF_Workflow.TryCatchActivity(workflow := _LoopControlWorkflow);
+	_LoopControlCatch : WorkflowLoopCatchProbe(workflow := _LoopControlWorkflow);
+	_LoopControlWhile : TOF_Workflow.WhileActivity(workflow := _LoopControlWorkflow);
+	_LoopControlCondition : WorkflowLoopConditionProbe(workflow := _LoopControlWorkflow);
+	_LoopControlContinue : TOF_Workflow.ContinueActivity(workflow := _LoopControlWorkflow);
+	_LoopControlAfter : WorkflowContractActivity(workflow := _LoopControlWorkflow);
 	_RunnerFaultRoot : AutomationRunnerFaultRoot(name := "RunnerOomFaultRoot");
 	_RunnerNextRoot : MockLeafAutomationComponent(name := "RunnerOomNextRoot", parent := _Root);
 	_RunnerRoots : ARRAY [0..1] OF TOF_Automation.IAutomationComponent := [_RunnerFaultRoot, _RunnerNextRoot];
@@ -68,6 +78,7 @@ END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
     </Implementation>
+    <Folder Name="Service methods" Id="{97f7c757-317d-4979-9709-808828580345}" />
     <Method Name="Execute" Id="{470b01fb-90cc-47e3-9744-3c68db68540c}">
       <Declaration><![CDATA[(* Runs the selected isolated terminal-OOM scenario once and enforces the task boundary. *)
 METHOD Execute
@@ -96,6 +107,12 @@ CASE Scenario OF
 	ISOLATED_OOM_TEST_SCENARIO.WORKFLOW_EXECUTE_LATCHED_TRY_FALSE_OOM:
 		runWorkflowExecuteLatchedTryFalseOom();
 
+	ISOLATED_OOM_TEST_SCENARIO.WORKFLOW_EXECUTE_PRELATCHED_OOM,
+	ISOLATED_OOM_TEST_SCENARIO.WORKFLOW_BEFORE_EXECUTE_CONTAINED_OOM,
+	ISOLATED_OOM_TEST_SCENARIO.WORKFLOW_RESET_STEP_CONTAINED_OOM,
+	ISOLATED_OOM_TEST_SCENARIO.WORKFLOW_START_ADMISSION_CONTAINED_OOM:
+		runWorkflowBoundaryOom();
+
 	ISOLATED_OOM_TEST_SCENARIO.FILE_LOGGER_REQUEST_RESET_OOM:
 		runFileLoggerRequestResetOom();
 
@@ -110,6 +127,12 @@ CASE Scenario OF
 
 	ISOLATED_OOM_TEST_SCENARIO.PARALLEL_FAILURE_CANCEL_OOM:
 		runParallelFailureCancelOom();
+
+	ISOLATED_OOM_TEST_SCENARIO.PARALLEL_FAILURE_STOP_STEP_OOM:
+		runParallelFailureStopStepOom();
+
+	ISOLATED_OOM_TEST_SCENARIO.LOOP_CONTROL_LATCHED_OOM:
+		runLoopControlLatchedOom();
 
 	ISOLATED_OOM_TEST_SCENARIO.RUNNER_PRELATCHED_OOM,
 	ISOLATED_OOM_TEST_SCENARIO.RUNNER_LOGGER_CONTAINED_OOM,
@@ -323,9 +346,17 @@ Completed := TRUE;]]></ST>
       <Declaration><![CDATA[METHOD PRIVATE runWorkflowExecuteLatchedTryFalseOom
 VAR
 	exceptionCode : __SYSTEM.ExceptionCode;
+	initialLimit : DINT := 10;
+	variable : TOF_Core.GENERIC_VALUE;
+	resolvedBeforeOom : BOOL;
+	resolvedAfterOom : BOOL;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[_Workflow.SetRootActivity(rootActivity := _TryStep);
+        <ST><![CDATA[_TryStep.CreateLocalVariable(name := 'Limit', initialValue := initialLimit);
+_TryCondition.ParentActivity := _TryStep;
+_Workflow.SetRootActivity(rootActivity := _TryStep);
+resolvedBeforeOom := _TryCondition.TryGetVariable(name := 'Limit', variable => variable)
+	AND_THEN variable.AsDInt() = 10;
 _Workflow.RequestStart();
 _Workflow.Execute();
 _TryStep.InjectLatchedTryFalse := TRUE;
@@ -338,16 +369,120 @@ __ENDTRY
 
 PolicyCalls := 0;
 SubsequentPhaseCalls := TO_INT(_TryStep.RunningCount);
-CycleEndCalls := 0;
+CycleEndCalls := TO_INT(_Workflow.afterCount);
+resolvedAfterOom := _TryCondition.TryGetVariable(name := 'Limit', variable => variable);
 LatchSet := TOF_Core.DynamicMemoryManager.HasAllocationFailed;
 
 Passed := EscapedOom
 	AND_THEN LatchSet
+	AND_THEN resolvedBeforeOom
+	AND_THEN NOT resolvedAfterOom
 	AND_THEN NOT _TryStep.TryResult
-	AND_THEN _TryStep.RunningCount = 2;
+	AND_THEN _TryStep.RunningCount = 2
+	AND_THEN _Workflow.BeforeCount = 2
+	AND_THEN _Workflow.afterCount = 1;
 
 IF NOT Passed THEN
-	Diagnostic := 'Workflow.Execute must propagate latched OOM after Try* returns FALSE without throwing';
+	Diagnostic := 'Workflow must propagate OOM before the after-hook, and lookup must fail while it is latched';
+END_IF
+
+Completed := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="runWorkflowBoundaryOom" Id="{1396b4c6-f24c-40ee-b880-d62f8127aefa}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Observes which callbacks and reset side effects run before terminal OOM escapes Workflow. *)
+METHOD PRIVATE runWorkflowBoundaryOom
+VAR
+	initialValue : DINT := 7;
+	changedValue : DINT := 41;
+	variable : TOF_Core.GENERIC_VALUE;
+	liveStorage : POINTER TO DINT;
+	exceptionCode : __SYSTEM.ExceptionCode;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Workflow.LogLifecycleRequestsAndTransitions := FALSE;
+_Workflow.CreateLocalVariable(name := 'Count', initialValue := initialValue);
+_Workflow.SetRootActivity(rootActivity := _TryStep);
+
+IF NOT _Workflow.TryGetVariable(name := 'Count', variable => variable) THEN
+	Diagnostic := 'Workflow OOM probe could not observe its live declaration';
+	Completed := TRUE;
+	RETURN;
+END_IF
+
+liveStorage := variable.Address;
+variable.ChangeValueByAny(value := changedValue);
+
+IF Scenario <> ISOLATED_OOM_TEST_SCENARIO.WORKFLOW_START_ADMISSION_CONTAINED_OOM
+	AND_THEN NOT _Workflow.RequestStart()
+THEN
+	Diagnostic := 'Workflow OOM probe could not start its root';
+	Completed := TRUE;
+	RETURN;
+END_IF
+
+CASE Scenario OF
+	ISOLATED_OOM_TEST_SCENARIO.WORKFLOW_EXECUTE_PRELATCHED_OOM:
+		__TRY
+			TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
+		__CATCH
+			// Start Execute with an already latched failure.
+		__ENDTRY
+
+	ISOLATED_OOM_TEST_SCENARIO.WORKFLOW_BEFORE_EXECUTE_CONTAINED_OOM:
+		_Workflow.InjectBeforeExecuteOom := TRUE;
+
+	ISOLATED_OOM_TEST_SCENARIO.WORKFLOW_RESET_STEP_CONTAINED_OOM:
+		_Workflow.Execute();
+		_Workflow.Execute();
+
+		IF NOT _Workflow.RequestReset() THEN
+			Diagnostic := 'Workflow OOM probe could not enter cyclic reset';
+			Completed := TRUE;
+			RETURN;
+		END_IF
+
+		_TryStep.InjectLatchedTryFalse := TRUE;
+
+	ISOLATED_OOM_TEST_SCENARIO.WORKFLOW_START_ADMISSION_CONTAINED_OOM:
+		_Workflow.InjectStartAdmissionOom := TRUE;
+END_CASE
+
+__TRY
+	IF Scenario = ISOLATED_OOM_TEST_SCENARIO.WORKFLOW_START_ADMISSION_CONTAINED_OOM THEN
+		_Workflow.RequestStart();
+	ELSE
+		_Workflow.Execute();
+	END_IF
+__CATCH(exceptionCode)
+	EscapedOom := exceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY;
+__ENDTRY
+
+LatchSet := TOF_Core.DynamicMemoryManager.HasAllocationFailed;
+PolicyCalls := TO_INT(_Workflow.RequestHookCount);
+SubsequentPhaseCalls := TO_INT(_TryStep.RunningCount);
+CycleEndCalls := TO_INT(_Workflow.afterCount);
+
+IF EscapedOom AND_THEN LatchSet AND_THEN liveStorage^ = changedValue THEN
+	CASE Scenario OF
+		ISOLATED_OOM_TEST_SCENARIO.WORKFLOW_EXECUTE_PRELATCHED_OOM:
+			Passed := _Workflow.BeforeCount = 0 AND_THEN SubsequentPhaseCalls = 0 AND_THEN CycleEndCalls = 0;
+
+		ISOLATED_OOM_TEST_SCENARIO.WORKFLOW_BEFORE_EXECUTE_CONTAINED_OOM:
+			Passed := _Workflow.BeforeCount = 1 AND_THEN SubsequentPhaseCalls = 0 AND_THEN CycleEndCalls = 0;
+
+		ISOLATED_OOM_TEST_SCENARIO.WORKFLOW_RESET_STEP_CONTAINED_OOM:
+			Passed := _Workflow.BeforeCount = 3 AND_THEN SubsequentPhaseCalls = 2 AND_THEN CycleEndCalls = 2
+				AND_THEN _TryStep.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY;
+
+		ISOLATED_OOM_TEST_SCENARIO.WORKFLOW_START_ADMISSION_CONTAINED_OOM:
+			Passed := PolicyCalls = 1 AND_THEN _Workflow.BeforeCount = 0 AND_THEN CycleEndCalls = 0
+				AND_THEN _TryStep.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY;
+	END_CASE
+END_IF
+
+IF NOT Passed THEN
+	Diagnostic := TOF_Core.Strings.Concat255('Workflow advanced past OOM at ', TO_STRING(Scenario));
 END_IF
 
 Completed := TRUE;]]></ST>
@@ -413,7 +548,7 @@ LatchSet := TOF_Core.DynamicMemoryManager.HasAllocationFailed;
 Passed := EscapedOom
 	AND_THEN LatchSet
 	AND_THEN _CatchOomProbe.RunCount = 0
-	AND_THEN NOT _CatchOomWrapper.Error.HasError;
+	AND_THEN NOT _CatchOomWrapper.CaughtError.HasError;
 
 IF NOT Passed THEN
 	Diagnostic := 'TryCatchActivity RUNNING_TRY must propagate terminal OOM without starting Catch';
@@ -453,7 +588,7 @@ Passed := EscapedOom
 	AND_THEN LatchSet
 	AND_THEN _TryOomProbe.FailCount = 2
 	AND_THEN _CatchOomProbe.RunCount = 0
-	AND_THEN NOT _CatchOomWrapper.Error.HasError;
+	AND_THEN NOT _CatchOomWrapper.CaughtError.HasError;
 
 IF NOT Passed THEN
 	Diagnostic := 'TryCatchActivity ABORTING_TRY must propagate terminal OOM without masking or Catch';
@@ -490,7 +625,7 @@ LatchSet := TOF_Core.DynamicMemoryManager.HasAllocationFailed;
 Passed := EscapedOom
 	AND_THEN LatchSet
 	AND_THEN _CatchOomProbe.RunCount = 1
-	AND_THEN _CatchOomWrapper.Error.HasError;
+	AND_THEN _CatchOomWrapper.CaughtError.HasError;
 
 IF NOT Passed THEN
 	Diagnostic := 'TryCatchActivity RUNNING_CATCH must propagate terminal OOM cleanly';
@@ -499,7 +634,27 @@ END_IF
 Completed := TRUE;]]></ST>
       </Implementation>
     </Method>
-    <Method Name="runParallelFailureCancelOom" Id="{077efdbc-27d5-4e49-8752-f0ec0d6be1e3}">
+    <Method Name="attachParallelOomProbes" Id="{a7335852-1c93-41ae-9888-5af6fdea12a4}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Configures ordinary request acceptance before either isolated cancellation scenario. *)
+METHOD PRIVATE attachParallelOomProbes]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_ParallelOomBranch.ConfigureResponse(
+	state := TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY,
+	accept := TRUE,
+	resetSteps := 0,
+	reportFailure := FALSE
+);
+_ParallelOomPeer.ConfigureResponse(
+	state := TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY,
+	accept := TRUE,
+	resetSteps := 0,
+	reportFailure := FALSE
+);
+_ParallelOom.AddChildActivity(activity := _ParallelOomBranch);
+_ParallelOom.AddChildActivity(activity := _ParallelOomPeer);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="runParallelFailureCancelOom" Id="{077efdbc-27d5-4e49-8752-f0ec0d6be1e3}" FolderPath="Service methods\">
       <Declaration><![CDATA[METHOD PRIVATE runParallelFailureCancelOom
 VAR
 	exceptionCode : __SYSTEM.ExceptionCode;
@@ -511,9 +666,8 @@ END_VAR]]></Declaration>
 	resetSteps := 0,
 	reportFailure := TRUE
 );
+attachParallelOomProbes();
 _ParallelOomBranch.InjectCancelAllocationFailure();
-_ParallelOom.AddChildActivity(activity := _ParallelOomBranch);
-_ParallelOom.AddChildActivity(activity := _ParallelOomPeer);
 _ParallelOom.AddChildActivity(activity := _ParallelFailingBranch);
 _ParallelOomWorkflow.SetRootActivity(rootActivity := _ParallelOom);
 _ParallelOomWorkflow.RequestStart();
@@ -535,6 +689,60 @@ Passed := EscapedOom AND_THEN LatchSet
 
 IF NOT Passed THEN
 	Diagnostic := 'Parallel failure cleanup must propagate terminal OOM before invoking the next sibling';
+END_IF
+
+Completed := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="runParallelFailureStopStepOom" Id="{fc3e39e4-19a5-4bc8-8df0-e72a565ca61a}" FolderPath="Service methods">
+      <Declaration><![CDATA[(* Verifies that OOM in a stop step aborts failure cleanup before visiting the next sibling. *)
+METHOD PRIVATE runParallelFailureStopStepOom
+VAR
+	exceptionCode : __SYSTEM.ExceptionCode;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF NOT _ParallelStopOomArmed THEN
+	_ParallelFailingBranch.ConfigureResponse(
+		state := TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY,
+		accept := TRUE,
+		resetSteps := 0,
+		reportFailure := TRUE
+	);
+	attachParallelOomProbes();
+	_ParallelOom.AddChildActivity(activity := _ParallelFailingBranch);
+	_ParallelOomWorkflow.SetRootActivity(rootActivity := _ParallelOom);
+	_ParallelOomWorkflow.RequestStart();
+	_ParallelOomWorkflow.Execute();
+
+	IF _ParallelOom.State <> TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_FAILING
+		OR_ELSE _ParallelOomBranch.State <> TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING
+		OR_ELSE _ParallelOomPeer.State <> TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING
+		OR_ELSE _ParallelOomBranch.StopSteps <> 0 OR_ELSE _ParallelOomPeer.StopSteps <> 0
+	THEN
+		Diagnostic := 'Both siblings must be ready to stop during Parallel failure cleanup';
+		Completed := TRUE;
+		RETURN;
+	END_IF
+
+	_ParallelOomBranch.InjectStopAllocationFailure();
+	_ParallelStopOomArmed := TRUE;
+	RETURN;
+END_IF
+
+__TRY
+	_ParallelOomWorkflow.Execute();
+__CATCH(exceptionCode)
+	EscapedOom := exceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY;
+__ENDTRY
+
+SubsequentPhaseCalls := TO_INT(_ParallelOomPeer.StopSteps);
+LatchSet := TOF_Core.DynamicMemoryManager.HasAllocationFailed;
+Passed := EscapedOom AND_THEN LatchSet AND_THEN _ParallelOomBranch.CancelAttempts = 1
+	AND_THEN _ParallelOomBranch.WorkSteps = 1 AND_THEN _ParallelOomBranch.StopSteps = 1
+	AND_THEN _ParallelOomPeer.CancelAttempts = 1 AND_THEN SubsequentPhaseCalls = 0;
+
+IF NOT Passed THEN
+	Diagnostic := 'Parallel stop step must propagate terminal OOM before advancing the next sibling';
 END_IF
 
 Completed := TRUE;]]></ST>
@@ -639,6 +847,55 @@ Passed := injectionReached
 
 IF NOT Passed THEN
 	Diagnostic := 'Runner must propagate reached fatal OOM before the next phase, snapshot, or cleanup';
+END_IF
+
+Completed := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="runLoopControlLatchedOom" Id="{c2d604de-34ce-41ed-9585-f3c066b9786d}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Raises terminal OOM inside the condition immediately before the Continue step. *)
+METHOD PRIVATE runLoopControlLatchedOom
+VAR
+	exceptionCode : __SYSTEM.ExceptionCode;
+	selectedChild : TOF_Workflow.IActivity;
+	continueActivity : TOF_Workflow.IActivity;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_LoopControlWorkflow.LogLifecycleRequestsAndTransitions := FALSE;
+_LoopControlCondition.SetTrueEvaluations(count := 1);
+_LoopControlCondition.EnableAllocationFailure();
+_LoopControlWhile.Configure(condition := _LoopControlCondition, body := _LoopControlContinue);
+_LoopControlCatch.Configure(recoveryActivity := 0);
+_LoopControlTryCatch.Configure(tryActivity := _LoopControlWhile, catchActivity := _LoopControlCatch);
+_LoopControlAfter.completeRunning := TRUE;
+_LoopControlRoot.AddChildActivity(activity := _LoopControlTryCatch);
+_LoopControlRoot.AddChildActivity(activity := _LoopControlAfter);
+_LoopControlWorkflow.SetRootActivity(rootActivity := _LoopControlRoot);
+
+IF NOT _LoopControlWorkflow.RequestStart() THEN
+	Diagnostic := 'Failed to start the loop-control OOM scenario';
+	Completed := TRUE;
+	RETURN;
+END_IF
+
+__TRY
+	_LoopControlWorkflow.Execute();
+__CATCH(exceptionCode)
+	EscapedOom := exceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY;
+__ENDTRY
+
+LatchSet := TOF_Core.DynamicMemoryManager.HasAllocationFailed;
+SubsequentPhaseCalls := TO_INT(_LoopControlCatch.StartCount + _LoopControlAfter.startCount);
+selectedChild := _LoopControlWhile.CurrentActivity;
+continueActivity := _LoopControlContinue;
+Passed := EscapedOom AND_THEN LatchSet AND_THEN _LoopControlCondition.EvaluationCount = 1
+	AND_THEN _LoopControlWhile.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING
+	AND_THEN selectedChild = continueActivity
+	AND_THEN _LoopControlContinue.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING
+	AND_THEN SubsequentPhaseCalls = 0;
+
+IF NOT Passed THEN
+	Diagnostic := 'A latched OOM before Continue must escape before completion, recovery or the next activity';
 END_IF
 
 Completed := TRUE;]]></ST>

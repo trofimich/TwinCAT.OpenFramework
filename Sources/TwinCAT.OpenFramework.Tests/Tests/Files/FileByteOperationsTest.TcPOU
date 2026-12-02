@@ -31,6 +31,9 @@ VAR CONSTANT
 		OR Tc2_System.Global_Variables.FOPEN_MODEBINARY;
 	// Marks bytes beyond the written range so partial and empty reads can detect stray writes.
 	_UnusedByte : BYTE := BYTE#16#A5;
+	// Fills the final component of a missing path up to the native path limit.
+	_LongPathFragment : STRING(54) := '123456789012345678901234567890123456789012345678901234';
+	_NativePathCapacity : UDINT := 255;
 END_VAR
 VAR
 	_Phase : FILE_OPERATIONS_TEST_PHASE;
@@ -50,6 +53,8 @@ VAR
 	_Load : TOF_FileSystem.LoadFile(name := "Load binary file");
 	_Rename : TOF_FileSystem.RenameFile(name := "Rename binary file");
 	_Delete : TOF_FileSystem.DeleteFile(name := "Delete binary file");
+	_NativeDeleteControl : Tc2_System.FB_FileDelete;
+	_NativeDeleteErrorCode : UDINT;
 
 	_ResultTasks : ARRAY [0..5] OF TOF_Tasks.ITask :=
 		[_Write, _TellAfterWrite, _Read, _TellAfterRead, _ReadEof, _CheckEof];
@@ -65,6 +70,7 @@ END_VAR]]></Declaration>
       <ST><![CDATA[]]></ST>
     </Implementation>
     <Folder Name="Overriden methods" Id="{f05b8380-d36f-48f5-ba74-bdee0ad4f184}" />
+    <Folder Name="Service methods" Id="{e3915b0a-cf31-4fcf-8aa4-b6daa859e59f}" />
     <Method Name="ResetScenario" Id="{481372d0-be7e-40a4-bb13-ae666f467669}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(* Rearms the direct and queued tasks and restores the initial binary buffers. *)
 METHOD PROTECTED ResetScenario : BOOL
@@ -73,6 +79,7 @@ VAR
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[_Phase := FILE_OPERATIONS_TEST_PHASE.START_WRITE;
+_NativeDeleteErrorCode := 0;
 _ReusedTask := 0;
 _EofBuffer := _UnusedByte;
 
@@ -97,7 +104,7 @@ ResetScenario := _Seek.Reset() AND_THEN _Load.Reset() AND_THEN _Rename.Reset() A
     </Method>
     <Method Name="DrainScenario" Id="{c4f7a07e-c29d-48e1-ab95-f827c0124857}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(*
-Drains direct and pre-submission cancellation tasks before owned directory removal.
+Drains direct tasks and the native delete control before owned directory removal.
 
 The base invokes this after the manager stops. Every eligible task is advanced on each call.
 *)
@@ -118,10 +125,16 @@ END_IF
 
 DrainScenario := drainTask(task := _Load) AND DrainScenario;
 DrainScenario := drainTask(task := _Rename) AND DrainScenario;
-DrainScenario := drainTask(task := _Delete) AND DrainScenario;]]></ST>
+DrainScenario := drainTask(task := _Delete) AND DrainScenario;
+
+IF _NativeDeleteControl.bBusy THEN
+	_NativeDeleteControl(bExecute := FALSE);
+END_IF
+
+DrainScenario := DrainScenario AND_THEN NOT _NativeDeleteControl.bBusy;]]></ST>
       </Implementation>
     </Method>
-    <Method Name="drainTask" Id="{6e9fbc4b-901f-4311-81da-50475388ec10}">
+    <Method Name="drainTask" Id="{6e9fbc4b-901f-4311-81da-50475388ec10}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
 Requests cooperative cancellation and advances an active task one cycle.
 task — Live task that is no longer controlled by the file manager.
@@ -143,11 +156,12 @@ drainTask := NOT task.State.Running;]]></ST>
       <Declaration><![CDATA[(*
 Advances the native byte, collision and path-operation phases.
 
-Returns TRUE after the long missing-file rename reports its native diagnostic. The base handles reporting after cleanup.
+Returns TRUE after checking long-path rename and delete diagnostics. The base handles reporting after cleanup.
 *)
 METHOD PROTECTED AdvanceScenario : BOOL
 VAR
 	i : DINT;
+	expectedDiagnostic : TOF_Core.ERROR_MESSAGE;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[CASE _Phase OF
@@ -300,12 +314,53 @@ END_VAR]]></Declaration>
 					),
 				message := "Long missing-file rename must report its native error code before the paths"
 			);
+
+			IF _ScenarioFailure = "" THEN
+				prepareMissingDelete();
+			END_IF
+		END_IF
+
+	FILE_OPERATIONS_TEST_PHASE.WAIT_FOR_NATIVE_DELETE:
+		_NativeDeleteControl(bExecute := TRUE);
+
+		IF _NativeDeleteControl.bBusy THEN
+			RETURN;
+		END_IF
+
+		_NativeDeleteErrorCode := _NativeDeleteControl.nErrId;
+
+		IF NOT _NativeDeleteControl.bError OR_ELSE _NativeDeleteErrorCode = 0 THEN
+			_ScenarioFailure := "Native long missing-file delete must return a nonzero error code";
+			RETURN;
+		END_IF
+
+		_NativeDeleteControl(bExecute := FALSE);
+		CheckScenario(condition := _Delete.Start(), message := "Long missing-file delete refused Start");
+		_Phase := FILE_OPERATIONS_TEST_PHASE.WAIT_FOR_MISSING_DELETE;
+
+	FILE_OPERATIONS_TEST_PHASE.WAIT_FOR_MISSING_DELETE:
+		_Delete.Execute();
+
+		IF _Delete.State.Stopped THEN
+			expectedDiagnostic := TOF_Core.WideStrings.Concat255(
+				"An error occurred while deleting the file, error code ",
+				TO_WSTRING(_NativeDeleteErrorCode),
+				" '"
+			);
+			CheckScenario(
+				condition := _Delete.FinalStopReason.Failure
+					AND_THEN TOF_Core.WideStrings.Contains(
+						stringToSearchIn := _Delete.FinalStopReason.Message,
+						stringToFind := expectedDiagnostic
+					),
+				message := "Delete on a 255-byte path must preserve the full native error code"
+			);
 			AdvanceScenario := TRUE;
 		END_IF
 END_CASE]]></ST>
       </Implementation>
     </Method>
-    <Method Name="startMissingRename" Id="{7bee3ca9-7bff-4d62-a868-4f746eaf37ac}">
+    <Method Name="startMissingRename" Id="{7bee3ca9-7bff-4d62-a868-4f746eaf37ac}" FolderPath="Service methods\">
       <Declaration><![CDATA[(* Uses two absent paths whose combined text would truncate a trailing diagnostic. *)
 METHOD PRIVATE startMissingRename
 VAR CONSTANT
@@ -344,7 +399,43 @@ END_IF
 _Phase := FILE_OPERATIONS_TEST_PHASE.WAIT_FOR_MISSING_RENAME;]]></ST>
       </Implementation>
     </Method>
-    <Method Name="startByteQueue" Id="{729f187b-071b-4fb0-971a-1133f340deba}">
+    <Method Name="prepareMissingDelete" Id="{00cd25f5-c8fe-4bad-adf5-76d58df37d58}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Configures the task and its independent native control for the same absent file. *)
+METHOD PRIVATE prepareMissingDelete
+VAR
+	filePath : Tc2_System.T_MaxString;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[filePath := TOF_Core.Strings.Concat255(
+	_Directory.DirectoryPath,
+	'\missing-delete-',
+	_LongPathFragment,
+	_LongPathFragment,
+	_LongPathFragment,
+	_LongPathFragment,
+	_LongPathFragment
+);
+
+IF TOF_Core.Strings.GetLength(value := filePath) <> _NativePathCapacity THEN
+	_ScenarioFailure := "Missing delete must use a 255-byte path inside the owned directory";
+	RETURN;
+END_IF
+
+IF NOT _Delete.Reset() THEN
+	_ScenarioFailure := "Delete refused Reset before the long missing-file scenario";
+	RETURN;
+END_IF
+
+_Delete.FilePath := filePath;
+_NativeDeleteControl(bExecute := FALSE);
+_NativeDeleteControl.sNetId := _Delete.AmsNetId;
+_NativeDeleteControl.sPathName := filePath;
+_NativeDeleteControl.ePath := _Delete.PathType;
+_NativeDeleteControl.tTimeout := _Delete.Timeout;
+_Phase := FILE_OPERATIONS_TEST_PHASE.WAIT_FOR_NATIVE_DELETE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="startByteQueue" Id="{729f187b-071b-4fb0-971a-1133f340deba}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
 Configures and starts the binary write, seek, read and position queue.
 
@@ -394,7 +485,7 @@ IF _ScenarioFailure = "" THEN
 END_IF]]></ST>
       </Implementation>
     </Method>
-    <Method Name="checkByteResults" Id="{5281d8b1-f06b-4d71-b3ab-8154a0909259}">
+    <Method Name="checkByteResults" Id="{5281d8b1-f06b-4d71-b3ab-8154a0909259}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
 Verifies the readback and neutral results after pre-submission cancellation.
 
@@ -479,7 +570,7 @@ CheckScenario(
 );]]></ST>
       </Implementation>
     </Method>
-    <Method Name="startCollisions" Id="{9d195039-0dc3-457d-9896-6e879237b669}">
+    <Method Name="startCollisions" Id="{9d195039-0dc3-457d-9896-6e879237b669}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
 Starts directory probes against the existing sentinel file and its parent.
 
@@ -513,7 +604,7 @@ END_FOR
 _Phase := FILE_OPERATIONS_TEST_PHASE.WAIT_FOR_COLLISIONS;]]></ST>
       </Implementation>
     </Method>
-    <Method Name="checkCollisions" Id="{2de8501f-95f7-42bc-ae9e-85e47e4377f5}">
+    <Method Name="checkCollisions" Id="{2de8501f-95f7-42bc-ae9e-85e47e4377f5}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
 Advances outstanding collision probes and verifies their stopped results.
 
@@ -557,7 +648,7 @@ CheckScenario(
 checkCollisions := _ScenarioFailure = "";]]></ST>
       </Implementation>
     </Method>
-    <Method Name="startLoad" Id="{2bd97115-3c3b-4594-a9aa-39bd94e0ac63}">
+    <Method Name="startLoad" Id="{2bd97115-3c3b-4594-a9aa-39bd94e0ac63}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
 Resets the load task, refills its target and starts loading the specified file.
 filePath — Owned fixture path to load, including the deliberate missing-file check.
@@ -588,7 +679,7 @@ _Load.FilePath := filePath;
 CheckScenario(condition := _Load.Start(), message := "File load refused Start");]]></ST>
       </Implementation>
     </Method>
-    <Method Name="checkLoadedBytes" Id="{1492f66a-27ae-4548-814b-de476c0569c9}">
+    <Method Name="checkLoadedBytes" Id="{1492f66a-27ae-4548-814b-de476c0569c9}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
 Checks the full sentinel and the untouched tail of a successful load.
 context — Operation that preceded this readback.
@@ -621,7 +712,7 @@ FOR i := UPPER_BOUND(_Data, 1) + 1 TO UPPER_BOUND(_LoadBuffer, 1) DO
 END_FOR]]></ST>
       </Implementation>
     </Method>
-    <Method Name="checkWorkDone" Id="{938d96a2-3d01-4303-9b7b-12db75a7d59b}">
+    <Method Name="checkWorkDone" Id="{938d96a2-3d01-4303-9b7b-12db75a7d59b}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
 Reports the task name and copied stop diagnostic when a native operation fails.
 task — Stopped task whose success is required to continue.

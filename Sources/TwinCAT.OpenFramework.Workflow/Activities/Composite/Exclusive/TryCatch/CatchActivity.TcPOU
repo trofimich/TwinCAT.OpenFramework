@@ -10,9 +10,9 @@ License: https://opensource.org/license/mit
 (*!
 <summary>Recovery activity that stores a durable ERROR snapshot and executes an optional recovery activity.</summary>
 <description>
-CaptureError copies error diagnostics into owned Error storage without retaining external references. If
+CaptureError copies error diagnostics into owned error storage without retaining external references. If
 configured with a recovery activity, executes it during OnRunning; otherwise completes immediately with
-WORK_COMPLETED. Resetting clears the captured Error snapshot and resets the recovery child.
+WORK_COMPLETED. Resetting clears the captured error snapshot and resets the recovery child.
 </description>
 *)
 
@@ -35,9 +35,9 @@ END_VAR]]></Declaration>
     <Folder Name="Overriden methods" Id="{4b1940a8-7f28-46eb-a947-f3d28941a520}" />
     <Method Name="CaptureError" Id="{d9d61120-f3d9-4934-9559-e527454c65b5}">
       <Declaration><![CDATA[(*!
-<summary>Copies error diagnostics into the activity-owned Error snapshot.</summary>
+<summary>Copies error diagnostics into the activity-owned error snapshot.</summary>
 <description>
-Rejects an invalid error reference with ArgumentNotSpecifiedException and copies all fields into owned Error
+Rejects an invalid error reference with ArgumentNotSpecifiedException and copies all fields into owned error
 storage.
 </description>
 <param name="error">Error snapshot borrowed read-only during capture.</param>
@@ -89,7 +89,7 @@ Assigns THIS^ as ParentActivity of recoveryActivity.
 *)
 METHOD Configure
 VAR_INPUT
-	recoveryActivity : IActivity;
+	recoveryActivity : IActivity := 0;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF State <> WORKFLOW_ELEMENT_STATE.PASSIVE_READY THEN
@@ -108,6 +108,21 @@ IF recoveryActivity <> 0 THEN
 END_IF
 
 _RecoveryActivity := recoveryActivity;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="CopyCaughtError" Id="{9ec059eb-e117-4b8a-b986-bb41e2a349f7}">
+      <Declaration><![CDATA[(*!
+<summary>Copies the snapshot captured for recovery into caller-owned storage.</summary>
+<description>Call in the owning task. The copy remains valid after reset or disposal of the source.
+An empty snapshot overwrites the destination when there is no captured error.</description>
+<param name="error">Caller-owned destination for the captured snapshot.</param>
+*)
+METHOD FINAL CopyCaughtError
+VAR_IN_OUT
+	error : TOF_Core.ERROR;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[error := _Error;]]></ST>
       </Implementation>
     </Method>
     <Property Name="CurrentActivity" Id="{0624bbf6-83cd-4ba0-8916-e0f046e329c8}">
@@ -141,18 +156,21 @@ VAR_INPUT
 	context : TOF_Core.IConfigurationDeserializationContext;
 END_VAR
 VAR
-	loader : IWorkflowLoader;
+	workflowContext : IWorkflowDeserializationContext;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[loader := WorkflowConfigurationSerializer.ResolveWorkflowLoader(context := context);
-Workflows.ReadConfigurationHeader(reader := reader, node := node, target := THIS^, scope := THIS^);
+        <ST><![CDATA[workflowContext := WorkflowConfiguration.ResolveDeserializationContext(context := context);
+WorkflowConfiguration.ReadNodeHeader(reader := reader, node := node, target := THIS^, scope := THIS^);
 
 Configure(
-	recoveryActivity := Workflows.ReadActivity(loader := loader, node := reader.FindField(node := node, name := 'recoveryActivity'))
+	recoveryActivity := WorkflowConfiguration.ReadActivity(
+		loader := workflowContext,
+		node := reader.FindField(node := node, name := 'recoveryActivity')
+	)
 );]]></ST>
       </Implementation>
     </Method>
-    <Property Name="Error" Id="{31a255c6-6895-449c-a94f-081db36d9305}">
+    <Property Name="CaughtError" Id="{31a255c6-6895-449c-a94f-081db36d9305}">
       <Declaration><![CDATA[(*!
 <summary>Exposes a borrowed read-only view of the captured recovery diagnostics.</summary>
 <description>
@@ -161,11 +179,11 @@ Callers must not mutate fields or invoke Clear or SetSeverity through this refer
 </description>
 *)
 {attribute 'monitoring' := 'call'}
-PROPERTY FINAL Error : REFERENCE TO TOF_Core.ERROR]]></Declaration>
+PROPERTY FINAL CaughtError : REFERENCE TO TOF_Core.ERROR]]></Declaration>
       <Get Name="Get" Id="{98656b93-daa9-45d0-bf59-7904db859c91}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[Error REF= _Error;]]></ST>
+          <ST><![CDATA[CaughtError REF= _Error;]]></ST>
         </Implementation>
       </Get>
     </Property>
@@ -188,7 +206,7 @@ PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
     </Property>
     <Method Name="OnResetting" Id="{81f39b41-77b3-40f6-8f12-71c5a8a77149}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(*!
-<summary>Clears the captured recovery Error snapshot and resets the recovery activity.</summary>
+<summary>Clears the captured recovery error snapshot and resets the recovery activity.</summary>
 <param name="startResetting">TRUE on the first Execute after RequestReset.</param>
 *)
 METHOD PROTECTED OnResetting : ACTIVITY_RESETTING_STATE
@@ -210,7 +228,7 @@ OnResetting := ACTIVITY_RESETTING_STATE.WORK_RESET;]]></ST>
     </Method>
     <Method Name="OnRunning" Id="{75c59596-0be9-43c0-af4d-85a9f62e9537}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(*!
-<summary>Executes the configured recovery activity or completes immediately if no activity is set.</summary>
+<summary>Advances the optional recovery activity and forwards its loop-control completion.</summary>
 <param name="startRunning">TRUE on the initial call of a fresh start.</param>
 <param name="startResuming">TRUE on the initial call when resuming from suspension.</param>
 <param name="haltReason">Receives the recovery child's HaltReason when halted.</param>
@@ -225,19 +243,11 @@ VAR_OUTPUT
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF _RecoveryActivity <> 0 THEN
-	IF startRunning OR_ELSE startResuming THEN
-		IF _RecoveryActivity.RequestStart() AND_THEN _RecoveryActivity.Busy THEN
-			_RecoveryActivity.Execute();
-		END_IF
-	ELSE
-		_RecoveryActivity.Execute();
-	END_IF
-
-	OnRunning := MapChildRunningState(childState := _RecoveryActivity.State);
-
-	IF OnRunning = ACTIVITY_RUNNING_STATE.WORK_HALTED THEN
-		haltReason := _RecoveryActivity.HaltReason;
-	END_IF
+	OnRunning := AdvanceChildRunning(
+		childActivity := _RecoveryActivity,
+		startChild := startRunning OR_ELSE startResuming,
+		haltReason => haltReason
+	);
 ELSE
 	OnRunning := ACTIVITY_RUNNING_STATE.WORK_COMPLETED;
 END_IF]]></ST>
@@ -340,10 +350,10 @@ VAR_INPUT
 	writer : TOF_Core.IConfigurationWriter;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[Workflows.WriteConfigurationHeader(writer := writer, source := THIS^, displayName := Name, scope := THIS^);
+        <ST><![CDATA[WorkflowConfiguration.WriteNodeHeader(writer := writer, source := THIS^, displayName := Name, scope := THIS^);
 
 IF _RecoveryActivity <> 0 THEN
-	Workflows.WriteConfigurationObject(writer := writer, name := 'recoveryActivity', source := _RecoveryActivity);
+	WorkflowConfiguration.WriteNestedObject(writer := writer, name := 'recoveryActivity', source := _RecoveryActivity);
 END_IF]]></ST>
       </Implementation>
     </Method>

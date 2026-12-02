@@ -10,15 +10,16 @@ License: https://opensource.org/license/mit
 (*!
 <summary>Coordinates multiple child activities executing concurrently in parallel branches.</summary>
 <description>
-Advances all busy child activities concurrently in each execution cycle according to the configured Mode.
+Advances all busy child activities concurrently in each execution cycle according to the configured JoinMode.
 Under WAIT_ALL, completes when all child activities reach PASSIVE_COMPLETED. If any child halts, cancels
 remaining busy children and transitions to PASSIVE_HALTED once stopped. Under WAIT_ANY, when the first child
 reaches PASSIVE_COMPLETED, cancels remaining busy children and transitions to PASSIVE_COMPLETED once all
 branches have stopped. A refused Start/Resume or child failure enters <c>ACTIVE_FAILING</c>, preserves the child
-diagnostic, and drains other branches before failure. A refused or throwing Cancel does not
-permit further ordinary work on that child; Parallel stays busy while it remains active or
-suspended. See <c>OnFailing</c> for the stopping contract. Propagates cancellation, suspension,
-and resetting across all children.
+diagnostic, and drains other branches before failure. A child that refuses cancellation or throws before
+stopping remains held without further ordinary work. Other branches continue their stopping or failure cleanup.
+The parent stays busy until every branch has stopped. Each branch handles recoverable stop failures within
+its own lifecycle.
+Propagates cancellation, suspension, and resetting across all children.
 </description>
 *)
 
@@ -151,15 +152,15 @@ VAR_INPUT
 	context : TOF_Core.IConfigurationDeserializationContext;
 END_VAR
 VAR
-	loader : IWorkflowLoader;
+	workflowContext : IWorkflowDeserializationContext;
 	items : TOF_Core.CONFIGURATION_NODE;
 	count : DINT;
 	i : DINT;
 	code : DINT;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[loader := WorkflowConfigurationSerializer.ResolveWorkflowLoader(context := context);
-Workflows.ReadConfigurationHeader(reader := reader, node := node, target := THIS^, scope := THIS^);
+        <ST><![CDATA[workflowContext := WorkflowConfiguration.ResolveDeserializationContext(context := context);
+WorkflowConfiguration.ReadNodeHeader(reader := reader, node := node, target := THIS^, scope := THIS^);
 
 reader.ReadValue(
 	node := reader.GetField(node := node, name := 'mode'),
@@ -170,9 +171,9 @@ reader.ReadValue(
 
 CASE code OF
 	0:
-		Mode := PARALLEL_JOIN_MODE.WAIT_ALL;
+		JoinMode := PARALLEL_JOIN_MODE.WAIT_ALL;
 	1:
-		Mode := PARALLEL_JOIN_MODE.WAIT_ANY;
+		JoinMode := PARALLEL_JOIN_MODE.WAIT_ANY;
 ELSE
 	WorkflowExceptions.ThrowWorkflowConfiguration(
 		sourceNamespaceName := NamespaceName,
@@ -188,7 +189,10 @@ count := TO_DINT(reader.GetArraySize(node := items));
 
 FOR i := 0 TO count - 1 DO
 	AddChildActivity(
-		activity := Workflows.ReadActivity(loader := loader, node := reader.GetItem(node := items, index := TO_UDINT(i)))
+		activity := WorkflowConfiguration.ReadActivity(
+			loader := workflowContext,
+			node := reader.GetItem(node := items, index := TO_UDINT(i))
+		)
 	);
 END_FOR]]></ST>
       </Implementation>
@@ -208,7 +212,7 @@ END_VAR]]></Declaration>
 END_IF]]></ST>
       </Implementation>
     </Method>
-    <Property Name="Mode" Id="{58a2c073-b79d-497c-818c-5b08eed0876e}">
+    <Property Name="JoinMode" Id="{58a2c073-b79d-497c-818c-5b08eed0876e}">
       <Declaration><![CDATA[(*!
 <summary>Gets or sets the join completion mode (WAIT_ALL or WAIT_ANY).</summary>
 <description>
@@ -216,11 +220,11 @@ Can only be modified while the activity is in PASSIVE_READY.
 </description>
 *)
 {attribute 'monitoring' := 'call'}
-PROPERTY Mode : PARALLEL_JOIN_MODE]]></Declaration>
+PROPERTY JoinMode : PARALLEL_JOIN_MODE]]></Declaration>
       <Get Name="Get" Id="{1924c67c-4f95-4132-b4d7-95ec46fb3d61}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[Mode := _Mode;]]></ST>
+          <ST><![CDATA[JoinMode := _Mode;]]></ST>
         </Implementation>
       </Get>
       <Set Name="Set" Id="{7bec509a-a3f2-481b-a9f3-cf6a6bff1473}">
@@ -237,7 +241,7 @@ END_VAR]]></Declaration>
 	);
 END_IF
 
-_Mode := Mode;]]></ST>
+_Mode := JoinMode;]]></ST>
         </Implementation>
       </Set>
     </Property>
@@ -262,9 +266,10 @@ PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
       <Declaration><![CDATA[(*!
 <summary>Cancels and drains all active child activities before this parallel activity enters PASSIVE_FAILED.</summary>
 <description>
-Requests cancellation of every cancellable child on entry (and whenever a suspending branch settles in
-<c>PASSIVE_SUSPENDED</c>), advancing busy children cyclically while in <c>ACTIVE_FAILING</c>. Each child is
-driven independently so one child's stop failure does not leave sibling branches running. A child that refuses cancellation or throws before entering a stopping state is not executed as ordinary work and is not automatically asked again. The parent stays busy while that child remains active or suspended; an owner-level recovery policy for this case is pending. Once all branches have stopped, raises "Parallel branch failed to stop" with both stop and initial error context if any stop step failed.
+Requests cancellation of every eligible child on entry and when a suspending branch settles in
+<c>PASSIVE_SUSPENDED</c>. Advances children on stopping paths independently. A branch still running or
+suspended after a failed cancellation stays attached until it stops. If a stop step failed, raises
+"Parallel branch failed to stop" with the first stop error and the initial error once the branches stop.
 </description>
 <param name="startFailing">TRUE on initial failure entry; FALSE on subsequent Execute cycles.</param>
 *)
@@ -367,7 +372,7 @@ END_IF
 OnFailing := ACTIVITY_FAILING_STATE.WORK_FAILED;]]></ST>
       </Implementation>
     </Method>
-    <Method Name="cancelRemainingBranches" Id="{a21e7f48-41b3-4b92-83a1-1f5c2d90a101}">
+    <Method Name="cancelRemainingBranches" Id="{a21e7f48-41b3-4b92-83a1-1f5c2d90a101}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
 Requests cancellation on every child branch whose current state permits transitioning to ACTIVE_CANCELLING.
 
@@ -386,7 +391,7 @@ END_VAR]]></Declaration>
 END_FOR]]></ST>
       </Implementation>
     </Method>
-    <Method Name="requestChildCancel" Id="{a21e7f48-41b3-4b92-83a1-1f5c2d90a102}">
+    <Method Name="requestChildCancel" Id="{a21e7f48-41b3-4b92-83a1-1f5c2d90a102}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
 Requests cancellation on a child activity when workflow transition rules allow ACTIVE_CANCELLING.
 
@@ -403,7 +408,7 @@ END_VAR]]></Declaration>
 	RETURN;
 END_IF
 
-IF NOT Workflows.ValidateTransition(
+IF NOT Workflows.IsTransitionAllowed(
 	currentState := child.State,
 	newState := WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING
 ) THEN
@@ -424,7 +429,7 @@ _CancelRequestChild := 0;
 requestChildCancel := TRUE;]]></ST>
       </Implementation>
     </Method>
-    <Method Name="raiseBranchFailure" Id="{2288211e-eee1-4f6b-9eb9-903abd65eae7}">
+    <Method Name="raiseBranchFailure" Id="{2288211e-eee1-4f6b-9eb9-903abd65eae7}" FolderPath="Service methods\">
       <Declaration><![CDATA[METHOD PRIVATE raiseBranchFailure
 VAR_INPUT
 	child : IActivity;
@@ -457,7 +462,7 @@ TOF_Core.Exceptions.ThrowStandard(
 );]]></ST>
       </Implementation>
     </Method>
-    <Method Name="throwUnexpectedBranchState" Id="{0f6b5274-08c3-4def-8062-c78898b15656}">
+    <Method Name="throwUnexpectedBranchState" Id="{0f6b5274-08c3-4def-8062-c78898b15656}" FolderPath="Service methods\">
       <Declaration><![CDATA[METHOD PRIVATE throwUnexpectedBranchState
 VAR_INPUT
 	childState : WORKFLOW_ELEMENT_STATE;
@@ -472,7 +477,7 @@ END_VAR]]></Declaration>
 );]]></ST>
       </Implementation>
     </Method>
-    <Method Name="recordStopFailure" Id="{7b2f6c1e-8c1b-4b4e-9f43-3e8a4e91c501}">
+    <Method Name="recordStopFailure" Id="{7b2f6c1e-8c1b-4b4e-9f43-3e8a4e91c501}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
 Captures the first child stop failure encountered during OnFailing without losing terminal OOM priority.
 exceptionCode — Caught system exception code.
@@ -859,7 +864,7 @@ VAR
 	i : DINT;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[Workflows.WriteConfigurationHeader(writer := writer, source := THIS^, displayName := Name, scope := THIS^);
+        <ST><![CDATA[WorkflowConfiguration.WriteNodeHeader(writer := writer, source := THIS^, displayName := Name, scope := THIS^);
 mode := TO_DINT(_Mode);
 writer.WriteValue(
 	name := 'mode',
@@ -870,7 +875,7 @@ writer.WriteValue(
 writer.BeginArray(name := 'children');
 
 FOR i := 0 TO _Children.Length - 1 DO
-	Workflows.WriteConfigurationObject(writer := writer, name := '', source := _Children.Get(index := i).AsObject());
+	WorkflowConfiguration.WriteNestedObject(writer := writer, name := '', source := _Children.Get(index := i).AsObject());
 END_FOR
 
 writer.EndArray();]]></ST>
@@ -883,7 +888,7 @@ Verifies that a candidate child activity can be attached to this parallel compos
 conflicts.
 </summary>
 <description>
-Delegates to Workflows.ValidateElementAttachment for readiness, cycles, existing parent, root exclusion and
+Delegates to WorkflowElementHelper.ValidateElementAttachment for readiness, cycles, existing parent, root exclusion and
 fixed workflow association. Reusing the same link during Configure is allowed; append methods must reject
 occupied slots separately. No topology or ownership mutation is performed.
 </description>

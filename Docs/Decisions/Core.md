@@ -11,7 +11,7 @@
 `Unknown`/`Invalid` і terminal OOM лишаються окремими перевірками. Формат ERROR погоджено: зовнішня діагностика і першопричина з окремими бюджетами при усіканні. Загальний аудит усіх алокацій за межами кроку.
 Нових висновків про TwinCAT runtime цей прохід не додає. Актуальна база — 396 успішних тестів зі слів власника.
 
-Актуалізовано **2026-11-19**. Це конспект чинних контрактів бібліотеки `TwinCAT_OpenFramework_Core`; деталі реалізації живуть біля декларацій у коді. Завершені історичні журнали технічних перейменувань і переміщень папок (які вже зафіксовані в поточному коді та git-історії) вилучено; повний звіт аудиту — [core-audit-2026-11-03.md](../../Audit/History/core-audit-2026-11-03.md).
+Актуалізовано **2026-11-19**. Це конспект чинних контрактів бібліотеки `TwinCAT_OpenFramework_Core`. Деталі реалізації описано біля декларацій у коді. Цільові сценарії й результати зібрано в [матриці перевірок](../../Audit/VALIDATION.md).
 
 <a id="logmanager--task-local-api-2026-11-04"></a>
 
@@ -67,6 +67,7 @@
 
 - Єдиний контракт `IConfigurationSerializable` (`Serialize(writer)` / `Deserialize(reader, node, context)`) разом з `IConfigurationDeserializationContext`, `IConfigurationReader`, `IConfigurationWriter`, `CONFIGURATION_NODE` та `CONFIGURATION_VALUE_TYPE` (25 елементарних типів IEC 61131-3).
 - Деталі реалізації JSON-адаптерів та `Workflow` див. у [serialization-improvements-2026-11-09.md](../../Audit/Reports/serialization-improvements-2026-11-09.md).
+- 2026-11-04 власник погодив залишити `AutomaticJsonSerializer` без атрибута `no_assign`. Чинні вимоги до використання екземпляра описано біля декларації.
 
 <a id="fb-assignment-2026-11-29"></a>
 
@@ -224,7 +225,7 @@ EventLogger, математики, LinearRamp, Stopwatch і переходи Dea
   дескрипторі. Це інтеграційна перевірка рівності та збігу хешів. `GenericNaNOrderingTest` і
   `GenericMixedNumericPrecisionTest` перевіряють загальний `CompareTo`. Пряме покриття каталогу `Comparison`
   залишається в черзі його бібліотеки. [CollectionsContractTestFixture](../../Sources/TwinCAT.OpenFramework.Tests/Tests/Collections/Contract/CollectionsContractTestFixture.TcPOU) ·
-  [Огляд Comparison](../../Audit/Reports/comparison-audit-2026-11-04.md)
+  [Відкриті питання Comparison](../../BACKLOG.md#4-comparison-workflow-filesystem-і-багатозадачне-логування)
 
 <a id="core-configuration-2026-11-23"></a>
 

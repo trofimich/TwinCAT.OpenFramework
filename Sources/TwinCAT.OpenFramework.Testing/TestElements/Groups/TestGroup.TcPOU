@@ -14,8 +14,8 @@ Descendants own persistent tests, nested groups and interface-array storage. Chi
 array throughout the group lifetime; callers must not modify its contents through the reference. Each child
 is non-null, occurs once and has this group as its constructor-assigned Parent. Parent chains are acyclic.
 All objects outlive the tree; no allocation ownership is transferred. Zero children form an empty group.
-Reset validates the child reference, slots and parent chain once at the start of each run.
-The first successful Reset records the configured leaf count after the children have reset. Missing
+PrepareForRun validates the child reference, slots and parent chain once at the start of each run.
+The first successful PrepareForRun records the configured leaf count after preparing the children. Missing
 array storage raises DataMemberNotSpecifiedException; null slots do likewise with an indexed member name.
 Duplicates, a mismatched parent or a parent cycle raise StandardException before any direct child is called.
 A descendant's validation or callback can still fail after earlier siblings have reset; no rollback is promised.
@@ -38,12 +38,12 @@ VAR
 	_CurrentChildIndex : TOF_Core.INT_LENGTH;
 	
 	{attribute 'hide'} 
-	_TestCount : TOF_Core.DINT_LENGTH;
-	_TestCountKnown : BOOL;
+	_TotalTestCount : DINT := -1;
 END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
     </Implementation>
+    <Folder Name="Service methods" Id="{b750c965-6a2c-4ce9-9e93-85bbdbada136}" />
     <Property Name="ChildCount" Id="{f0effb84-646f-49e4-9e13-9408cd872452}">
       <Declaration><![CDATA[(*!
 <summary>Reports the generic number of direct children.</summary>
@@ -65,7 +65,7 @@ PROPERTY FINAL ChildCount : TOF_Core.INT_LENGTH]]></Declaration>
 Return the same valid storage and unchanged child list for the group lifetime, including an empty array
 when the generic count is zero. The getter must have no side effects. Callers may only read the reference.
 Children are borrowed; each has this group as its fixed Parent and remains alive while the tree is used.
-The base constructor never reads this property. Reset validates it before execution starts.
+The base constructor never reads this property. PrepareForRun validates it before execution starts.
 </description>
 *)
 {attribute 'monitoring' := 'call'}
@@ -81,10 +81,10 @@ PROPERTY ABSTRACT Children : REFERENCE TO ARRAY [0.._ChildCount - 1] OF ITestEle
       <Declaration><![CDATA[(*!
 <summary>Advances one child of the validated fixed composition and counts it once on completion.</summary>
 <description>
-Requires a successful Reset before the first execution and every subsequent run, including after a failed Reset.
+Requires a successful PrepareForRun before execution in each run. Retry preparation after a failure.
 Uses the concrete group's Children reference without repeating topology validation.
 External exceptions propagate to the runner and abort the run.
-Neither Reset nor Execute changes parent associations.
+Parent associations remain stable during PrepareForRun and Execute.
 </description>
 *)
 METHOD FINAL Execute
@@ -123,7 +123,7 @@ END_IF]]></ST>
       <Declaration><![CDATA[(*!
 <summary>Borrows one direct child in fixed execution order without changing the tree.</summary>
 <description>
-Checks storage before the index, including before the first Reset and after a failed Reset.
+Checks storage before the index, including before the first PrepareForRun and after a failed preparation.
 Missing storage or a null selected slot raises DataMemberNotSpecifiedException; an index outside
 zero through ChildCount minus one raises ArgumentOutOfRangeException. No child callback is invoked.
 The returned interface is borrowed for the child's lifetime. Use from the owning task without reentry;
@@ -171,14 +171,14 @@ END_IF
 GetChildByIndex := Children[index];]]></ST>
       </Implementation>
     </Method>
-    <Method Name="getTestCount" Id="{459d572d-b683-422b-a67b-191e7de7c824}">
+    <Method Name="getTotalTestCount" Id="{459d572d-b683-422b-a67b-191e7de7c824}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
 Reads and sums the leaf counts of the group's direct children.
 
 Requires a stable, acyclic composition in the owning task. Missing storage or a null slot in a nonempty group
 raises DataMemberNotSpecifiedException. Child getter exceptions propagate without recording a count.
 *)
-METHOD PRIVATE getTestCount : TOF_Core.DINT_LENGTH
+METHOD PRIVATE getTotalTestCount : TOF_Core.DINT_LENGTH
 VAR
 	child : ITestElement;
 	i : INT;
@@ -186,21 +186,21 @@ END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[FOR i := 0 TO _ChildCount - 1 DO
 	child := GetChildByIndex(index := i);
-	getTestCount := getTestCount + child.TestCount;
+	getTotalTestCount := getTotalTestCount + child.TotalTestCount;
 END_FOR]]></ST>
       </Implementation>
     </Method>
-    <Method Name="Reset" Id="{684a83bb-641f-40fa-a5fd-372ce02c2dc6}">
+    <Method Name="PrepareForRun" Id="{684a83bb-641f-40fa-a5fd-372ce02c2dc6}">
       <Declaration><![CDATA[(*!
-<summary>Clears observations and recursively resets descendant-specific state.</summary>
+<summary>Clears observations and recursively prepares descendants with the same reporter.</summary>
 <description>
 Does not run teardown or release user resources. Call only at the lifecycle boundaries in ITestElement.
 The reporter is borrowed until completion; no locks or cross-task transfer are provided.
-The first successful Reset records the fixed leaf count after resetting the children.
-Validation, a child Reset or a counting exception can leave a partially reset tree and abort runner startup.
+The first successful PrepareForRun records the fixed leaf count after preparing the children.
+A validation, child preparation or counting failure can leave a partially prepared tree and abort runner startup.
 </description>
 *)
-METHOD FINAL Reset
+METHOD FINAL PrepareForRun
 VAR_INPUT
 	reporter : ITestReporter;
 END_VAR
@@ -216,7 +216,7 @@ VAR
 	errorMessage : TOF_Core.ERROR_MESSAGE;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[SUPER^.Reset(reporter := reporter);
+        <ST><![CDATA[SUPER^.PrepareForRun(reporter := reporter);
 
 IF NOT __ISVALIDREF(Children) THEN
 	TOF_Core.Exceptions.ThrowDataMemberNotSpecified(
@@ -297,33 +297,33 @@ END_FOR
 _CurrentChildIndex := 0;
 
 FOR i := 0 TO _ChildCount - 1 DO
-	Children[i].Reset(reporter := _Reporter);
+	Children[i].PrepareForRun(reporter := _Reporter);
 END_FOR
 
-IF NOT _TestCountKnown THEN
-	_TestCount := getTestCount();
-	_TestCountKnown := TRUE;
+IF _TotalTestCount < 0 THEN
+	_TotalTestCount := getTotalTestCount();
 END_IF]]></ST>
       </Implementation>
     </Method>
-    <Property Name="TestCount" Id="{62ece350-030b-4f03-9dee-55764a81e8cc}">
+    <Property Name="TotalTestCount" Id="{62ece350-030b-4f03-9dee-55764a81e8cc}">
       <Declaration><![CDATA[(*!
 <summary>Sums the configured leaf counts of the direct children.</summary>
 <description>
-Requires a valid, acyclic subtree. Before the first successful Reset, counts the leaves without changing the tree
-or retaining the result. A nonempty group with missing storage or a null slot raises DataMemberNotSpecifiedException.
-After the first successful Reset, returns the stored count of the fixed tree. An empty group returns zero.
+Requires a valid, acyclic subtree. Before the first successful PrepareForRun, counts the leaves without changing
+the tree or retaining the result. A nonempty group with missing storage or a null slot raises
+DataMemberNotSpecifiedException.
+After the first successful PrepareForRun, returns the stored count of the fixed tree. An empty group returns zero.
 </description>
 *)
 {attribute 'monitoring' := 'call'}
-PROPERTY FINAL TestCount : TOF_Core.DINT_LENGTH]]></Declaration>
+PROPERTY FINAL TotalTestCount : TOF_Core.DINT_LENGTH]]></Declaration>
       <Get Name="Get" Id="{fced463e-d585-4a9e-b1d7-6c70f0a20b04}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[IF _TestCountKnown THEN
-	TestCount := _TestCount;
+          <ST><![CDATA[IF _TotalTestCount < 0 THEN
+	TotalTestCount := getTotalTestCount();
 ELSE
-	TestCount := getTestCount();
+	TotalTestCount := _TotalTestCount;
 END_IF]]></ST>
         </Implementation>
       </Get>

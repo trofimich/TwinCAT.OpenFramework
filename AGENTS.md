@@ -71,6 +71,9 @@ plans may remain in journals with links, not competing active copies.
   improvements in `BACKLOG.md`, checking duplicates first. Include location, scenario/evidence, impact, recommendation,
   priority and confidence; distinguish confirmed defects, hypotheses and optional improvements. Explain a necessary
   scope expansion before dependent changes; do not silently turn a task into a repository-wide refactor.
+- Add and implement a companion interface whenever callers need to check at runtime whether an FB supports a
+  specific role. TwinCAT checks interface compatibility through `__QUERYINTERFACE` and has no equivalent runtime
+  check for FB classes. Follow the [interface design rules](AgentRules/DESIGN.md#architecture--design).
 - Prefer the simplest maintainable solution satisfying the contract. Explain non-obvious algorithms and tradeoffs;
   justify extra complexity or optimization with a concrete need and expected benefit.
 - Match human review depth to risk: memory/ownership, lifecycle, cross-task synchronization and PLC timing require

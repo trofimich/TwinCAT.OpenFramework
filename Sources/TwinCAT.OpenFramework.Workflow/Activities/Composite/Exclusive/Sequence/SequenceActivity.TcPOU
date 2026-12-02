@@ -14,13 +14,15 @@ Advances at most one child activity per running step. When a child completes and
 the next child is selected as pending and started on the following running call. Suspending between two steps
 pauses before the pending child starts; cancelling between steps completes cancellation without starting the
 pending child. Resetting resets all non-ready child activities back to PASSIVE_READY and clears the selection.
+A child completing with loop control ends the sequence with that reason before another child is selected.
 </description>
 *)
 
 {attribute 'no_assign'}
 {attribute 'no_explicit_call' := 'do not call this function block directly'}
 {attribute 'enable_dynamic_creation'}
-FUNCTION_BLOCK SequenceActivity EXTENDS ExclusiveCompositeActivity IMPLEMENTS ISequenceActivity, TOF_Core.IConfigurationSerializable
+FUNCTION_BLOCK SequenceActivity EXTENDS ExclusiveCompositeActivity
+	IMPLEMENTS ISequenceActivity, TOF_Core.IConfigurationSerializable
 VAR_STAT
 	{attribute 'hide'}
 	_ClassName : STRING := __POUNAME();
@@ -31,11 +33,15 @@ VAR
 	_CurrentActivityIndex : DINT := Workflows.NO_SELECTED_ACTIVITY_INDEX;
 
 	_CurrentActivityStartPending : BOOL;
+
+	// Tracks the reset target independently of the selected running step.
+	_ResettingChild : IActivity;
 END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
     </Implementation>
     <Folder Name="Overriden methods" Id="{c5874289-fa30-4e42-9a18-d42194d8091a}" />
+    <Folder Name="Service methods" Id="{4d4510cd-6f6f-4082-8508-52b46872b483}" />
     <Method Name="AddChildActivity" Id="{a30975d8-8e95-48ec-a5ab-8e9aa1d75be7}">
       <Declaration><![CDATA[(*!
 <summary>Appends a child activity to the sequence and assigns this sequence as its ParentActivity.</summary>
@@ -148,21 +154,24 @@ VAR_INPUT
 	context : TOF_Core.IConfigurationDeserializationContext;
 END_VAR
 VAR
-	loader : IWorkflowLoader;
+	workflowContext : IWorkflowDeserializationContext;
 	items : TOF_Core.CONFIGURATION_NODE;
 	count : DINT;
 	i : DINT;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[loader := WorkflowConfigurationSerializer.ResolveWorkflowLoader(context := context);
-Workflows.ReadConfigurationHeader(reader := reader, node := node, target := THIS^, scope := THIS^);
+        <ST><![CDATA[workflowContext := WorkflowConfiguration.ResolveDeserializationContext(context := context);
+WorkflowConfiguration.ReadNodeHeader(reader := reader, node := node, target := THIS^, scope := THIS^);
 
 items := reader.GetField(node := node, name := 'children');
 count := TO_DINT(reader.GetArraySize(node := items));
 
 FOR i := 0 TO count - 1 DO
 	AddChildActivity(
-		activity := Workflows.ReadActivity(loader := loader, node := reader.GetItem(node := items, index := TO_UDINT(i)))
+		activity := WorkflowConfiguration.ReadActivity(
+			loader := workflowContext,
+			node := reader.GetItem(node := items, index := TO_UDINT(i))
+		)
 	);
 END_FOR]]></ST>
       </Implementation>
@@ -184,9 +193,36 @@ PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
         </Implementation>
       </Get>
     </Property>
+    <Method Name="OnFailing" Id="{2c9df63c-cb43-4569-b314-a18d39d3d03c}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(*!
+<summary>Drains the child whose reset failed, or the selected running child for other failures.</summary>
+<param name="startFailing">TRUE on the initial failure call; FALSE on cyclic Execute calls in ACTIVE_FAILING.</param>
+*)
+METHOD PROTECTED OnFailing : ACTIVITY_FAILING_STATE
+VAR_INPUT
+	startFailing : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _ResettingChild = 0 THEN
+	OnFailing := SUPER^.OnFailing(startFailing := startFailing);
+	RETURN;
+END_IF
+
+OnFailing := AdvanceChildFailure(
+	activeChild := _ResettingChild,
+	startFailing := startFailing,
+	resetInProgress := TRUE
+);
+
+IF OnFailing = ACTIVITY_FAILING_STATE.WORK_FAILED THEN
+	_ResettingChild := 0;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
     <Method Name="OnResetting" Id="{7b20c640-7f05-4729-b6d4-37b7999c102f}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(*!
 <summary>Resets all non-ready child activities to PASSIVE_READY and clears the step selection.</summary>
+<description>On failure, retains the reset target separately from the running selection for cleanup.</description>
 <param name="startResetting">TRUE on the first Execute after RequestReset.</param>
 *)
 METHOD PROTECTED OnResetting : ACTIVITY_RESETTING_STATE
@@ -201,12 +237,17 @@ END_VAR]]></Declaration>
         <ST><![CDATA[FOR i := 0 TO _Children.Length - 1 DO
 	__QUERYINTERFACE(_Children.Get(index := i).AsObject(), childActivity);
 
-	IF childActivity <> 0 AND_THEN childActivity.State <> WORKFLOW_ELEMENT_STATE.PASSIVE_READY THEN
-		IF ResetChildActivity(childActivity := childActivity) = ACTIVITY_RESETTING_STATE.WORK_IN_PROGRESS THEN
-			OnResetting := ACTIVITY_RESETTING_STATE.WORK_IN_PROGRESS;
-			RETURN;
-		END_IF
+	_ResettingChild := childActivity;
+
+	IF _ResettingChild <> 0
+		AND_THEN _ResettingChild.State <> WORKFLOW_ELEMENT_STATE.PASSIVE_READY
+		AND_THEN ResetChildActivity(childActivity := _ResettingChild) = ACTIVITY_RESETTING_STATE.WORK_IN_PROGRESS
+	THEN
+		OnResetting := ACTIVITY_RESETTING_STATE.WORK_IN_PROGRESS;
+		RETURN;
 	END_IF
+
+	_ResettingChild := 0;
 END_FOR
 
 _CurrentActivityIndex := Workflows.NO_SELECTED_ACTIVITY_INDEX;
@@ -216,7 +257,7 @@ OnResetting := ACTIVITY_RESETTING_STATE.WORK_RESET;]]></ST>
     </Method>
     <Method Name="OnRunning" Id="{53e0829c-4dbd-4b85-a474-dd611d0f45cd}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(*!
-<summary>Advances the current child activity by one step and selects the next child upon completion.</summary>
+<summary>Advances the active child, then forwards loop control or selects the next child on completion.</summary>
 <param name="startRunning">TRUE on the initial call of a fresh start.</param>
 <param name="startResuming">TRUE on the initial call when resuming from suspension.</param>
 <param name="haltReason">Receives the child's HaltReason when the child halts.</param>
@@ -231,7 +272,8 @@ VAR_OUTPUT
 END_VAR
 VAR
 	activity : IActivity;
-	
+	startChild : BOOL;
+	loopControl : ACTIVITY_COMPLETION_REASON;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF _Children.Length = TOF_Core.SignedInt32.ZERO THEN
@@ -258,20 +300,22 @@ IF activity = 0 THEN
 	);
 END_IF
 
-IF startRunning OR_ELSE startResuming OR_ELSE _CurrentActivityStartPending THEN
-	_CurrentActivityStartPending := FALSE;
-	IF activity.RequestStart() AND_THEN activity.Busy THEN
-		activity.Execute();
+startChild := startRunning OR_ELSE startResuming OR_ELSE _CurrentActivityStartPending;
+_CurrentActivityStartPending := FALSE;
+OnRunning := AdvanceChildRunning(
+	childActivity := activity,
+	startChild := startChild,
+	haltReason => haltReason,
+	loopControl => loopControl
+);
+
+IF OnRunning = ACTIVITY_RUNNING_STATE.WORK_COMPLETED THEN
+	IF loopControl <> ACTIVITY_COMPLETION_REASON.NORMAL THEN
+		_CurrentActivityIndex := Workflows.NO_SELECTED_ACTIVITY_INDEX;
+		_CurrentActivityStartPending := FALSE;
+		RETURN;
 	END_IF
-ELSE
-	activity.Execute();
-END_IF
 
-OnRunning := MapChildRunningState(childState := activity.State);
-
-IF OnRunning = ACTIVITY_RUNNING_STATE.WORK_HALTED THEN
-	haltReason := activity.HaltReason;
-ELSIF OnRunning = ACTIVITY_RUNNING_STATE.WORK_COMPLETED THEN
 	selectNextActivity();
 
 	IF _CurrentActivityIndex >= TOF_Core.SignedInt32.ZERO THEN
@@ -356,7 +400,7 @@ IF OnStopping = ACTIVITY_STOPPING_STATE.WORK_HALTED THEN
 END_IF]]></ST>
       </Implementation>
     </Method>
-    <Method Name="selectNextActivity" Id="{7ad99828-ec1f-4f8b-bfdb-f4b31de1f87c}">
+    <Method Name="selectNextActivity" Id="{7ad99828-ec1f-4f8b-bfdb-f4b31de1f87c}" FolderPath="Service methods\">
       <Declaration><![CDATA[(* Selects the next child activity in sequence as pending, or clears the selection after the last child. *)
 METHOD PRIVATE selectNextActivity]]></Declaration>
       <Implementation>
@@ -399,11 +443,11 @@ VAR
 	i : DINT;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[Workflows.WriteConfigurationHeader(writer := writer, source := THIS^, displayName := Name, scope := THIS^);
+        <ST><![CDATA[WorkflowConfiguration.WriteNodeHeader(writer := writer, source := THIS^, displayName := Name, scope := THIS^);
 writer.BeginArray(name := 'children');
 
 FOR i := 0 TO _Children.Length - 1 DO
-	Workflows.WriteConfigurationObject(writer := writer, name := '', source := _Children.Get(index := i).AsObject());
+	WorkflowConfiguration.WriteNestedObject(writer := writer, name := '', source := _Children.Get(index := i).AsObject());
 END_FOR
 
 writer.EndArray();]]></ST>

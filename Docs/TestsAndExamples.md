@@ -25,7 +25,43 @@
 2. **`TwinCAT_OpenFramework_Samples`** — цілісні прикладні демонстрації:
    - `Intersection/` (`IntersectionController`, `TrafficLight`, `TerminalModels`, `HmiIntersectionController`) — кероване перехрестя з HMI і політиками.
    - `Workflow/` (`DemoWorkflowController`, `DemoWorkflow`, `MoveFromToActivity`) — побудова і виконання динамічного сценарію.
+   - `StaticWorkflow/` (`PackagingStation`, `WeighBoxActivity`) — статичний Workflow пакувальної станції з візуалізацією.
 3. **`TwinCAT_OpenFramework_Tests`** — модульні та регресійні тести на базі `TwinCAT_OpenFramework_Testing` (`TestRunner<N>`, `TestGroup<N>`, `SingleCycleTest`, `MultiCycleTest`). Контракти самого тестового фреймворку перевіряє незалежний `TestRunnerContractTest`.
+
+## Samples · Packaging Station
+
+Метод `Build` з’єднує вузли з полів `PackagingStation` і встановлює корінь після конфігурування.
+Під час складання списки дітей і оголошення змінних виділяють динамічну пам’ять.
+[PackagingStation.Build](../Sources/TwinCAT.OpenFramework.Samples/StaticWorkflow/Classes/PackagingStation.TcPOU#L130)
+
+У запущеному Samples відкрий `MainVisualization` і перейди на **Static workflow**.
+Вкладка **Dynamic workflow** відкриває динамічне демо.
+У групі **Next box** вибери радіокнопку **Readable barcode** або **Unreadable barcode**.
+Вибір задає режим наступної коробки. Натисни **Start/Resume**. На схемі коробка за 2 с
+проїжджає від подачі до ваг і сканера, де зупиняється на час вимірювань.
+Від початку зважування за циклу PLC 10 мс вага стабілізується приблизно
+за 1,2 с на **1250 g**, а сканер відповідає приблизно за 8 с активного часу.
+Від ваг до виходу коробка рухається 2 с. Спершу вона доїжджає середньою доріжкою до розгалуження.
+З читабельним кодом вона піднімається до принтера й прямує
+до **Dispatch**. З нечитабельним кодом відвід спрямовує її вниз до **Reject lane**.
+На виході **Dispatch** коробка має позначку етикетки. Поле **Box result** показує **Label printed**,
+а **Label / reject reason** містить **PKG-4026 / 1250 g**. На виході **Reject lane** коробка без етикетки,
+результат — **Rejected**, причина — **Unreadable barcode**.
+Рядок **Workflow status** показує стан виконання, наприклад **Workflow status: Completed**.
+
+**Suspend** зупиняє коробку на поточній позиції. Після **Start/Resume** вона продовжує з того самого місця.
+**Cancel** доводить активний прогін до **Cancelled** і фіксує коробку на схемі. Після завершення або
+скасування **Reset** повертає її до подачі. Перемикання вкладок не впливає на виконання.
+Зважування, зчитування, друк і відбракування використовують симульовані дані.
+Для змін, що переміщують зібрані вузли, обирай повне завантаження Samples. Статичний граф зберігає
+посилання між вузлами й потребує переініціалізації після релокації.
+[Обмеження статичного графа](../Guides/WorkflowConstruction.md#an-interrupted-build)
+
+Цільову ADS-перевірку запускають з Windows PowerShell 5.1 на ізольованому запущеному Samples у стані
+**Ready**, зі штатним циклом PLC 10 мс і без одночасних команд із візуалізації.
+Передай шлях до `TwinCAT.Ads.dll` для .NET Framework 4.x
+параметром `-AdsAssembly`. Для віддаленої цілі додай `-AmsNetId`. Типовий порт Samples — 866.
+[PackagingStationTest.ps1](../Sources/TwinCAT.OpenFramework.Samples/StaticWorkflow/PackagingStationTest.ps1)
 
 ## Автозапуск Tests у TwinCAT XAE
 
@@ -136,9 +172,8 @@ SingleCycleTestExample, MultiCycleTestExample, GroupedTestExample — 1, 1 і 2 
 
 Успадковані зауваження стосуються бібліотеки Testing. TestRunner._ChildCount, TestCase._Assert, _Outcome,
 _FailureMessage, _Elapsed, _CycleCount і MultiCycleTest._Timeout дублюють відповідні моніторингові
-властивості у Watch. TestGroup.TestCount заповнює _TestCount у геттері, тому перше читання може
-обійти вкладену групу й записати кеш. Усунення запису з моніторингового читання потребує окремого
-рішення щодо моменту підрахунку та доступності TestCount до першого запуску.
+властивості у Watch. На час огляду перше читання `TestGroup.TotalTestCount` могло обійти вкладені групи
+й записати кеш.
 
 У суміжних PROGRAM 10 полів _ClassName не мають hide попри наявність моніторингової властивості ClassName.
 У IOModelsExample чотири властивості BindingsConfigured, InputValid, InputUpdated і Voltage не мають
@@ -151,8 +186,8 @@ Watch у README для IOModelsExample. Символи прив’язки PDO �
 У 10 програмах приховано `_ClassName`. `IOModelsExample` показує властивості в Watch, і README використовує
 їхні публічні імена. У базових класах Testing додано `hide` до полів, які вже представлені властивостями.
 
-`TestGroup.TestCount` до першого успішного `Reset` обчислює кількість без запису. `Reset` зберігає кількість
-після скидання дочірніх елементів. Наступні читання повертають готове значення, включно з нулем.
-У сценарії `checkIndexedChildren` позитивний контроль читає два листки до `Reset`. Потім тест тимчасово
-прибирає один слот і вимагає помилку від читання, щоб виявити старий кеш у геттері. Після відновлення слота
-і успішного `Reset` кількість знову має дорівнювати двом. Статус виконання див. у [validation.md](../Audit/VALIDATION.md).
+`TestGroup.TotalTestCount` до першого успішного `PrepareForRun` обчислює кількість без запису.
+`PrepareForRun` зберігає кількість після підготовки дітей. Наступні читання повертають збережене значення,
+включно з нулем. Сценарій `checkIndexedChildren` очікує два листки до підготовки, виняток за відсутнього
+слота і знову два листки після відновлення слота, як до, так і після успішного `PrepareForRun`.
+[Статус перевірки](../Audit/VALIDATION.md#total-test-count-cache-2026-12-03).

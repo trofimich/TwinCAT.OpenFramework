@@ -15,6 +15,8 @@ One owner advances the queue. The queue borrows each child and controls its life
 Keep children alive, enqueue each only once and require <c>READY</c> at enqueue time. Only one child is active.
 The queue owns the list storage. It removes successful children and retains unsuccessful current and waiting
 entries until cleared or reset. An empty queue keeps running unless <c>StopWhenNoPendingTasks</c> is <c>TRUE</c>.
+A descendant selects storage when extending the queue. For example, <c>EXTENDS TaskQueue&lt;8&gt;</c>
+reserves eight entry slots in the instance. Zero selects dynamic storage.
 <h2>Stop and reuse</h2>
 Every stop reason advances the current child's cleanup before releasing the parent and leaves waiting tasks
 unstarted. The base <c>Task</c> records a processing exception and enters <c>STOPPING</c>.
@@ -31,10 +33,19 @@ Descendants overriding queue hooks must preserve the inherited queue operations.
 
 {attribute 'no_assign'}
 {attribute 'no_explicit_call' := 'do not call this function block directly'}
-FUNCTION_BLOCK ABSTRACT TaskQueue EXTENDS Task
+FUNCTION_BLOCK ABSTRACT TaskQueue
+VAR_GENERIC CONSTANT
+	{attribute 'hide'}
+	//! <summary>Inline entry capacity, including the current task. Zero selects dynamic storage.</summary>
+	_StaticCapacity : TOF_Core.DINT_LENGTH := 0;
+END_VAR
+EXTENDS Task
 VAR
+	// Both generic capacities are DINT_LENGTH; TwinCAT reports C0195 when forwarding the subrange.
+	{warning disable C0195}
 	{attribute 'hide'} 
-	_SubTasks : TOF_Collections.List<0>(0);
+	_SubTasks : TOF_Collections.List<_StaticCapacity>(valueValidator := 0);
+	{warning restore C0195}
 	
 	{attribute 'hide'} 
 	_CurrentTask : ITask;
@@ -53,9 +64,9 @@ END_VAR]]></Declaration>
       <Declaration><![CDATA[(*!
 <summary>Removes waiting entries without resetting or deleting child objects.</summary>
 <description>
-While RUNNING with a current task, retains that first entry and removes the rest. Otherwise clears all entries
-and the current reference. Does not request cancellation. A stopped unsuccessful current task is removed when
-clearing outside RUNNING.
+While RUNNING, including STOPPING, retains the current entry if present and removes the rest. Otherwise clears
+all entries and the current reference, including a retained unsuccessful child after STOPPED. Does not request
+cancellation.
 </description>
 *)
 METHOD FINAL ClearWaitingTasks
@@ -73,6 +84,22 @@ ELSE
 END_IF]]></ST>
       </Implementation>
     </Method>
+    <Property Name="Dynamic" Id="{727bf4f8-9fc7-43d2-9ab0-0a3863438e60}">
+      <Declaration><![CDATA[(*!
+<summary>Reports whether the queue uses dynamically growing entry storage.</summary>
+<description>
+Fixed-capacity specializations return FALSE. The result describes only the storage of queued references.
+</description>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL Dynamic : BOOL]]></Declaration>
+      <Get Name="Get" Id="{770e755f-ba51-4153-80cf-0c4e2b858906}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[Dynamic := _SubTasks.Dynamic;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
     <Method Name="EnqueueTask" Id="{dd1edab2-2601-428c-93c5-93955d43eb2f}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*!
 <summary>Appends a prepared borrowed task to the FIFO.</summary>
@@ -80,8 +107,8 @@ END_IF]]></ST>
 Null raises ArgumentNotSpecifiedException. READY and uniqueness are caller preconditions, not checked here.
 Keep the child alive and do not start, execute, cancel or reset it independently while queued. Removal
 transfers no ownership and does not reset or delete it. No queue-state guard is applied; Reset from STOPPED
-clears entries, so prepare the queue before filling it for reuse. Storage growth can raise terminal allocation
-failure.
+clears entries, so prepare the queue before filling it for reuse. A full fixed-capacity queue raises
+StaticCollectionFullException and preserves its entries. Dynamic growth can raise terminal allocation failure.
 </description>
 <param name="task">Live READY child whose lifecycle is delegated to the queue until removal.</param>
 *)
@@ -90,7 +117,6 @@ VAR_INPUT
 	task : ITask;
 END_VAR
 VAR
-	
 	taskAsGeneric : TOF_Core.GENERIC_VALUE;
 END_VAR]]></Declaration>
       <Implementation>
@@ -114,7 +140,7 @@ taskAsGeneric := TOF_Core.GenericValueFactory.FromParts(
 _SubTasks.AppendGeneric(value := taskAsGeneric);]]></ST>
       </Implementation>
     </Method>
-    <Method Name="getTaskByIndex" Id="{cd04d130-57fe-4818-a5b7-e32f1a5e2b67}">
+    <Method Name="getTaskByIndex" Id="{cd04d130-57fe-4818-a5b7-e32f1a5e2b67}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
 Resolves one stored entry to its task interface.
 
@@ -142,55 +168,6 @@ IF NOT __QUERYINTERFACE(taskInterface, getTaskByIndex) THEN
 		sourcePosition := __POSITION(),
 		message := "Can't convert task from _Tasks collection to ITask type"
 	);
-END_IF]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="OnStopping" Id="{535bd2ee-e5c8-4b16-a824-27dc49f7d538}" FolderPath="Overriden methods\">
-      <Declaration><![CDATA[(*!
-<summary>Cancels and advances the current child before the parent finishes stopping.</summary>
-<description>
-Called by the common STOPPING phase after any result or exception. Never starts waiting children. Requests
-Cancel while the child is RUNNING, then advances it once. A Cancel exception is contained so Execute still
-gets a chance to progress; the result remains BUSY for that call. Execute exceptions reach the base stopping
-handler, which retains the original result and retries. Refusal of Cancel does not imply completion.
-After the child finishes, returns ERROR with its final failure diagnostic if OnRunning did not already copy it.
-Both DONE and ERROR mean the active child no longer needs service. Descendants must finish their own
-required cleanup before propagating a terminal result. No child is removed or reset here.
-</description>
-<param name="stopReasonMessage">Receives the child's final failure diagnostic on ERROR.</param>
-*)
-METHOD PROTECTED OnStopping : TASK_STOPPING_RESULT
-VAR_IN_OUT
-	stopReasonMessage : TOF_Core.ERROR_MESSAGE;
-END_VAR
-VAR
-	cancelCallFailed : BOOL;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[IF _CurrentTask <> 0 AND_THEN _CurrentTask.State.Running THEN
-	__TRY
-		_CurrentTask.Cancel();
-	__CATCH
-		// Advance the child even if its cancellation request was interrupted.
-		cancelCallFailed := TRUE;
-	__ENDTRY
-
-	_CurrentTask.Execute();
-END_IF
-
-IF cancelCallFailed OR_ELSE (_CurrentTask <> 0 AND_THEN _CurrentTask.State.Running) THEN
-	RETURN;
-END_IF
-
-IF NOT _ChildFailureReportedDuringProcessing
-	AND_THEN _CurrentTask <> 0
-	AND_THEN _CurrentTask.State.Stopped
-	AND_THEN _CurrentTask.FinalStopReason.Failure
-THEN
-	stopReasonMessage := _CurrentTask.FinalStopReason.Message;
-	OnStopping := TASK_STOPPING_RESULT.ERROR;
-ELSE
-	OnStopping := TASK_STOPPING_RESULT.DONE;
 END_IF]]></ST>
       </Implementation>
     </Method>
@@ -279,6 +256,55 @@ IF _CurrentTask <> 0 THEN
 END_IF]]></ST>
       </Implementation>
     </Method>
+    <Method Name="OnStopping" Id="{535bd2ee-e5c8-4b16-a824-27dc49f7d538}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(*!
+<summary>Cancels and advances the current child before the parent finishes stopping.</summary>
+<description>
+Called by the common STOPPING phase after any result or exception. Never starts waiting children. Requests
+Cancel while the child is RUNNING, then advances it once. A Cancel exception is contained so Execute still
+gets a chance to progress; the result remains BUSY for that call. Execute exceptions reach the base stopping
+handler, which retains the original result and retries. Refusal of Cancel does not imply completion.
+After the child finishes, returns ERROR with its final failure diagnostic if OnRunning did not already copy it.
+Both DONE and ERROR mean the active child no longer needs service. Descendants must finish their own
+required cleanup before propagating a terminal result. No child is removed or reset here.
+</description>
+<param name="stopReasonMessage">Receives the child's final failure diagnostic on ERROR.</param>
+*)
+METHOD PROTECTED OnStopping : TASK_STOPPING_RESULT
+VAR_IN_OUT
+	stopReasonMessage : TOF_Core.ERROR_MESSAGE;
+END_VAR
+VAR
+	cancelCallFailed : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _CurrentTask <> 0 AND_THEN _CurrentTask.State.Running THEN
+	__TRY
+		_CurrentTask.Cancel();
+	__CATCH
+		// Advance the child even if its cancellation request was interrupted.
+		cancelCallFailed := TRUE;
+	__ENDTRY
+
+	_CurrentTask.Execute();
+END_IF
+
+IF cancelCallFailed OR_ELSE (_CurrentTask <> 0 AND_THEN _CurrentTask.State.Running) THEN
+	RETURN;
+END_IF
+
+IF NOT _ChildFailureReportedDuringProcessing
+	AND_THEN _CurrentTask <> 0
+	AND_THEN _CurrentTask.State.Stopped
+	AND_THEN _CurrentTask.FinalStopReason.Failure
+THEN
+	stopReasonMessage := _CurrentTask.FinalStopReason.Message;
+	OnStopping := TASK_STOPPING_RESULT.ERROR;
+ELSE
+	OnStopping := TASK_STOPPING_RESULT.DONE;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
     <Property Name="PendingTaskCount" Id="{2038ab95-2e50-4179-a754-1d1cc97697ad}">
       <Declaration><![CDATA[(*!
 <summary>Reports the number of entries still retained by the queue.</summary>
@@ -296,7 +322,7 @@ PROPERTY FINAL PendingTaskCount : DINT]]></Declaration>
         </Implementation>
       </Get>
     </Property>
-    <Method Name="removeCurrentTask" Id="{3d0dfaf2-e80b-4d5e-a44a-7f243e73f6b8}">
+    <Method Name="removeCurrentTask" Id="{3d0dfaf2-e80b-4d5e-a44a-7f243e73f6b8}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
 Removes the first queue entry and clears the current reference.
 

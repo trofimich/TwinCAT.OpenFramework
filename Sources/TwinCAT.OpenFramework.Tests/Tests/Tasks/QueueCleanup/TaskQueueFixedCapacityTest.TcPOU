@@ -1,0 +1,254 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="TaskQueueFixedCapacityTest" Id="{59bad0b0-d516-4c8f-bbe2-7f155b13dfc8}" SpecialFunc="None">
+    <Declaration><![CDATA[(*
+SPDX-FileCopyrightText: © 2026 Oleksandr Tiutyk <trofimich@gmail.com>
+SPDX-License-Identifier: MIT
+License: https://opensource.org/license/mit
+*)
+
+(* Checks the inline capacity and preservation of the current child during queue clearing. *)
+
+{attribute 'no_assign'}
+{attribute 'no_explicit_call' := 'do not call this function block directly'}
+FUNCTION_BLOCK FINAL TaskQueueFixedCapacityTest EXTENDS TOF_Testing.SingleCycleTest
+VAR_STAT
+	{attribute 'hide'}
+	_ClassName : STRING := __POUNAME();
+END_VAR
+VAR CONSTANT
+	// Allows the three synthetic stopping steps and a final observation.
+	_DrainBudget : INT := 4;
+END_VAR
+VAR
+	_Queue : QueueCleanupQueue(name := "Fixed queue");
+	_DynamicQueue : TOF_Tasks.StandardTaskQueue(name := "Dynamic queue");
+	_Current : QueueCleanupChild;
+	_Waiting : CounterTask(name := "Waiting child");
+	_Overflow : CounterTask(name := "Overflow child");
+END_VAR]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[]]></ST>
+    </Implementation>
+    <Folder Name="Overriden methods" Id="{392180e0-d40a-43af-8914-010135f0a78d}" />
+    <Folder Name="Service methods" Id="{34a46453-e3af-41ea-b096-65f06d9295f3}" />
+    <Method Name="ExecuteTest" Id="{fecaadff-c0e9-4a73-ba1e-d83c4ec84fb8}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[METHOD PROTECTED ExecuteTest
+VAR
+	i : INT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[Assert.ThatBool(
+	actual := NOT _Queue.Dynamic AND_THEN _DynamicQueue.Dynamic,
+	message := "A two-slot queue must be static and StandardTaskQueue must be dynamic"
+).IsTrue();
+Assert.ThatWideString(
+	actual := _Queue.Name,
+	message := "The fixed specialization must inherit the constructor name"
+).ToBe(expected := "Fixed queue");
+Assert.ThatWideString(
+	actual := _DynamicQueue.Name,
+	message := "The dynamic specialization must inherit the constructor name"
+).ToBe(expected := "Dynamic queue");
+
+_Queue.Enqueue(task := _Current);
+_Queue.Enqueue(task := _Waiting);
+
+IF NOT _Queue.Start() THEN
+	RecordFailure(message := "The prepared queue must accept Start");
+	RETURN;
+END_IF
+
+_Queue.ClearWaitingTasks();
+
+IF _Queue.PendingTaskCount <> 0 OR_ELSE NOT _Current.State.Ready OR_ELSE NOT _Waiting.State.Ready THEN
+	RecordFailure(message := "Clearing before the first Execute must remove both READY children");
+	RETURN;
+END_IF
+
+_Queue.Enqueue(task := _Current);
+_Queue.Enqueue(task := _Waiting);
+_Queue.Execute();
+
+IF NOT _Current.State.Running OR_ELSE NOT _Waiting.State.Ready OR_ELSE _Queue.PendingTaskCount <> 2 THEN
+	RecordFailure(message := "The two occupied slots must include the first, running child");
+	RETURN;
+END_IF
+
+checkOverflow();
+
+_Current.HoldCleanup := TRUE;
+
+IF NOT _Queue.Cancel() THEN
+	RecordFailure(message := "The running queue must accept Cancel");
+	RETURN;
+END_IF
+
+_Queue.Execute();
+
+IF NOT _Queue.State.Running
+	OR_ELSE NOT _Queue.RunningSubstate.Stopping
+	OR_ELSE NOT _Current.State.Running
+	OR_ELSE _Current.CompletedCleanupSteps <> 0
+THEN
+	RecordFailure(message := "Clearing must be exercised while the current child's stopping is held");
+	RETURN;
+END_IF
+
+_Queue.ClearWaitingTasks();
+_Queue.ClearWaitingTasks();
+Assert.ThatDInt(
+	actual := _Queue.PendingTaskCount,
+	message := "Repeated clearing during STOPPING must retain exactly the current slot"
+).ToBe(expected := 1);
+
+_Current.HoldCleanup := FALSE;
+
+FOR i := 1 TO 2 DO
+	_Queue.Execute();
+	Assert.ThatBool(
+		actual := _Queue.State.Running AND_THEN _Current.State.Running,
+		message := "The parent and current child must remain running before the third cleanup step"
+	).IsTrue();
+END_FOR
+
+_Queue.Execute();
+
+Assert.ThatBool(
+	actual := _Queue.State.Stopped
+		AND_THEN _Queue.FinalStopReason.ExternalCancel
+		AND_THEN _Current.State.Stopped
+		AND_THEN _Current.CompletedCleanupSteps = 3
+		AND_THEN _Waiting.State.Ready
+		AND_THEN _Waiting.Counter = 0,
+	message := "Only the current child must finish all cleanup steps before the queue stops"
+).IsTrue();
+
+_Queue.ClearWaitingTasks();
+Assert.ThatBool(
+	actual := _Queue.PendingTaskCount = 0 AND_THEN _Current.State.Stopped,
+	message := "Clearing after STOPPED must drop the retained slot without resetting its child"
+).IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="checkOverflow" Id="{dd18e554-eea9-4477-8b84-784621d906d5}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Uses a distinct READY child to isolate the fixed-capacity failure. *)
+METHOD PRIVATE checkOverflow
+VAR
+	exceptionCode : __SYSTEM.ExceptionCode;
+	caught : TOF_Core.IException;
+	fullException : TOF_Core.IStaticCollectionFullException;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[__TRY
+	_Queue.Enqueue(task := _Overflow);
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := caught <> 0 AND_THEN __QUERYINTERFACE(caught, fullException),
+	message := "A third task must raise StaticCollectionFullException"
+).IsTrue();
+Assert.ThatBool(
+	actual := _Queue.PendingTaskCount = 2 AND_THEN _Overflow.State.Ready,
+	message := "A rejected enqueue must preserve both slots and leave the new child READY"
+).IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="OnAfterTest" Id="{d198ed4d-0bef-42ad-8335-6d0793978701}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(* Drains and clears the fixture before resetting its children. *)
+METHOD PROTECTED OnAfterTest
+VAR
+	i : INT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Current.HoldCleanup := FALSE;
+
+IF _Queue.State.Running THEN
+	_Queue.Cancel();
+
+	FOR i := 1 TO _DrainBudget DO
+		IF NOT _Queue.State.Running THEN
+			EXIT;
+		END_IF
+
+		_Queue.Execute();
+	END_FOR
+END_IF
+
+IF NOT _Queue.Reset() THEN
+	RecordFailure(message := "The queue did not stop within the fixture cleanup budget");
+	RETURN;
+END_IF
+
+_Queue.ClearWaitingTasks();
+resetChild(task := _Current);
+resetChild(task := _Waiting);
+resetChild(task := _Overflow);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="resetChild" Id="{adab1304-18a9-4017-a772-c6ad73951e89}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Also drains a child stranded by a failed queue invariant, once the queue is empty. *)
+METHOD PRIVATE resetChild
+VAR_INPUT
+	task : TOF_Tasks.ITask;
+END_VAR
+VAR
+	i : INT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF task.State.Running THEN
+	task.Cancel();
+
+	FOR i := 1 TO _DrainBudget DO
+		IF NOT task.State.Running THEN
+			EXIT;
+		END_IF
+
+		task.Execute();
+	END_FOR
+END_IF
+
+IF NOT task.Reset() THEN
+	RecordFailure(message := "A former queue child must reset after fixture cleanup");
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="ClassName" Id="{a9636993-c6db-4239-aa28-07898299d990}">
+      <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
+PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{b5c7acb7-0d57-4988-8110-f6da427947dc}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[ClassName REF= _ClassName;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="NamespaceName" Id="{fd3b5c04-61c9-4b34-8aaa-8b8d933fb016}">
+      <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
+PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{48c4e291-4eb9-41f6-a3e0-6d70ceb252cd}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[NamespaceName REF= CurrentNamespace.Name;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="SelfSize" Id="{abbf25a0-a7e2-455c-a8f7-19850fc71566}">
+      <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
+PROPERTY SelfSize : ULINT]]></Declaration>
+      <Get Name="Get" Id="{c581bc96-ed05-4cd4-982e-cfa0a1dc1762}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[SelfSize := XSIZEOF(THIS^);]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+  </POU>
+</TcPlcObject>

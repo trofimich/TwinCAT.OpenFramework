@@ -10,10 +10,8 @@ License: https://opensource.org/license/mit
 (*!
 <summary>Evaluates relational or equality comparisons on workflow variables.</summary>
 <description>
-Standard elements resolve condition-local and ancestor bindings first, then evaluating activity/ancestor
-bindings, then workflow fallback. The condition-associated workflow precedes a distinct context workflow.
-Custom elements expose direct bindings through ILocalVariableLookup; legacy opaque lookups run after
-discoverable local scopes and before workflow fallback.
+Uses the enclosing activity's variable hierarchy. When unattached, uses the supplied activity hierarchy,
+or the associated workflow if no activity is supplied.
 Supports evaluating a workflow variable against a copied reference value, or comparing two workflow variables.
 Without a custom comparer, numeric pairs use GENERIC_VALUE.CompareTo across widths and signedness, including
 exact mixed integer/floating-point ordering. STRING/WSTRING pairs use its complete terminated-text ordering
@@ -21,7 +19,8 @@ across capacities and encodings. Other pairs require equal generic type categori
 TOF_Comparison.StandardComparers; unequal categories raise GenericConversionNotSupportedException before
 payload comparison. Equal categories retain their concrete comparer rules, including byte ordering for
 USER_DEFINED, storage-address ordering for POINTER_TO and natural OBJECT ordering through IComparable.
-Explicit comparer bindings persist a workflow-owned configuration or an external key.
+Use $Workflows.BindEmbeddedComparer or $Workflows.BindExternalComparer to bind a custom comparer for a saved recipe.
+Configure in the owning PLC task while the associated workflow is not busy.
 A custom comparer receives both descriptors unchanged and defines its own supported representations.
 Descriptors must describe live readable storage matching their categories; strings must be terminated within
 their storage. Operands remain borrowed during evaluation. Comparer and conversion exceptions propagate
@@ -33,7 +32,7 @@ Raises an exception when evaluated before configuration or when a referenced var
 {attribute 'no_explicit_call' := 'do not call this function block directly'}
 {attribute 'enable_dynamic_creation'}
 FUNCTION_BLOCK CompareVariableCondition EXTENDS Condition
-	IMPLEMENTS ICompareVariableCondition, TOF_Core.IConfigurationSerializable
+	IMPLEMENTS IWorkflowComparerBindingTarget, TOF_Core.IConfigurationSerializable
 VAR_STAT
 	{attribute 'hide'}
 	_ClassName : STRING := __POUNAME();
@@ -43,10 +42,12 @@ VAR
 
 	_SecondVariableName : STRING;
 
+	{attribute 'hide'}
 	_Operator : COMPARISON_OPERATOR := COMPARISON_OPERATOR.EQUAL;
 
 	_ReferenceValue : TOF_Core.GENERIC_VALUE;
 
+	{attribute 'hide'}
 	_Comparer : TOF_Core.IComparer;
 	_BindingKind : DEPENDENCY_BINDING_KIND;
 	_ExternalKey : STRING;
@@ -57,6 +58,7 @@ END_VAR]]></Declaration>
       <ST><![CDATA[]]></ST>
     </Implementation>
     <Folder Name="Overriden methods" Id="{3914a872-5b91-4e78-bc41-7298efda5192}" />
+    <Folder Name="Service methods" Id="{ca8f7f82-e88d-4454-b515-b58d110174c5}" />
     <Property Name="ClassName" Id="{fab625c7-99bf-4544-8456-04904e433ff5}">
       <Declaration><![CDATA[(*!
 <summary>Borrows the initialized class name used in diagnostics.</summary>
@@ -74,7 +76,73 @@ PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
         </Implementation>
       </Get>
     </Property>
-    <Method Name="compareOperands" Id="{4a82c915-7b38-4d91-8e24-3f60d18c7b52}">
+    <Method Name="BindComparer" Id="{c47797a3-9f62-4704-9ea7-0f3af2d1e9c4}">
+      <Declaration><![CDATA[(*!
+<summary>Installs a comparer binding for a saved recipe.</summary>
+<description>
+Follows $IWorkflowComparerBindingTarget.BindComparer. The workflow retains an accepted embedded comparer
+until workflow disposal, including after this condition is rebound.
+</description>
+<param name="comparer">Comparer instance to use.</param>
+<param name="kind">EMBEDDED or EXTERNAL_KEY.</param>
+<param name="key">External resolver key, or an empty string for an embedded comparer.</param>
+*)
+METHOD BindComparer
+VAR_INPUT
+	comparer : TOF_Core.IComparer;
+	kind : DEPENDENCY_BINDING_KIND;
+	key : STRING;
+END_VAR
+VAR
+	ownerWorkflow : IWorkflow;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[validateNotBusy(sourcePOUName := __POUNAME());
+
+IF comparer = 0 THEN
+	throwComparerBindingError(sourcePOUName := __POUNAME(), message := "Comparer binding requires a live dependency");
+END_IF
+
+CASE kind OF
+	DEPENDENCY_BINDING_KIND.EMBEDDED:
+		IF key <> '' THEN
+			throwComparerBindingError(
+				sourcePOUName := __POUNAME(),
+				message := "Embedded comparer binding requires an empty key"
+			);
+		END_IF
+
+		ownerWorkflow := Workflow;
+
+		IF ownerWorkflow = 0 THEN
+			throwComparerBindingError(
+				sourcePOUName := __POUNAME(),
+				message := "Workflow does not accept embedded dependencies"
+			);
+		END_IF
+
+		ownerWorkflow.AttachEmbeddedDependency(dependency := comparer, node := THIS^);
+
+	DEPENDENCY_BINDING_KIND.EXTERNAL_KEY:
+		IF key = '' THEN
+			throwComparerBindingError(
+				sourcePOUName := __POUNAME(),
+				message := "External comparer binding requires a key"
+			);
+		END_IF
+ELSE
+	throwComparerBindingError(
+		sourcePOUName := __POUNAME(),
+		message := "Expected an embedded or externally keyed comparer binding"
+	);
+END_CASE
+
+_Comparer := comparer;
+_BindingKind := kind;
+_ExternalKey := key;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="compareOperands" Id="{4a82c915-7b38-4d91-8e24-3f60d18c7b52}" FolderPath="Service methods\">
       <Declaration><![CDATA[(* Dispatches operand comparison through the configured comparer or built-in type rules. *)
 METHOD PRIVATE compareOperands : TOF_Core.COMPARISON_RESULT
 VAR_INPUT
@@ -120,13 +188,8 @@ END_IF]]></ST>
     </Method>
     <Property Name="Comparer" Id="{c5cee58f-97b1-4e3b-b4c0-30a32d650a18}">
       <Declaration><![CDATA[(*!
-<summary>Gets or sets the borrowed custom ordering strategy, or zero to select automatic pair dispatch.</summary>
-<description>
-A non-null comparer must remain alive while used and accept the resolved operand representations. It receives
-both descriptors unchanged, bypassing automatic numeric/text ordering and equal-category validation. Its
-exceptions propagate without fallback; replacing the comparer does not alter the configured operands.
-Direct assignment clears any persistent binding role. Zero selects built-in comparison.
-</description>
+<summary>Returns the active custom comparer, or zero when automatic comparison is selected.</summary>
+<description>The returned interface is borrowed. Use $SetComparer to change the strategy for execution.</description>
 *)
 {attribute 'monitoring' := 'call'}
 PROPERTY Comparer : TOF_Core.IComparer]]></Declaration>
@@ -136,31 +199,22 @@ PROPERTY Comparer : TOF_Core.IComparer]]></Declaration>
           <ST><![CDATA[Comparer := _Comparer;]]></ST>
         </Implementation>
       </Get>
-      <Set Name="Set" Id="{6b4dfd9b-b143-4b69-a963-52f482393721}">
-        <Declaration><![CDATA[VAR
-END_VAR]]></Declaration>
-        <Implementation>
-          <ST><![CDATA[validateNotBusy(sourcePOUName := __POUNAME());
-
-_Comparer := Comparer;
-_BindingKind := DEPENDENCY_BINDING_KIND.UNSPECIFIED;
-_ExternalKey := '';]]></ST>
-        </Implementation>
-      </Set>
     </Property>
-    <Method Name="Configure" Id="{807ed91f-00e7-440c-9ac7-14b98571059f}">
+    <Method Name="ConfigureWithValue" Id="{807ed91f-00e7-440c-9ac7-14b98571059f}">
       <Declaration><![CDATA[(*!
-<summary>Configures the condition to compare a workflow variable with a literal reference value.</summary>
+<summary>Configures the condition to compare a workflow variable with a copied reference value.</summary>
 <description>
+The associated workflow, if any, must not be busy. The name, operator and presence of the source
+are checked before replacing the previous configuration. A failed copy leaves the condition unconfigured.
 Operand compatibility is checked during evaluation, when both descriptors are resolved. Automatic numeric
 and text pairs use GENERIC_VALUE.CompareTo; other automatic pairs require equal generic categories. A custom
 comparer defines its own supported pairs. Evaluation does not update the configured operands or operator.
 </description>
 <param name="firstVariableName">Non-empty name of the workflow variable to evaluate.</param>
 <param name="comparisonOperator">Relational or equality operator to apply.</param>
-<param name="referenceValue">Literal reference value to compare against.</param>
+<param name="referenceValue">Value whose contents are copied during this call.</param>
 *)
-METHOD Configure
+METHOD ConfigureWithValue
 VAR_INPUT
 	firstVariableName : STRING;
 	comparisonOperator : COMPARISON_OPERATOR;
@@ -187,72 +241,7 @@ PROPERTY Configured : BOOL]]></Declaration>
         </Implementation>
       </Get>
     </Property>
-    <Method Name="ConfigureEmbeddedComparer" Id="{373fefe4-0983-4fb9-ae88-2fdb9b5452b3}">
-      <Declaration><![CDATA[(*!
-<summary>Adopts a fresh workflow-owned comparer.</summary>
-<description>Requires a ready node in a workflow and a dynamic serializable instance available for exclusive transfer.
-The workflow owns it on success. A duplicate in the same workflow raises before changing this node.</description>
-*)
-METHOD ConfigureEmbeddedComparer
-VAR_INPUT
-	comparer : TOF_Core.IComparer;
-END_VAR
-VAR
-	owner : IEmbeddedDependencyOwner;
-	ownerWorkflow : IWorkflow;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[validateNotBusy(sourcePOUName := __POUNAME());
-
-ownerWorkflow := Workflow;
-
-IF ownerWorkflow = 0 OR_ELSE NOT __QUERYINTERFACE(ownerWorkflow, owner) THEN
-	WorkflowExceptions.ThrowWorkflowConfiguration(
-		sourceNamespaceName := NamespaceName,
-		sourceClassName := ClassName,
-		sourcePOUName := __POUNAME(),
-		sourcePosition := __POSITION(),
-		message := "Workflow does not accept embedded dependencies"
-	);
-END_IF
-
-owner.AttachEmbeddedDependency(dependency := comparer, node := THIS^);
-
-_Comparer := comparer;
-_BindingKind := DEPENDENCY_BINDING_KIND.EMBEDDED;
-_ExternalKey := '';]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="ConfigureExternalComparer" Id="{f918a814-f5e0-4db2-b780-ed73abc88c05}">
-      <Declaration><![CDATA[(*!
-<summary>Binds an externally owned comparer.</summary>
-<description>Requires a live dependency and a nonempty stable key. Several nodes may borrow the same external instance.
-The provider keeps it alive. Rejection preserves the previous binding.</description>
-*)
-METHOD ConfigureExternalComparer
-VAR_INPUT
-	comparer : TOF_Core.IComparer;
-	key : STRING;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[validateNotBusy(sourcePOUName := __POUNAME());
-
-IF comparer = 0 OR_ELSE key = '' THEN
-	WorkflowExceptions.ThrowWorkflowConfiguration(
-		sourceNamespaceName := NamespaceName,
-		sourceClassName := ClassName,
-		sourcePOUName := __POUNAME(),
-		sourcePosition := __POSITION(),
-		message := "External binding requires a live dependency and a key"
-	);
-END_IF
-
-_Comparer := comparer;
-_BindingKind := DEPENDENCY_BINDING_KIND.EXTERNAL_KEY;
-_ExternalKey := key;]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="configureLiteral" Id="{af599852-b872-4e81-a5b5-d50914aea5ab}">
+    <Method Name="configureLiteral" Id="{af599852-b872-4e81-a5b5-d50914aea5ab}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
 Validates the names and copies the typed literal operand.
 
@@ -306,10 +295,11 @@ _Operator := comparisonOperator;
 _Configured := TRUE;]]></ST>
       </Implementation>
     </Method>
-    <Method Name="ConfigureVariable" Id="{63fdf89f-287b-4c38-9b3b-f718981db849}">
+    <Method Name="ConfigureWithVariable" Id="{63fdf89f-287b-4c38-9b3b-f718981db849}">
       <Declaration><![CDATA[(*!
 <summary>Configures the condition to compare two workflow variables.</summary>
 <description>
+The associated workflow, if any, must not be busy. An invalid argument preserves the previous configuration.
 Operand compatibility is checked during evaluation, when both descriptors are resolved. Automatic numeric
 and text pairs use GENERIC_VALUE.CompareTo; other automatic pairs require equal generic categories. A custom
 comparer defines its own supported pairs. Evaluation does not update the configured operands or operator.
@@ -318,7 +308,7 @@ comparer defines its own supported pairs. Evaluation does not update the configu
 <param name="comparisonOperator">Relational or equality operator to apply.</param>
 <param name="secondVariableName">Non-empty name of the second (right-hand) workflow variable.</param>
 *)
-METHOD ConfigureVariable
+METHOD ConfigureWithVariable
 VAR_INPUT
 	firstVariableName : STRING;
 	comparisonOperator : COMPARISON_OPERATOR;
@@ -380,7 +370,7 @@ VAR_INPUT
 	context : TOF_Core.IConfigurationDeserializationContext;
 END_VAR
 VAR
-	loader : IWorkflowLoader;
+	workflowContext : IWorkflowDeserializationContext;
 	firstVariableName : STRING;
 	secondVariableName : STRING;
 	sourceNode : TOF_Core.CONFIGURATION_NODE;
@@ -393,13 +383,19 @@ VAR
 	exceptionCode : __SYSTEM.ExceptionCode;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[loader := WorkflowConfigurationSerializer.ResolveWorkflowLoader(context := context);
-Workflows.ReadConfigurationHeader(reader := reader, node := node, target := THIS^, scope := THIS^);
+        <ST><![CDATA[workflowContext := WorkflowConfiguration.ResolveDeserializationContext(context := context);
+WorkflowConfiguration.ReadNodeHeader(reader := reader, node := node, target := THIS^, scope := 0);
 
-firstVariableName := Workflows.ReadName(reader := reader, node := reader.GetField(node := node, name := 'first'));
-loader.AddRequiredVariable(scope := THIS^, name := firstVariableName);
-operatorText := Workflows.ReadName(reader := reader, node := reader.GetField(node := node, name := 'operator'));
-comparison := Workflows.ParseComparisonOperator(rawOperator := operatorText);
+firstVariableName := WorkflowConfiguration.ReadString(
+	reader := reader,
+	node := reader.GetField(node := node, name := 'first')
+);
+workflowContext.RegisterVariableRequirement(scope := THIS^, name := firstVariableName);
+operatorText := WorkflowConfiguration.ReadString(
+	reader := reader,
+	node := reader.GetField(node := node, name := 'operator')
+);
+comparison := WorkflowConfiguration.ParseComparisonOperator(rawOperator := operatorText);
 
 sourceNode := reader.FindField(node := node, name := 'second');
 valueNode := reader.FindField(node := node, name := 'value');
@@ -415,11 +411,15 @@ IF (sourceNode.Handle = 0) = (valueNode.Handle = 0) THEN
 END_IF
 
 IF sourceNode.Handle <> 0 THEN
-	secondVariableName := Workflows.ReadName(reader := reader, node := sourceNode);
-	loader.AddRequiredVariable(scope := THIS^, name := secondVariableName);
-	ConfigureVariable(firstVariableName := firstVariableName, comparisonOperator := comparison, secondVariableName := secondVariableName);
+	secondVariableName := WorkflowConfiguration.ReadString(reader := reader, node := sourceNode);
+	workflowContext.RegisterVariableRequirement(scope := THIS^, name := secondVariableName);
+	ConfigureWithVariable(
+		firstVariableName := firstVariableName,
+		comparisonOperator := comparison,
+		secondVariableName := secondVariableName
+	);
 ELSE
-	literal := Workflows.ReadLiteral(reader := reader, node := valueNode);
+	literal := WorkflowConfiguration.ReadOwnedLiteral(reader := reader, node := valueNode);
 	storage := literal.pValue;
 
 	__TRY
@@ -440,11 +440,11 @@ END_IF
 comparerNode := reader.FindField(node := node, name := 'comparer');
 
 IF comparerNode.Handle <> 0 THEN
-	loader.BindDependency(node := comparerNode, target := THIS^, isTask := FALSE);
+	workflowContext.BindComparer(node := comparerNode, target := THIS^);
 END_IF]]></ST>
       </Implementation>
     </Method>
-    <Method Name="evaluateComparisonResult" Id="{6b19d428-3c57-4e92-a814-2f70e38c9d61}">
+    <Method Name="evaluateComparisonResult" Id="{6b19d428-3c57-4e92-a814-2f70e38c9d61}" FolderPath="Service methods\">
       <Declaration><![CDATA[(* Evaluates the configured relational or equality operator against a comparison result. *)
 METHOD PRIVATE evaluateComparisonResult : BOOL
 VAR_INPUT
@@ -610,7 +610,7 @@ OnEvaluate := evaluateComparisonResult(comparisonResult := comparisonResult);]]>
     </Method>
     <Property Name="Operator" Id="{5b497c96-2374-4bde-82a8-17a76eb8cb98}">
       <Declaration><![CDATA[(*!
-<summary>Gets or sets the comparison operator.</summary>
+<summary>Returns the configured comparison operator.</summary>
 *)
 {attribute 'monitoring' := 'call'}
 PROPERTY Operator : COMPARISON_OPERATOR]]></Declaration>
@@ -620,16 +620,6 @@ PROPERTY Operator : COMPARISON_OPERATOR]]></Declaration>
           <ST><![CDATA[Operator := _Operator;]]></ST>
         </Implementation>
       </Get>
-      <Set Name="Set" Id="{71481cab-9031-402b-85b2-c2601863c13d}">
-        <Declaration><![CDATA[VAR
-END_VAR]]></Declaration>
-        <Implementation>
-          <ST><![CDATA[validateNotBusy(sourcePOUName := __POUNAME());
-validateOperator(comparisonOperator := Operator, sourcePOUName := __POUNAME());
-
-_Operator := Operator;]]></ST>
-        </Implementation>
-      </Set>
     </Property>
     <Property Name="SecondVariableName" Id="{5cfa2b48-ea7a-4c15-8755-e130e52052b1}">
       <Declaration><![CDATA[(*!
@@ -674,9 +664,9 @@ VAR
 	operatorText : STRING;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[Workflows.WriteConfigurationHeader(writer := writer, source := THIS^, displayName := Name, scope := THIS^);
+        <ST><![CDATA[WorkflowConfiguration.WriteNodeHeader(writer := writer, source := THIS^, displayName := Name, scope := 0);
 IF _Comparer <> 0 THEN
-	Workflows.WriteDependency(
+	WorkflowConfiguration.WriteDependencyBinding(
 		writer := writer,
 		role := 'comparer',
 		kind := _BindingKind,
@@ -692,7 +682,7 @@ writer.WriteValue(
 	data := ADR(_FirstVariableName),
 	size := SIZEOF(_FirstVariableName)
 );
-operatorText := Workflows.FormatComparisonOperator(comparisonOperator := _Operator);
+operatorText := WorkflowConfiguration.FormatComparisonOperator(comparisonOperator := _Operator);
 writer.WriteValue(
 	name := 'operator',
 	valueType := TOF_Core.CONFIGURATION_VALUE_TYPE.TYPE_STRING,
@@ -708,11 +698,53 @@ IF _SecondVariableName <> '' THEN
 		size := SIZEOF(_SecondVariableName)
 	);
 ELSE
-	Workflows.WriteConfigurationLiteral(writer := writer, name := 'value', value := _ReferenceValue.AsAnyType());
+	WorkflowConfiguration.WriteLiteral(writer := writer, name := 'value', value := _ReferenceValue.AsAnyType());
 END_IF]]></ST>
       </Implementation>
     </Method>
-    <Method Name="validateNotBusy" Id="{2e58c419-7a36-4d82-b915-3c40d28e7f61}">
+    <Method Name="SetComparer" Id="{12110bf6-2d75-4911-9a46-0c6de250b682}">
+      <Declaration><![CDATA[(*!
+<summary>Sets the custom comparer for execution, or selects automatic comparison if zero is supplied.</summary>
+<description>
+Use in the owning PLC task. The associated workflow, if any, must not be busy.
+Changes only the comparer binding.
+A nonzero comparer is borrowed. Its provider keeps it alive while used. It receives both descriptors
+unchanged and defines its supported representations. Comparer exceptions propagate to the caller.
+This operation clears the persistence role, even for the same instance. A nonzero execution-only
+comparer cannot be saved in a recipe until an explicit recipe binding is installed.
+</description>
+<param name="comparer">Borrowed strategy, or zero to select automatic comparison.</param>
+*)
+METHOD SetComparer
+VAR_INPUT
+	comparer : TOF_Core.IComparer;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[validateNotBusy(sourcePOUName := __POUNAME());
+
+_Comparer := comparer;
+_BindingKind := DEPENDENCY_BINDING_KIND.UNSPECIFIED;
+_ExternalKey := '';]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="throwComparerBindingError" Id="{9aaee4b6-d83f-4f86-aea1-5a57cee49193}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Reports a rejected comparer binding at its call site. *)
+METHOD PRIVATE throwComparerBindingError
+VAR_INPUT
+	sourcePOUName : STRING;
+	message : WSTRING(255);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[WorkflowExceptions.ThrowWorkflowConfiguration(
+	sourceNamespaceName := NamespaceName,
+	sourceClassName := ClassName,
+	sourcePOUName := sourcePOUName,
+	sourcePosition := __POSITION(),
+	message := message
+);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="validateNotBusy" Id="{2e58c419-7a36-4d82-b915-3c40d28e7f61}" FolderPath="Service methods\">
       <Declaration><![CDATA[(* Rejects configuration mutation while the associated workflow is active. *)
 METHOD PRIVATE validateNotBusy
 VAR_INPUT
@@ -735,7 +767,7 @@ IF ownerWorkflow <> 0 AND_THEN ownerWorkflow.Busy THEN
 END_IF]]></ST>
       </Implementation>
     </Method>
-    <Method Name="validateOperator" Id="{8c41b529-3d48-4e91-a726-5f30c18e9d42}">
+    <Method Name="validateOperator" Id="{8c41b529-3d48-4e91-a726-5f30c18e9d42}" FolderPath="Service methods\">
       <Declaration><![CDATA[(* Validates that comparisonOperator is a defined COMPARISON_OPERATOR enumeration value. *)
 METHOD PRIVATE validateOperator
 VAR_INPUT

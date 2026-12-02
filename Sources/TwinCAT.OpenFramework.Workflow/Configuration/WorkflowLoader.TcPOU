@@ -13,7 +13,7 @@ License: https://opensource.org/license/mit
 *)
 
 {attribute 'no_explicit_call' := 'do not call this function block directly'}
-FUNCTION_BLOCK WorkflowLoader EXTENDS TOF_Core.Object IMPLEMENTS IWorkflowLoader
+FUNCTION_BLOCK WorkflowLoader EXTENDS TOF_Core.Object IMPLEMENTS IWorkflowDeserializationContext
 VAR_STAT
 	_ClassName : STRING := __POUNAME();
 END_VAR
@@ -27,6 +27,7 @@ VAR
 	_RequiredVariables : POINTER TO VARIABLE_REQUIREMENT;
 END_VAR]]></Declaration>
     <Implementation><ST><![CDATA[]]></ST></Implementation>
+    <Folder Name="Service methods" Id="{4bc68e31-b9f0-413a-9787-745efa3e4450}" />
     <Property Name="ClassName" Id="{8284a0ba-33b3-445e-9b51-b7f8f5d457bd}">
       <Declaration><![CDATA[(*!
 <summary>Borrows the initialized class name used in diagnostics.</summary>
@@ -78,7 +79,7 @@ PROPERTY SelfSize : ULINT]]></Declaration>
         </Implementation>
       </Get>
     </Property>
-    <Method Name="clearLoad" Id="{6348b39f-f60d-4223-9c12-621cbd6a088c}">
+    <Method Name="clearLoad" Id="{6348b39f-f60d-4223-9c12-621cbd6a088c}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
 Clears borrowed state and releases pending name checks.
 
@@ -107,7 +108,8 @@ END_WHILE]]></ST>
       <Declaration><![CDATA[(*!
 <summary>Builds a separate workflow, validates its bindings and transfers ownership on success.</summary>
 <description>Does not start execution. The caller owns the returned dynamic workflow and must release it.
-Partial graphs are disposed on failure.</description>
+Partial graphs are disposed on failure. Conditions accept an absent or empty variables array.
+Condition declarations raise a workflow configuration exception before binding and publication.</description>
 <param name="reader">Active configuration reader.</param>
 <param name="root">Root configuration node of the workflow.</param>
 <param name="factory">Optional custom workflow element factory.</param>
@@ -164,7 +166,10 @@ IF version <> 1 THEN
 	);
 END_IF
 
-typeName := Workflows.ReadTypeName(reader := reader, node := reader.GetField(node := root, name := 'type'));
+typeName := WorkflowConfiguration.ReadQualifiedTypeName(
+	reader := reader,
+	node := reader.GetField(node := root, name := 'type')
+);
 _Reader := reader;
 _ElementFactory := factory;
 _DependencyFactory := dependencyFactory;
@@ -206,7 +211,12 @@ __TRY
 	entry := _RequiredVariables;
 
 	WHILE entry <> 0 DO
-		found := entry^.Scope.TryGetVariable(name := entry^.Name, variable => variable);
+		IF entry^.Condition <> 0 THEN
+			found := entry^.Condition.TryGetVariable(name := entry^.Name, variable => variable);
+		ELSE
+			found := entry^.Scope.TryGetVariable(name := entry^.Name, variable => variable);
+		END_IF
+
 		TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 
 		IF NOT found THEN
@@ -266,10 +276,11 @@ END_VAR
 VAR
 	typeName : STRING(255);
 	element : IWorkflowElement;
+	condition : ICondition;
 	serializable : TOF_Core.IConfigurationSerializable;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[typeName := Workflows.ReadTypeName(
+        <ST><![CDATA[typeName := WorkflowConfiguration.ReadQualifiedTypeName(
 	reader := _Reader,
 	node := _Reader.GetField(node := node, name := 'type')
 );
@@ -285,27 +296,34 @@ IF NOT __QUERYINTERFACE(element, serializable) THEN
 	);
 END_IF
 
+// Validate even if a custom condition deserializer does not use WorkflowConfiguration.ReadNodeHeader.
+IF __QUERYINTERFACE(element, condition) THEN
+	WorkflowConfiguration.ValidateConditionDeclarations(reader := _Reader, node := node);
+END_IF
+
 serializable.Deserialize(reader := _Reader, node := node, context := THIS^);
 ReadElement := element;]]></ST>
       </Implementation>
     </Method>
-    <Method Name="AddRequiredVariable" Id="{45b85b64-01a9-49ba-81c7-1aa74cd68f99}">
+    <Method Name="RegisterVariableRequirement" Id="{45b85b64-01a9-49ba-81c7-1aa74cd68f99}">
       <Declaration><![CDATA[(*!
 <summary>Records a required variable operand for lookup after the tree has been attached.</summary>
 <description>Use within one synchronous load.</description>
-<param name="scope">Scope requiring the variable.</param>
+<param name="scope">Activity, condition or workflow requiring the variable.</param>
 <param name="name">Variable name.</param>
 *)
-METHOD AddRequiredVariable
+METHOD RegisterVariableRequirement
 VAR_INPUT
-	scope : IVariableLookup;
+	scope : TOF_Core.IObject;
 	name : STRING;
 END_VAR
 VAR
 	entry : POINTER TO VARIABLE_REQUIREMENT;
+	variableOwner : IWorkflowLifecycle;
+	condition : ICondition;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF scope = 0 OR_ELSE name = '' THEN
+        <ST><![CDATA[IF name = '' OR_ELSE scope = 0 THEN
 	WorkflowExceptions.ThrowWorkflowConfiguration(
 		sourceNamespaceName := NamespaceName,
 		sourceClassName := ClassName,
@@ -315,49 +333,95 @@ END_VAR]]></Declaration>
 	);
 END_IF
 
+IF NOT __QUERYINTERFACE(scope, condition) AND_THEN NOT __QUERYINTERFACE(scope, variableOwner) THEN
+	WorkflowExceptions.ThrowWorkflowConfiguration(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "Required variable needs an activity, condition or workflow context"
+	);
+END_IF
+
 entry := __NEW(VARIABLE_REQUIREMENT);
 
 IF entry = 0 THEN
 	TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
 END_IF
 
-entry^.Scope := scope;
+entry^.Scope := variableOwner;
+entry^.Condition := condition;
 entry^.Name := name;
 entry^.Next := _RequiredVariables;
 _RequiredVariables := entry;]]></ST>
       </Implementation>
     </Method>
-    <Method Name="BindDependency" Id="{e36e70c3-0558-4b71-a09b-7e7078467507}">
+    <Method Name="BindTask" Id="{B9952C32-34D6-4F38-A344-00F9C07A87CB}">
       <Declaration><![CDATA[(*!
-<summary>Restores an embedded configuration or resolves a borrowed external key.</summary>
-<description>Use within one synchronous load. Handles borrow the active document and expire when it is replaced.</description>
-<param name="node">Dependency configuration node.</param>
-<param name="target">Target workflow element receiving the dependency.</param>
-<param name="isTask">TRUE for task dependency, FALSE for comparer.</param>
+<summary>Restores a task binding during the active load.</summary>
+<description>Follows $IWorkflowDeserializationContext.BindTask for the current graph and document.</description>
+<param name="node">Dependency node in the active document.</param>
+<param name="target">Node that accepts the restored task binding.</param>
 *)
-METHOD BindDependency
+METHOD BindTask
 VAR_INPUT
 	node : TOF_Core.CONFIGURATION_NODE;
-	target : IWorkflowElement;
-	isTask : BOOL;
+	target : IWorkflowTaskBindingTarget;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[bindDependency(node := node, taskTarget := target, comparerTarget := 0);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="BindComparer" Id="{DB2F0FFE-1630-44BD-80D2-578979C8B409}">
+      <Declaration><![CDATA[(*!
+<summary>Restores a comparer binding during the active load.</summary>
+<description>Follows $IWorkflowDeserializationContext.BindComparer for the current graph and document.</description>
+<param name="node">Dependency node in the active document.</param>
+<param name="target">Node that accepts the restored comparer binding.</param>
+*)
+METHOD BindComparer
+VAR_INPUT
+	node : TOF_Core.CONFIGURATION_NODE;
+	target : IWorkflowComparerBindingTarget;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[bindDependency(node := node, taskTarget := 0, comparerTarget := target);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="bindDependency" Id="{e36e70c3-0558-4b71-a09b-7e7078467507}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Restores one dependency and releases an embedded instance if its binding fails. *)
+METHOD PRIVATE bindDependency
+VAR_INPUT
+	node : TOF_Core.CONFIGURATION_NODE;
+	taskTarget : IWorkflowTaskBindingTarget;
+	comparerTarget : IWorkflowComparerBindingTarget;
 END_VAR
 VAR
 	typeField : TOF_Core.CONFIGURATION_NODE;
 	keyField : TOF_Core.CONFIGURATION_NODE;
 	configuration : TOF_Core.CONFIGURATION_NODE;
 	embedded : BOOL;
+	kind : DEPENDENCY_BINDING_KIND;
 	key : STRING;
 	typeName : STRING(255);
 	object : TOF_Core.IObject;
 	task : TOF_Tasks.ITask;
-	invoke : IInvokeTaskActivity;
-	condition : ICompareVariableCondition;
 	comparer : TOF_Core.IComparer;
 	serializable : TOF_Core.IConfigurationSerializable;
 	exceptionCode : __SYSTEM.ExceptionCode;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[keyField := _Reader.FindField(node := node, name := 'key');
+        <ST><![CDATA[IF taskTarget = 0 AND_THEN comparerTarget = 0 THEN
+	WorkflowExceptions.ThrowWorkflowConfiguration(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "A dependency binding requires a target node"
+	);
+END_IF
+
+keyField := _Reader.FindField(node := node, name := 'key');
 typeField := _Reader.FindField(node := node, name := 'type');
 configuration := _Reader.FindField(node := node, name := 'configuration');
 embedded := NOT _Reader.IsPresent(node := keyField);
@@ -385,7 +449,8 @@ IF embedded THEN
 		);
 	END_IF
 
-	typeName := Workflows.ReadTypeName(reader := _Reader, node := typeField);
+	typeName := WorkflowConfiguration.ReadQualifiedTypeName(reader := _Reader, node := typeField);
+	kind := DEPENDENCY_BINDING_KIND.EMBEDDED;
 	object := _DependencyFactory.CreateDependency(typeName := typeName);
 ELSE
 	IF _Resolver = 0 THEN
@@ -398,8 +463,9 @@ ELSE
 		);
 	END_IF
 
-	key := Workflows.ReadName(reader := _Reader, node := keyField);
-	object := _Resolver.ResolveExternal(key := key);
+	key := WorkflowConfiguration.ReadString(reader := _Reader, node := keyField);
+	kind := DEPENDENCY_BINDING_KIND.EXTERNAL_KEY;
+	object := _Resolver.FindExternalDependency(key := key);
 END_IF
 
 __TRY
@@ -429,8 +495,8 @@ __TRY
 		serializable.Deserialize(reader := _Reader, node := configuration, context := THIS^);
 	END_IF
 
-	IF isTask THEN
-		IF NOT __QUERYINTERFACE(target, invoke) OR_ELSE NOT __QUERYINTERFACE(object, task) THEN
+	IF taskTarget <> 0 THEN
+		IF NOT __QUERYINTERFACE(object, task) THEN
 			WorkflowExceptions.ThrowWorkflowConfiguration(
 				sourceNamespaceName := NamespaceName,
 				sourceClassName := ClassName,
@@ -440,13 +506,9 @@ __TRY
 			);
 		END_IF
 
-		IF embedded THEN
-			invoke.ConfigureEmbeddedTask(task := task);
-		ELSE
-			invoke.ConfigureExternalTask(task := task, key := key);
-		END_IF
+		taskTarget.BindTask(task := task, kind := kind, key := key);
 	ELSE
-		IF NOT __QUERYINTERFACE(target, condition) OR_ELSE NOT __QUERYINTERFACE(object, comparer) THEN
+		IF NOT __QUERYINTERFACE(object, comparer) THEN
 			WorkflowExceptions.ThrowWorkflowConfiguration(
 				sourceNamespaceName := NamespaceName,
 				sourceClassName := ClassName,
@@ -456,11 +518,7 @@ __TRY
 			);
 		END_IF
 
-		IF embedded THEN
-			condition.ConfigureEmbeddedComparer(comparer := comparer);
-		ELSE
-			condition.ConfigureExternalComparer(comparer := comparer, key := key);
-		END_IF
+		comparerTarget.BindComparer(comparer := comparer, kind := kind, key := key);
 	END_IF
 __CATCH(exceptionCode)
 	IF embedded AND_THEN object <> 0 THEN

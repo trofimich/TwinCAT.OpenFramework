@@ -57,12 +57,14 @@ request a fresh run of the same instance, subject to the provider's admission ru
 
 ## Update ADS and online-change clients
 
-`TASK_RUNNING_SUBSTATE.PROCESSING` still has value **1** and `STOPPING` has value **3**. Remove bindings and
-branches for values **0** and **2** and refresh the ADS symbol handles and type information after deployment.
+`TASK_RUNNING_SUBSTATE.PROCESSING` now has value **0** and `STOPPING` has value **1**. Update numeric
+`RunningSubstate.Value` bindings and comparisons when deploying the new libraries. The old value **1** meant
+`PROCESSING`, and the old value **3** meant `STOPPING`. Remove handling for the retired resource phases and
+refresh ADS symbol handles and type information after deployment.
 Interpret a task's phase only while `State.Running` is TRUE. A standalone unbound view returns FALSE from both
 predicates and `PROCESSING` from `Value`. Use the public state and diagnostic properties when rebinding.
 
-Drain file tasks, queues and loggers before deployment. An old binary or saved instance with the removed
-phases needs migration with the rest of the library set. For the first target verification, use a fresh
-download. Verify subsequent online changes with drained instances and observe view rebinding and file reuse
-on the new build. [FileSystem online-change procedure](FileSystemOnlineChange.md)
+Drain file tasks, queues and loggers before deployment. Use a fresh download when switching encodings so live
+instances start with the new values. Migrate any saved task instances that use the old encoding before restoring
+them. Verify subsequent online changes between builds with the same encoding using drained instances, and
+observe view rebinding and file reuse on the new build. [FileSystem online-change procedure](FileSystemOnlineChange.md)
