@@ -1,104 +1,104 @@
-# Workflow: актуальний статус і контракти впровадження
+# Workflow: current status and implementation contracts
 
 <a id="workflow-ads-array-activities-2026-12-05"></a>
 
-## 2026-12-05. Масиви в активностях ADS
+## 2026-12-05. Arrays in ADS activities
 
-Власник доручив підтримати одновимірні масиви фіксованої довжини у двох
-наявних активностях. Локальний масив має бути оголошений як власна змінна
-Workflow або Activity. Пошук спочатку визначає змінну за чинними правилами
-областей, а внутрішня роль надає метадані лише для її точного буфера.
-Через ранню перевірку форми масиви можуть використовувати той самий API
-адресації та формат JSON v1, що й скаляри.
+The owner instructed supporting one-dimensional fixed-length arrays in the two
+existing activities. A local array must be declared as an own variable of the
+Workflow or Activity. Lookup first determines the variable by the current scope
+rules, and the internal role provides metadata only for its exact buffer.
+Because the shape is validated early, arrays can use the same addressing API
+and JSON v1 format as scalars.
 
-Фіксований вбудований буфер вміщує до 4096 байтів на активність.
-Ця межа обмежує час копіювання за цикл і дозволяє підготувати весь буфер
-без виділення пам’яті під час обміну. Власник конфігурації узгоджує
-тип і кількість елементів з віддаленою змінною. Запис використовує
-знімок усіх елементів, читання переносить дані після успішної повної
-відповіді. Чинний контракт Online Change зберігається.
+The fixed embedded buffer holds up to 4096 bytes per activity.
+This limit bounds the copying time per cycle and allows the whole buffer to be
+prepared without allocating memory during the exchange. The configuration owner
+matches the type and element count with the remote variable. A write uses a
+snapshot of all elements; a read transfers data after a successful complete
+response. The current Online Change contract is preserved.
 
-Реалізовано у вихідному коді та оглянуто статично. Target Build 4026 —
-**UNKNOWN**. [План](../../Audit/PLAN.md#workflow-ads-array-activities-2026-12-05) ·
-[Перевірки](../../Audit/VALIDATION.md#workflow-ads-array-activities-2026-12-05)
+Implemented in the source code and reviewed statically. Target Build 4026 —
+**UNKNOWN**. [Plan](../../Audit/PLAN.md#workflow-ads-array-activities-2026-12-05) ·
+[Checks](../../Audit/VALIDATION.md#workflow-ads-array-activities-2026-12-05)
 
 <a id="workflow-ads-variable-activities-2026-12-05"></a>
 
-## 2026-12-05. Активності читання й запису ADS
+## 2026-12-05. ADS read and write activities
 
-Власник доручив реалізувати запропоновані `ReadAdsVariableActivity` і
-`WriteAdsVariableActivity`. Обидва типи підтримують явний вибір між
-ім’ям експортованого символу й числовою парою ADS. Ім’я є рекомендованою
-адресою PLC-змінної, бо зберігається при зміні її адреси. Числовий режим
-потрібен для пристроїв і сервісів із власною картою ADS. Автоматичне
-перемикання на числову адресу після помилки символу могло б записати іншу змінну.
+The owner instructed implementing the proposed `ReadAdsVariableActivity` and
+`WriteAdsVariableActivity`. Both types support an explicit choice between an
+exported symbol name and a numeric ADS pair. The name is the recommended
+PLC variable address because it survives a change of that address. The numeric
+mode is needed for devices and services with their own ADS map. Automatic
+fallback to the numeric address after a symbol error could write a different variable.
 
-Символьний режим використовує handle у межах одного виконання. Кеш між виконаннями
-заощадив би запити, але вимагав би окремої інвалідації та обслуговування ресурсу.
-Перша версія передає фіксовані скаляри, бере знімок для запису й відкладає
-публікацію читання до повного успіху. Після відправлення запису втрата відповіді
-залишає його віддалений результат невідомим. Автоматичного повтору немає.
-Перед Online Change або знищенням власник доводить операцію до пасивного стану.
+Symbol mode uses a handle within one execution. A cache across executions would
+save requests but would require separate invalidation and resource maintenance.
+The first version transfers fixed scalars, takes a snapshot for writing and defers
+publication of a read until complete success. After a write is sent, a lost response
+leaves its remote result unknown. There is no automatic retry.
+Before Online Change or destruction, the owner brings the operation to a passive state.
 
-У JSON v1 додано два типи активностей на чинній залежності `Tc2_System`.
-Реалізовано у вихідному коді. Збірка, виконання й Online Change — **UNKNOWN**.
-[План](../../Audit/PLAN.md#workflow-ads-variable-activities-2026-12-05) ·
-[Посібник](../../Guides/WorkflowConstruction.md#transferring-workflow-variables-over-ads)
+Two activity types were added to JSON v1 on the existing `Tc2_System` dependency.
+Implemented in the source code. Build, execution and Online Change — **UNKNOWN**.
+[Plan](../../Audit/PLAN.md#workflow-ads-variable-activities-2026-12-05) ·
+[Guide](../../Guides/WorkflowConstruction.md#transferring-workflow-variables-over-ads)
 
 <a id="workflow-execution-timeout-2026-12-05"></a>
 
-## 2026-12-05. Опційний ліміт виконання IActivity
+## 2026-12-05. Optional IActivity execution limit
 
-Власник доручив додати `ExecutionTimeout` до `IActivity` після обговорення
-лімітів листка, композита, Try та Catch. Властивість спільна для всіх
-активностей. Ліміт композита потрібен для сумарного часу, навіть якщо кожен
-окремий крок вкладається у свій бюджет. Варіант лише для листків не давав
-би такого обмеження для послідовності, циклу або відновлення.
+The owner instructed adding `ExecutionTimeout` to `IActivity` after discussing
+limits for a leaf, a composite, Try and Catch. The property is shared by all
+activities. A composite limit is needed for the total time, even if each
+individual step fits its own budget. A leaf-only option would not give such
+a limit for a sequence, a loop or recovery.
 
-`Activity` перевіряє увімкнений бюджет перед робочим кроком і використовує
-штатний шлях відмови та очищення. Фази поза `ACTIVE_RUNNING` не витрачають
-бюджет. Власний ліміт композита враховує його час у `ACTIVE_RUNNING`,
-зокрема внутрішнє очікування дітей, поки композит у цій фазі. Зупинка після
-відмови залишається під відповідальністю тих самих lifecycle hooks. Окремий
-ліміт Catch обмежує лише відновлення, а його прострочення передається
-назовні. Діагностика Try залишається у `CaughtError` Catch-гілки до Reset.
+`Activity` checks the enabled budget before the work step and uses the
+regular failure and cleanup path. Phases outside `ACTIVE_RUNNING` do not consume
+the budget. A composite's own limit counts its time in `ACTIVE_RUNNING`,
+including internal waiting for children while the composite is in that phase. Stopping after
+a failure remains the responsibility of the same lifecycle hooks. A separate
+Catch limit bounds only recovery, and its expiry is propagated outward. Try
+diagnostics remain in the `CaughtError` of the Catch branch until Reset.
 
-Зміна інтерфейсу вимагає повторної збірки та реалізації властивості в
-зовнішніх FB, що напряму реалізують `IActivity`. JSON v1 отримав опційне
-поле `executionTimeout`. За його відсутності ліміт вимкнений.
-Реалізовано у вихідному коді. Збірка й виконання в Build 4026 — **UNKNOWN**.
-[План](../../Audit/PLAN.md#workflow-execution-timeout-2026-12-05) ·
-[Перевірки](../../Audit/VALIDATION.md#workflow-execution-timeout-2026-12-05)
+The interface change requires a rebuild and implementation of the property in
+external FBs that implement `IActivity` directly. JSON v1 received an optional
+`executionTimeout` field. If it is absent, the limit is disabled.
+Implemented in the source code. Build and execution in Build 4026 — **UNKNOWN**.
+[Plan](../../Audit/PLAN.md#workflow-execution-timeout-2026-12-05) ·
+[Checks](../../Audit/VALIDATION.md#workflow-execution-timeout-2026-12-05)
 
 <a id="workflow-binding-targets-and-condition-name-2026-12-05"></a>
 
-## 2026-12-05. Цілі прив’язування та умова рівності
+## 2026-12-05. Binding targets and the equality condition
 
-Власник погодив `IWorkflowTaskBindingTarget` і `IWorkflowComparerBindingTarget`.
-Вони називають активність та умову, які приймають прив’язку. Методи `BindTask`
-і `BindComparer`, правила позичення й передача володіння збережені.
+The owner approved `IWorkflowTaskBindingTarget` and `IWorkflowComparerBindingTarget`.
+They name the activity and the condition that accept a binding. The `BindTask`
+and `BindComparer` methods, the borrowing rules and the ownership transfer are preserved.
 
-Власник також погодив `VariableEqualsValueCondition` та `IVariableEqualsValueCondition`
-із міграцією наявних рецептів. Семантика порівняння та залишок конфігурації JSON v1
-збережені. У кожної відповідної вкладеної умови поле `type` переходить із
-`TOF_Workflow.VariableHasValueCondition` на `TOF_Workflow.VariableEqualsValueCondition`.
-Це явна міграція даних перед завантаженням. Убудований рецепт у тестовій фікстурі
-мігровано. Власні ST-споживачі переходять на нові назви й перебудовуються.
-Рішення щодо назви фабрики очікує обговорення. Build 4026 — **UNKNOWN**.
-[Інструкція для рецептів](../../Guides/WorkflowConstruction.md#loading-and-saving-workflow-configurations-json) ·
-[Самоогляд](../../Audit/VALIDATION.md#workflow-binding-targets-and-condition-name-2026-12-05)
+The owner also approved `VariableEqualsValueCondition` and `IVariableEqualsValueCondition`
+with the migration of the existing recipes. The comparison semantics and the rest of the JSON v1
+configuration are preserved. In each respective nested condition the `type` field changes from
+`TOF_Workflow.VariableHasValueCondition` to `TOF_Workflow.VariableEqualsValueCondition`.
+This is an explicit data migration before loading. The embedded recipe in the test fixture
+was migrated. Custom ST consumers switch to the new names and are rebuilt.
+The decision on the factory name awaits discussion. Build 4026 — **UNKNOWN**.
+[Recipe instructions](../../Guides/WorkflowConstruction.md#loading-and-saving-workflow-configurations-json) ·
+[Self-review](../../Audit/VALIDATION.md#workflow-binding-targets-and-condition-name-2026-12-05)
 
 <a id="workflow-interface-renames-2026-12-05"></a>
 
-## 2026-12-05. Уточнення назв інтерфейсів і членів Workflow
+## 2026-12-05. Refined names of Workflow interfaces and members
 
-Власник погодив сім перейменувань у чаті. Назви уточнюють локальність пошуку,
-передачу володіння, обсяг логування, критерій завершення Parallel, джерело
-присвоєння, відкладену перевірку змінних і пошук зовнішньої залежності.
+The owner approved seven renames in chat. The names clarify lookup locality,
+ownership transfer, logging scope, the Parallel completion criterion, the assignment
+source, deferred variable validation and external dependency lookup.
 
-| Область | Попереднє ім’я | Нове ім’я |
+| Area | Previous name | New name |
 | --- | --- | --- |
-| Внутрішня роль умови | `IConditionBindingLookup` | `IConditionLocalBindingLookup` |
+| Internal condition role | `IConditionBindingLookup` | `IConditionLocalBindingLookup` |
 | `IWorkflow` | `RegisterChild(child := …)` | `RegisterDynamicElement(element := …)` |
 | `IWorkflow` | `LogStateChanges` | `LogLifecycleRequestsAndTransitions` |
 | `IParallelActivity` | `Mode` | `JoinMode` |
@@ -106,686 +106,694 @@ Workflow або Activity. Пошук спочатку визначає змін�
 | `IWorkflowDeserializationContext` | `AddRequiredVariable` | `RegisterVariableRequirement` |
 | `IWorkflowDependencyResolver` | `ResolveExternal` | `FindExternalDependency` |
 
-Міграція пряма. Користувацькі виклики та реалізації публічних інтерфейсів
-переходять на нові імена й перебудовуються. Символьні звернення до перейменованих
-властивостей в ADS або Watch слід оновити. GUID декларацій, поля екземплярів,
-семантика методів і поля та ідентифікатори типів рецептів JSON v1 збережено.
-Реалізовано в джерелах. Build 4026 — **UNKNOWN**.
-[Самоогляд і сценарії](../../Audit/VALIDATION.md#workflow-interface-renames-2026-12-05)
+The migration is direct. Custom calls and implementations of the public interfaces
+switch to the new names and are rebuilt. Symbolic references to the renamed
+properties in ADS or Watch should be updated. Declaration GUIDs, instance fields,
+method and field semantics and JSON v1 recipe type identifiers are preserved.
+Implemented in the sources. Build 4026 — **UNKNOWN**.
+[Self-review and scenarios](../../Audit/VALIDATION.md#workflow-interface-renames-2026-12-05)
 
 <a id="workflow-interface-consolidation-2026-12-05"></a>
 
-## 2026-12-05. Володіння залежностями та копіювання діагностики в основних інтерфейсах
+## 2026-12-05. Dependency ownership and diagnostics copying in the core interfaces
 
-Власник погодив перенесення в чаті й доручив реалізацію. `AttachEmbeddedDependency`
-належить `IWorkflow`, бо обидві штатні прив’язки вже працюють із цим типом, а
-нащадки `Workflow` успадковують прийняття залежностей. `CopyFailError` належить
-`IWorkflowLifecycle` поруч із `FailError`, бо копіювання спільне для Workflow та
-активностей. Вилучені `IEmbeddedDependencyOwner` і `IWorkflowDiagnostics`
-дозволяли реалізаціям базових інтерфейсів пропускати ці операції.
+The owner approved the move in chat and instructed implementation. `AttachEmbeddedDependency`
+belongs to `IWorkflow`, because both standard bindings already work with this type, and
+`Workflow` descendants inherit dependency acceptance. `CopyFailError` belongs to
+`IWorkflowLifecycle` next to `FailError`, because copying is shared by Workflow and
+activities. The removed `IEmbeddedDependencyOwner` and `IWorkflowDiagnostics`
+allowed implementations of the base interfaces to skip these operations.
 
-Сигнатури й тіла методів збережено. Успішне приєднання передає виключне володіння
-до очищення Workflow. Виняток залишає свіжу залежність у викликача. Контракт
-`RegisterChild` з окремою відповідальністю за очищення вузла збережено.
-`CopyFailError` копіює поточний знімок у незалежне сховище викликача.
-Формат рецепта JSON v1 і контракт `IConfigurationSerializable` збережено.
+Signatures and method bodies are preserved. Successful attachment transfers exclusive ownership
+until Workflow cleanup. An exception leaves the fresh dependency with the caller. The
+`RegisterChild` contract with separate responsibility for node cleanup is preserved.
+`CopyFailError` copies the current snapshot into independent caller storage.
+The JSON v1 recipe format and the `IConfigurationSerializable` contract are preserved.
 
-Зовнішні споживачі вилучених типів переходять на `IWorkflow` і
-`IWorkflowLifecycle` чи похідні типи. Власні реалізації цих базових
-інтерфейсів мають підтримати відповідні методи. Проєкти споживачів потребують
-повторної збірки. Реалізовано в джерелах, Build 4026 — **UNKNOWN**.
-[Статичний самоогляд і цільові перевірки](../../Audit/VALIDATION.md#workflow-interface-consolidation-2026-12-05)
+External consumers of the removed types switch to `IWorkflow` and
+`IWorkflowLifecycle` or derived types. Custom implementations of these base
+interfaces must support the respective methods. Consumer projects require
+a rebuild. Implemented in the sources, Build 4026 — **UNKNOWN**.
+[Static self-review and target checks](../../Audit/VALIDATION.md#workflow-interface-consolidation-2026-12-05)
 
 <a id="workflow-task-boundary-oom-2026-12-05"></a>
 
-## 2026-12-05. Термінальний OOM на межі Workflow
+## 2026-12-05. Terminal OOM at the Workflow boundary
 
-Стандартний `Workflow` підіймає термінальний OOM на вході в `Execute` і
-`Request*` та перед продовженням після callback, який може повернутися зі
-зведеним латчем. Після такого повернення з before-hook корінь не викликається.
-Після такого повернення з кореня Workflow не відновлює власні декларації й не
-викликає after-hook. Після звичайного винятку перед after-hook чинний шлях
-діагностики зберігається. Перевірки відбуваються в задачі-власнику.
+The standard `Workflow` raises terminal OOM on entry to `Execute` and
+`Request*` and before continuing after a callback that may return with
+a set latch. After such a return from the before-hook, the root is not called.
+After such a return from the root, Workflow does not restore its own declarations and does not
+call the after-hook. After a regular exception before the after-hook, the current diagnostics
+path is preserved. The checks occur in the owner task.
 
-Реалізовано у вихідному коді та додано ізольовані сценарії. Збірка, виконання
-й вартість синхронізованих перевірок на Build 4026 — **UNKNOWN**.
-[Перевірки](../../Audit/VALIDATION.md#workflow-coordinator-simplification-2026-12-05)
+Implemented in the source code, and isolated scenarios were added. Build, execution
+and the cost of the synchronized checks on Build 4026 — **UNKNOWN**.
+[Checks](../../Audit/VALIDATION.md#workflow-coordinator-simplification-2026-12-05)
 
 <a id="workflow-configuration-simplification-2026-12-05"></a>
 
-## 2026-12-05. Контекст десеріалізації Workflow
+## 2026-12-05. Workflow deserialization context
 
-Власник доручив реалізувати спрощення API конфігурації. `WorkflowLoader.Load` є
-входом для завантаження рецепта. Для штатного графа достатньо читача й кореневого
-вузла. Чотири опційні аргументи залишають фабрики, пошук позичених залежностей
-і прив’язування PLC-змінних незалежними.
+The owner instructed implementing the configuration API simplification. `WorkflowLoader.Load` is
+the entry point for loading a recipe. For a standard graph, the reader and the root
+node are enough. Four optional arguments keep factories, lookup of borrowed dependencies
+and PLC variable binding independent.
 
-Всередині `Deserialize` вузли отримують `IWorkflowDeserializationContext` через
-контекст Core. Типізовані `BindTask` і `BindComparer` приймають відповідну роль
-для рецепта. Вони викликають ті самі операції прив’язування, що й фасад `Workflows`.
-Приватний метод читає вбудовану конфігурацію або зовнішній ключ і звільняє свіжий
-вбудований об’єкт при відмові до передачі володіння. Зовнішня залежність залишається
-позиченою. Формат JSON v1 і сигнатуру `Load` збережено.
+Inside `Deserialize`, nodes receive `IWorkflowDeserializationContext` through the
+Core context. The typed `BindTask` and `BindComparer` accept the respective role
+for a recipe. They call the same binding operations as the `Workflows` facade.
+A private method reads the embedded configuration or an external key and releases the fresh
+embedded object on a failure before ownership transfer. The external dependency remains
+borrowed. The JSON v1 format and the `Load` signature are preserved.
 
-Зовнішні ST-реалізації, які використовували `IWorkflowLoader` або `BindDependency`,
-переходять на новий інтерфейс і типізовані методи. Перевірки у Build 4026 — **UNKNOWN**.
-[Посібник](../../Guides/WorkflowConstruction.md#loading-and-saving-workflow-configurations-json) ·
-[Перевірки](../../Audit/VALIDATION.md#workflow-configuration-simplification-2026-12-05)
+External ST implementations that used `IWorkflowLoader` or `BindDependency`
+switch to the new interface and the typed methods. Checks in Build 4026 — **UNKNOWN**.
+[Guide](../../Guides/WorkflowConstruction.md#loading-and-saving-workflow-configurations-json) ·
+[Checks](../../Audit/VALIDATION.md#workflow-configuration-simplification-2026-12-05)
 
 <a id="compare-variable-configuration-api-2026-12-05"></a>
 
-## 2026-12-05. Налаштування порівняння змінних
+## 2026-12-05. Variable comparison configuration
 
-Власник доручив реалізувати простіший інтерфейс без сумісності зі старими ST-викликами.
-`ICompareVariableCondition` приймає копію еталона через `ConfigureWithValue` або ім’я
-живої змінної через `ConfigureWithVariable`. Єдиний метод з універсальним операндом
-вимагав би додаткового типу чи перевірки взаємовиключних параметрів. Оператор задають
-разом з операндами. Гетери `Operator` та `Comparer` залишаються доступними.
+The owner instructed implementing a simpler interface without compatibility with the old ST calls.
+`ICompareVariableCondition` accepts a copy of the reference through `ConfigureWithValue` or the name
+of a live variable through `ConfigureWithVariable`. A single method with a universal operand
+would require an additional type or checks of mutually exclusive parameters. The operator is set
+together with the operands. The `Operator` and `Comparer` getters remain available.
 
-`SetComparer` задає позичену стратегію для виконання. Нуль обирає автоматичне
-порівняння. Для рецепта ST використовує `Workflows.BindEmbeddedComparer` або
-`Workflows.BindExternalComparer`. Ці виклики й завантажувач передають прив’язку через
-`IWorkflowComparerBinding`. Вбудований
-компаратор переходить у володіння Workflow тільки після успішного прийняття.
-Для зовнішнього рецепт зберігає ключ, а застосунок забезпечує час життя.
+`SetComparer` sets a borrowed strategy for execution. Zero selects automatic
+comparison. For an ST recipe use `Workflows.BindEmbeddedComparer` or
+`Workflows.BindExternalComparer`. These calls and the loader pass the binding through
+`IWorkflowComparerBinding`. An embedded
+comparer becomes owned by the Workflow only after successful acceptance.
+For an external one, the recipe keeps the key and the application ensures the lifetime.
 
-Міграція ST змінює назви викликів, а присвоєння `Comparer` замінює на `SetComparer`.
-Рецепти використовують чинний формат JSON v1. Реалізовано у вихідному коді.
-Збірка й виконання на Build 4026 — **UNKNOWN**.
-[Перевірки](../../Audit/VALIDATION.md#compare-variable-configuration-api-2026-12-05)
+The ST migration changes call names and replaces `Comparer` assignment with `SetComparer`.
+Recipes use the current JSON v1 format. Implemented in the source code.
+Build and execution on Build 4026 — **UNKNOWN**.
+[Checks](../../Audit/VALIDATION.md#compare-variable-configuration-api-2026-12-05)
 
 <a id="activity-state-publication-2026-12-05"></a>
 
-## 2026-12-05. Стан публікує базовий Activity
+## 2026-12-05. The base Activity publishes state
 
-Власник доручив замінити захищений `SetNewState` приватним `setState` і вилучити
-`_PreviousState` та `_StateChanged` без збереження сумісності для цих членів.
-Базовий FB публікує стан після прийнятої команди або результату фазового хука.
-Нащадки повідомляють результат через `OnRunning`, `OnStopping`, `OnResetting`
-або `OnFailing`. Журнал описує вже виконаний перехід.
+The owner instructed replacing the protected `SetNewState` with a private `setState` and removing
+`_PreviousState` and `_StateChanged` without compatibility for these members.
+The base FB publishes the state after an accepted command or a phase-hook result.
+Descendants report the result through `OnRunning`, `OnStopping`, `OnResetting`
+or `OnFailing`. The log describes a transition that has already happened.
 
-Успішний Reset відновлює власні значення на тих самих адресах до `PASSIVE_READY`.
-Успішний робочий крок доставляє підготовлений Break або Continue активному
-ексклюзивному батькові до `PASSIVE_COMPLETED`. Відмова доставки переходить
-до обробки винятку, а terminal OOM має пріоритет. Команда належить одному
-робочому кроку й очищається також після його винятку. Це зберігає чинні API
-життєвого циклу, маршрут передавання та формат рецептів.
+A successful Reset restores the own values at the same addresses before `PASSIVE_READY`.
+A successful work step delivers a prepared Break or Continue to the active exclusive
+parent before `PASSIVE_COMPLETED`. A delivery failure goes
+to exception handling, and terminal OOM has priority. The command belongs to one
+work step and is also cleared after its exception. This preserves the current lifecycle
+APIs, the propagation route and the recipe format.
 
-Реалізовано у вихідному коді. Збірка й виконання на Build 4026 — **UNKNOWN**.
-[Перевірки](../../Audit/VALIDATION.md#activity-state-publication-2026-12-05)
+Implemented in the source code. Build and execution on Build 4026 — **UNKNOWN**.
+[Checks](../../Audit/VALIDATION.md#activity-state-publication-2026-12-05)
 
 <a id="activity-configured-api-2026-12-05"></a>
 
-## 2026-12-05. Стан конфігурації окремих активностей
+## 2026-12-05. Configuration state of individual activities
 
-Власник доручив вилучити `Configured` із `IAssignVariableActivity`, `IWaitConditionActivity`
-та `IInvokeTaskActivity` і відповідних FB. Публічний гетер можна повернути за потреби
-конкретного споживача. Виклики `Configure` і контракти `IWorkflow.Configured` та
-`ICondition.Configured` збережено. Споживачі вилучених гетерів мають оновити код.
+The owner instructed removing `Configured` from `IAssignVariableActivity`, `IWaitConditionActivity`
+and `IInvokeTaskActivity` and the respective FBs. The public getter can be returned if a
+specific consumer needs it. The `Configure` calls and the `IWorkflow.Configured` and
+`ICondition.Configured` contracts are preserved. Consumers of the removed getters must update their code.
 
-У `InvokeTaskActivity` відсутність `_Task` визначає стан без прив’язки. Обидва шляхи
-прив’язки записують задачу після успішних перевірок. У `WaitConditionActivity` і
-`AssignVariableActivity` внутрішня ознака відрізняє успішне налаштування від часткового:
-присвоєння батьківської активності умові або створення копії літерала може завершитися
-винятком, коли поля ще містять дані незавершеної або попередньої конфігурації.
+In `InvokeTaskActivity`, the absence of `_Task` defines the unbound state. Both binding
+paths write the task after successful checks. In `WaitConditionActivity` and
+`AssignVariableActivity`, an internal flag distinguishes successful configuration from partial:
+assignment of the parent activity to the condition or creation of a literal copy can end with
+an exception while the fields still contain data from an incomplete or previous configuration.
 
-Реалізовано у вихідному коді. Build 4026 — **UNKNOWN**.
-[Перевірки](../../Audit/VALIDATION.md#activity-configured-api-2026-12-05)
+Implemented in the source code. Build 4026 — **UNKNOWN**.
+[Checks](../../Audit/VALIDATION.md#activity-configured-api-2026-12-05)
 
 <a id="invoke-task-binding-api-2026-12-05"></a>
 
-## 2026-12-05. Складання прив’язок задач для рецепта
+## 2026-12-05. Assembling task bindings for a recipe
 
-Власник доручив залишити `Configure(task)` єдиним методом конфігурації `IInvokeTaskActivity`.
-Він прив’язує `ITask` для виконання. Для збережуваного рецепта ST використовує
-`Workflows.BindEmbeddedTask` або `Workflows.BindExternalTask`. Ці виклики й завантажувач
-передають прив’язку через `IWorkflowTaskBinding`, який реалізують власні активності
-з підтримкою таких рецептів.
+The owner instructed leaving `Configure(task)` as the only configuration method of `IInvokeTaskActivity`.
+It binds an `ITask` for execution. For a stored recipe, ST uses
+`Workflows.BindEmbeddedTask` or `Workflows.BindExternalTask`. These calls and the loader
+pass the binding through `IWorkflowTaskBinding`, which is implemented by custom activities
+that support such recipes.
 
-Автор рецепта явно обирає спосіб відновлення. У вбудованої задачі зберігаються тип і конфігурація
-через `IConfigurationSerializable`. Після успішної прив’язки нею володіє `Workflow`. Зовнішня
-задача лишається у власника застосунку, а рецепт зберігає ключ. Чинний формат JSON v1 і правила
-виключного керування та скидання задач збережено. ST-виклики `ConfigureEmbeddedTask` і
-`ConfigureExternalTask` на активності переходять на відповідні `Workflows.Bind*Task`.
+The recipe author explicitly chooses the recovery method. An embedded task stores the type and configuration
+through `IConfigurationSerializable`. After a successful binding it is owned by `Workflow`. An external
+task remains with the application owner, and the recipe keeps the key. The current JSON v1 format and the rules
+of exclusive task control and reset are preserved. ST calls `ConfigureEmbeddedTask` and
+`ConfigureExternalTask` on the activity switch to the respective `Workflows.Bind*Task`.
 
-Реалізовано у вихідному коді. Build 4026 — **UNKNOWN**.
-[Перевірки](../../Audit/VALIDATION.md#invoke-task-binding-api-2026-12-05)
+Implemented in the source code. Build 4026 — **UNKNOWN**.
+[Checks](../../Audit/VALIDATION.md#invoke-task-binding-api-2026-12-05)
 
 <a id="parallel-child-stop-recovery-2026-12-05"></a>
 
-## 2026-12-05. Відновлення зупинки Parallel належить дочірнім активностям
+## 2026-12-05. Parallel stop recovery belongs to child activities
 
-Власник доручив застосувати погоджену для Try політику до Parallel. Вилучено
-`RequestBranchCancelRetry` та чергу повтору. Команда вимагала знати місце Parallel у
-графі й індекс гілки. Передбачувані тимчасові збої під час зупинки обробляє активність,
-яка знає протокол своєї операції.
+The owner instructed applying the policy agreed for Try to Parallel. `RequestBranchCancelRetry`
+and the retry queue were removed. The command required knowing the position of Parallel in the
+graph and the branch index. Predictable transient failures during stop are handled by the activity that
+knows the protocol of its operation.
 
-Parallel просуває зупинку або очищення інших гілок незалежно. Гілка, що після відхиленого
-або аварійного Cancel лишилася у `ACTIVE_RUNNING` чи `PASSIVE_SUSPENDED`, утримується
-без повторної команди або робочого кроку. Після завершення всіх гілок невдалий прогін
-переходить у `PASSIVE_FAILED` зі збереженою діагностикою. Це поширюється на відмову
-скасування гілки після вибору переможця у `WAIT_ANY`. Термінальний OOM має пріоритет
-і перериває обхід до наступної гілки.
+Parallel advances the stop or cleanup of the other branches independently. A branch that, after a rejected
+or crashing Cancel, remains in `ACTIVE_RUNNING` or `PASSIVE_SUSPENDED`, is held
+without a repeated command or work step. After all branches finish, a failed run
+transitions to `PASSIVE_FAILED` with the retained diagnostics. This also applies to a branch cancel
+failure after a winner is selected in `WAIT_ANY`. Terminal OOM has priority
+and interrupts traversal to the next branch.
 
-Рішення замінює правила ручного повтору Parallel від 2026-12-03 і 2026-12-04.
-Реалізовано у вихідному коді. Build 4026 — **UNKNOWN**.
-[Перевірки](../../Audit/VALIDATION.md#parallel-child-stop-recovery-2026-12-05)
+This decision replaces the manual Parallel retry rules of 2026-12-03 and 2026-12-04.
+Implemented in the source code. Build 4026 — **UNKNOWN**.
+[Checks](../../Audit/VALIDATION.md#parallel-child-stop-recovery-2026-12-05)
 
 <a id="trycatch-child-stop-recovery-2026-12-05"></a>
 
-## 2026-12-05. Відновлення зупинки Try належить дочірній активності
+## 2026-12-05. Try stop recovery belongs to the child activity
 
-Власник доручив реалізацію в чаті. Передбачувані тимчасові збої обробляє активність, яка
-знає протокол зовнішньої операції. Вона веде зупинку через `Execute` і повідомляє про
-виняток, коли власне відновлення вичерпане або неможливе. Це працює і у вкладених
-завантажених графах без пошуку вузла з прикладного коду.
+The owner instructed implementation in chat. Predictable transient failures are handled by the activity that
+knows the protocol of the external operation. It drives the stop through `Execute` and reports the
+exception when its own recovery is exhausted or impossible. This also works in nested
+loaded graphs without looking up the node from application code.
 
-`RequestTryStopRetry` вилучено. Команда на рівні композита вимагала знати структуру графа,
-а автоматичний повтор там потребував би знання протоколу дитини. Після збою зупинки композит
-зберігає причини й утримує зайняту дитину. Він виконує її крок зупинки або очищення через
-`Execute` не частіше одного разу за скан і переходить у `PASSIVE_FAILED` після виходу дитини
-з `Busy`. Дитина, що після відхиленого або аварійного Cancel лишилася в `ACTIVE_RUNNING`,
-утримується без виконання робочих кроків до фактичної зупинки. У випадку збою зупинки Catch
-для цього прогону пропускається.
+`RequestTryStopRetry` was removed. A command at the composite level required knowing the graph structure,
+and an automatic retry there would require knowledge of the child protocol. After a stop failure, the composite
+retains the causes and holds the busy child. It performs the child's stop or cleanup step through
+`Execute` no more than once per scan and transitions to `PASSIVE_FAILED` after the child leaves
+`Busy`. A child that, after a rejected or crashing Cancel, remains in `ACTIVE_RUNNING`,
+is held without performing work steps until the actual stop. In case of a stop failure, Catch
+is skipped for this run.
 
-Це замінює правило ручного повтору Try від 2026-11-30 та його перенесення до інтерфейсу
-від 2026-12-05. Реалізовано у вихідному коді. Build 4026 — **UNKNOWN**.
-[Перевірки](../../Audit/VALIDATION.md#trycatch-child-stop-recovery-2026-12-05)
+This replaces the manual Try retry rule of 2026-11-30 and its move to the interface
+of 2026-12-05. Implemented in the source code. Build 4026 — **UNKNOWN**.
+[Checks](../../Audit/VALIDATION.md#trycatch-child-stop-recovery-2026-12-05)
 
 <a id="workflow-trycatch-interface-consolidation-2026-12-05"></a>
 
-## 2026-12-05. Діагностика й повтор у контрактах Catch і TryCatch
+## 2026-12-05. Diagnostics and retry in the Catch and TryCatch contracts
 
-Власник погодив перенесення в чаті. `CopyCapturedError` перенесено до `ICatchActivity`, а
-`RequestTryStopRetry` — до `ITryCatchActivity`. Catch уже володіє знімком діагностики,
-а штатний TryCatch підтримує явний повтор зупинки. Базові типи тепер дають доступ до обох
-операцій. Варіант з окремими ролями дозволяв би реалізаціям базових інтерфейсів пропускати ці операції.
+The owner approved the move in chat. `CopyCapturedError` was moved to `ICatchActivity`, and
+`RequestTryStopRetry` to `ITryCatchActivity`. Catch already owns the diagnostics snapshot,
+and the standard TryCatch supports an explicit stop retry. The base types now provide access to both
+operations. The option of separate roles would allow implementations of the base interfaces to skip these
+operations.
 
-Сигнатури, тіла методів, позичений гетер `Error`, правила копіювання й відкладеного повтору
-збережено. Споживачі `ICatchDiagnostics` та `ITryStopRetry` переходять на базові типи.
-Власні реалізації базових інтерфейсів мають додати відповідний метод. Змінені проєкти споживачів
-потребують повторної збірки. Формат JSON v1 збережено. Build 4026 — **UNKNOWN**.
+Signatures, method bodies, the borrowed `Error` getter, the copying rules and the deferred retry
+are preserved. Consumers of `ICatchDiagnostics` and `ITryStopRetry` switch to the base types.
+Custom implementations of the base interfaces must add the respective method. The changed consumer projects
+require a rebuild. The JSON v1 format is preserved. Build 4026 — **UNKNOWN**.
 
-Окремим дорученням у чаті власник погодив перейменування `ICatchActivity.Error` на
-`CapturedError`, щоб назва властивості описувала стан.
+In a separate instruction in chat, the owner approved renaming `ICatchActivity.Error` to
+`CapturedError`, so that the property name describes the state.
 
-Власник погодив остаточні назви `CaughtError` і `CopyCaughtError`, щоб пов’язати діагностику
-з роллю `CatchActivity`. `CaptureError` і далі називає операцію збереження переданого знімка.
-Властивість повертає те саме позичене посилання, а метод копіювання записує знімок у сховище викликача.
-Виклики й власні реалізації `ICatchActivity` мають перейти на нові назви.
-[Перевірки](../../Audit/VALIDATION.md#workflow-trycatch-interface-consolidation-2026-12-05)
+The owner approved the final names `CaughtError` and `CopyCaughtError`, to tie the diagnostics
+to the `CatchActivity` role. `CaptureError` still names the operation that stores the passed snapshot.
+The property returns the same borrowed reference, and the copying method writes the snapshot into caller
+storage. Calls and custom implementations of `ICatchActivity` must switch to the new names.
+[Checks](../../Audit/VALIDATION.md#workflow-trycatch-interface-consolidation-2026-12-05)
 
 <a id="workflow-parallel-cancel-api-2026-12-04"></a>
 
-## 2026-12-04. Повтор скасування в контракті Parallel
+## 2026-12-04. Cancel retry in the Parallel contract
 
-Власник доручив об’єднати інтерфейси у чаті. Єдина реалізація Parallel уже підтримує
-`RequestBranchCancelRetry`, тому метод перенесено в `IParallelActivity`. Вузол, отриманий
-як `IActivity`, дає доступ до гілок і повтору через один `__QUERYINTERFACE`. Попередній
-окремий тип `IParallelCancelRetry` вилучено. Його споживачі переходять на `IParallelActivity`.
+The owner instructed consolidating the interfaces in chat. The single Parallel implementation already supports
+`RequestBranchCancelRetry`, so the method was moved into `IParallelActivity`. A node obtained
+as `IActivity` gives access to the branches and the retry through a single `__QUERYINTERFACE`. The previous
+separate type `IParallelCancelRetry` was removed. Its consumers switch to `IParallelActivity`.
 
-Сигнатуру, правила прийняття запиту та виконання на пізнішому скані збережено.
-Збірка й виконання в Build 4026 —
-**UNKNOWN**. [Перевірки](../../Audit/VALIDATION.md#workflow-parallel-cancel-api-2026-12-04)
+The signature, the rules for accepting the request and execution on a later scan are preserved.
+Build and execution in Build 4026 —
+**UNKNOWN**. [Checks](../../Audit/VALIDATION.md#workflow-parallel-cancel-api-2026-12-04)
 
 <a id="workflow-type-simplification-2026-12-04"></a>
 
-## 2026-12-04. Спрощення типів Workflow
+## 2026-12-04. Workflow type simplification
 
-Власник доручив спростити API та мігрувати внутрішніх споживачів. Рішення стосується
-вихідного коду, прикладів, тестів і рецептів репозиторію. Сумісність зі сторонніми
-споживачами й рецептами зі старим типом не вимагається.
+The owner instructed simplifying the API and migrating the internal consumers. The decision concerns
+the source code, examples, tests and recipes of the repository. Compatibility with third-party
+consumers and recipes using the old type is not required.
 
-1. `IWaitAndPickActivity` успадковує єдину декларацію `CurrentActivity` від
-   `IExclusiveCompositeActivity`. Гетер повертає `0` під час очікування або простою,
-   а після вибору повертає активність вибраної гілки.
-2. `IExclusiveCompositeActivity` та `IParallelActivity` безпосередньо розширюють
-   `IActivity`. Вилучено `ICompositeActivity`, який слугував проміжною базою.
-   Ролі розпізнавання Parallel, передавання керування циклом і повтору зупинки збережено.
-3. Очікування значення складається з `WaitConditionActivity` та вкладеної
-   `VariableHasValueCondition`. Динамічні вузли реєструє спільна фабрика у Workflow.
-   У JSON v1 умова записується в поле `condition`. Спеціалізовану активність,
-   її інтерфейс і `ReadVariableHasValueCondition` вилучено.
+1. `IWaitAndPickActivity` inherits the single `CurrentActivity` declaration from
+   `IExclusiveCompositeActivity`. The getter returns `0` during waiting or idle,
+   and after selection returns the activity of the selected branch.
+2. `IExclusiveCompositeActivity` and `IParallelActivity` directly extend
+   `IActivity`. `ICompositeActivity`, which served as an intermediate base, was removed.
+   The roles of recognizing Parallel, forwarding loop control and stop retry are preserved.
+3. Waiting for a value consists of `WaitConditionActivity` and a nested
+   `VariableHasValueCondition`. Dynamic nodes are registered by a shared factory in Workflow.
+   In JSON v1 the condition is written to the `condition` field. The specialized activity,
+   its interface and `ReadVariableHasValueCondition` were removed.
 
-Реалізацію статично звірено. Збірка, тестові прогони й динамічний приклад на Build 4026 —
-**UNKNOWN**. [Перевірки](../../Audit/VALIDATION.md#workflow-type-simplification-2026-12-04)
+The implementation was checked statically. Build, test runs and the dynamic example on Build 4026 —
+**UNKNOWN**. [Checks](../../Audit/VALIDATION.md#workflow-type-simplification-2026-12-04)
 
 <a id="workflow-program-api-2026-12-04"></a>
 
-## 2026-12-04. Окремі PROGRAM для складання та конфігурації Workflow
+## 2026-12-04. Separate PROGRAMs for Workflow assembly and configuration
 
-Власник доручив розділити статичний ST API за задачами клієнта. `Workflows` залишає створення й
-реєстрацію елементів, дескриптор позиченої PLC-змінної, предикат переходу і форматування його
-діагностики. `WorkflowConfiguration` зібрала реалізації операцій для збереженого представлення сценарію,
-зокрема правила IEC-типів і операторів. Остаточний API має 19 конфігураційних методів після погодженого
-[вилучення спеціалізованого читача](#workflow-type-simplification-2026-12-04).
-Ця межа замінює [рішення про єдиний фасад від 2026-11-11](#workflow-single-facade-2026-11-11).
+The owner instructed splitting the static ST API by client task. `Workflows` keeps creation and
+registration of elements, the borrowed PLC variable descriptor, the transition predicate and formatting of
+its diagnostics. `WorkflowConfiguration` gathered the operation implementations for the stored scenario
+representation, in particular the rules for IEC types and operators. The final API has 19 configuration methods
+after the agreed [removal of the specialized reader](#workflow-type-simplification-2026-12-04).
+This boundary replaces the [single facade decision of 2026-11-11](#workflow-single-facade-2026-11-11).
 
-Нові імена застосовано в усіх споживачах репозиторію. Зовнішні ST-споживачі мають перейти на нові
-шляхи й перебудуватися. Для підтримуваних вузлів формат JSON v1, правила володіння та поведінка
-виконання збережені. Рецепти з вилученим `WaitVariableValueActivity` потребують заміни типу на
-`TOF_Workflow.WaitConditionActivity` зі збереженням вкладеного `condition`.
-Реалізовано у вихідному коді. Збірка й виконання в Build 4026 — **UNKNOWN**.
-[Посібник](../../Guides/WorkflowConstruction.md#loading-and-saving-workflow-configurations-json) ·
-[Перевірки](../../Audit/VALIDATION.md#workflow-program-api-2026-12-04)
+The new names are applied in all repository consumers. External ST consumers must switch to the new
+paths and rebuild. For supported nodes, the JSON v1 format, ownership rules and execution behavior are
+preserved. Recipes with the removed `WaitVariableValueActivity` require replacing the type with
+`TOF_Workflow.WaitConditionActivity` while preserving the nested `condition`.
+Implemented in the source code. Build and execution in Build 4026 — **UNKNOWN**.
+[Guide](../../Guides/WorkflowConstruction.md#loading-and-saving-workflow-configurations-json) ·
+[Checks](../../Audit/VALIDATION.md#workflow-program-api-2026-12-04)
 
 <a id="workflow-interface-follow-up-2026-12-03"></a>
 
-## 2026-12-03. Доступ до відновлення та діагностики
+## 2026-12-03. Access to recovery and diagnostics
 
-Власник доручив повторно звірити попередні знахідки після рефакторингу й виправити актуальні.
-Штатні Parallel і TryCatch отримали додаткові ролі `IParallelCancelRetry` та `ITryStopRetry`.
-Перенесення команди до `IParallelActivity` від 2026-12-04 стало історичним після
-[вилучення ручного повтору Parallel](#parallel-child-stop-recovery-2026-12-05).
-З 2026-12-05 команда TryCatch і копіювання Catch входять до
-[базових інтерфейсів](#workflow-trycatch-interface-consolidation-2026-12-05).
-Застосунок запитує роль на знайденій активності й подає чинну команду в задачі-власнику.
-Правило постановки одного запиту та виконання на пізнішому скані збережено.
+The owner instructed re-checking the previous findings after the refactoring and fixing the current ones.
+The standard Parallel and TryCatch received additional roles `IParallelCancelRetry` and `ITryStopRetry`.
+Moving the command to `IParallelActivity` on 2026-12-04 became historical after the
+[removal of the manual Parallel retry](#parallel-child-stop-recovery-2026-12-05).
+Since 2026-12-05 the TryCatch command and Catch copying are part of the
+[base interfaces](#workflow-trycatch-interface-consolidation-2026-12-05).
+The application requests the role on the found activity and submits the current command in the owner task.
+The rule of one submitted request and execution on a later scan is preserved.
 
-`IWorkflowDiagnostics.CopyFailError` та `ICatchDiagnostics.CopyCapturedError` дали доступ до копій
-діагностики у сховищі викликача.
-Позичені гетери збережено для сумісності. `ICondition.Configured` описує
-локальну конфігурацію. Дочірні умови й імена операндів перевіряються під час оцінювання в контексті.
+`IWorkflowDiagnostics.CopyFailError` and `ICatchDiagnostics.CopyCapturedError` provided access to copies of
+the diagnostics in caller storage.
+The borrowed getters are preserved for compatibility. `ICondition.Configured` describes
+the local configuration. Child conditions and operand names are checked during evaluation in the context.
 
-Заміна або від’єднання призупиненого кореня відхиляється. Викликач може скасувати його через Workflow
-і просувати зупинку перед зміною кореня. Повторне встановлення тієї самої активності лишається допустимим.
-На межі embedded-прив’язки успішне повернення означає передачу володіння, а виняток залишає його у викликача.
+Replacing or detaching a suspended root is rejected. The caller can cancel it through Workflow
+and advance the stop before changing the root. Setting the same activity again remains allowed.
+At the embedded binding boundary, a successful return means ownership transfer, and an exception leaves it with the caller.
 
-Реалізовано у вихідному коді. Формат JSON v1 і пошук змінних збережено.
-Build 4026 — **UNKNOWN**. [Перевірки](../../Audit/VALIDATION.md#workflow-interface-follow-up-2026-12-03)
+Implemented in the source code. The JSON v1 format and variable lookup are preserved.
+Build 4026 — **UNKNOWN**. [Checks](../../Audit/VALIDATION.md#workflow-interface-follow-up-2026-12-03)
 
 <a id="workflow-activity-variable-scopes-2026-12-03"></a>
 
-## 2026-12-03. Змінні активностей і Workflow
+## 2026-12-03. Activity and Workflow variables
 
-Власник затвердив у чаті, що власні скаляри й масиви оголошують лише `Workflow`
-та `Activity` через `IOwnedVariableScope`. Власник зберігає початкову копію й відновлює
-поточні байти на тій самій адресі. `Activity` робить це у власному переході
-`ACTIVE_RESETTING → PASSIVE_READY` перед публікацією стану. `Workflow` відновлює
-свої дані після успішного завершення прийнятого скидання кореня. Прийняття запиту,
-очікування та відмова власника зберігають його поточні значення. Композит просуває
-скидання дочірніх активностей через їхній життєвий цикл. Окреме дерево скидання
-вилучено, тож оновлення пам’яті виконує сам вузол у момент готовності.
+The owner confirmed in chat that own scalars and arrays are declared only by `Workflow`
+and `Activity` through `IOwnedVariableScope`. The owner keeps the initial copy and restores
+the current bytes at the same address. `Activity` does this in its own transition
+`ACTIVE_RESETTING → PASSIVE_READY` before publishing the state. `Workflow` restores
+its data after successful completion of an accepted root reset. Request acceptance,
+waiting and owner rejection keep its current values. A composite advances the reset of
+child activities through their lifecycle. A separate reset tree was removed, so the node itself
+updates the memory at the moment of readiness.
 
-`Condition` підтримує позичені PLC-прив’язки через `IExternalVariableBinder`.
-Їхня пам’ять належить застосунку. Спочатку перевіряються прив’язки поточної умови й
-батьківських умов від найближчої. Далі прикріплена умова делегує пошук найближчій
-активності незалежно від аргументу `Evaluate`. Від’єднана умова використовує передану
-активність або пов’язаний Workflow, якщо активність не передано. `IWorkflowLifecycle.TryGetVariable`
-є спільною операцією активності та Workflow. Штатна активність перевіряє себе,
-потім батьківську активність або Workflow для кореня. Власний `IActivity.TryGetVariable`
-визначає свою політику пошуку. Перед публікацією завантажувач перевіряє посилання
-прикріплених умов тим самим пошуком.
+`Condition` supports borrowed PLC bindings through `IExternalVariableBinder`.
+Their memory belongs to the application. First the bindings of the current condition and
+the parent conditions are checked, starting from the nearest. Then an attached condition delegates
+the lookup to the nearest activity regardless of the `Evaluate` argument. A detached condition uses the passed
+activity or the bound Workflow if no activity is passed. `IWorkflowLifecycle.TryGetVariable`
+is the shared operation of an activity and the Workflow. A standard activity checks itself,
+then the parent activity or the Workflow for a root. A custom `IActivity.TryGetVariable`
+defines its own lookup policy. Before publication, the loader verifies the references
+of attached conditions with the same lookup.
 
-У JSON v1 оголошення з їхніми початковими значеннями записуються в `variables`
-власника. Умови записують операнди, посилання та вкладені умови, а їхнє поле
-`variables` лишається порожнім. Loader приймає порожній або відсутній масив
-і повертає конфігураційну помилку для оголошення в умові. Рецепти з такими
-оголошеннями потребують ручного перенесення до власника.
+In JSON v1 the declarations with their initial values are written to the `variables` of the
+owner. Conditions write operands, references and nested conditions, and their `variables` field
+remains empty. The loader accepts an empty or missing array
+and returns a configuration error for a declaration in a condition. Recipes with such
+declarations require manual migration to the owner.
 
-Реалізовано у вихідному коді й оглянуто статично. Збірка, повтор тестів і Online Change
-у Build 4026 — **UNKNOWN**. [Міграція](../../Guides/WorkflowConstruction.md#migrating-condition-variables) ·
-[Перевірки](../../Audit/VALIDATION.md#workflow-activity-variable-scopes-2026-12-03)
+Implemented in the source code and reviewed statically. Build, repeated tests and Online Change
+on Build 4026 — **UNKNOWN**. [Migration](../../Guides/WorkflowConstruction.md#migrating-condition-variables) ·
+[Checks](../../Audit/VALIDATION.md#workflow-activity-variable-scopes-2026-12-03)
 
 <a id="workflow-owned-variable-names-2026-12-03"></a>
 
-## 2026-12-03. Назви API власних змінних Workflow
+## 2026-12-03. API names for Workflow-owned variables
 
-Власник доручив у чаті впровадити запропоноване перейменування. Назва `IOwnedVariableScope`
-показує, що вузол володіє пам’яттю змінних. `CreateLocalVariable` і `CreateLocalArray`
-створюють власні скаляр і масив, `GetOwnedVariableElement` дає доступ до поточного елемента,
-`ReadNextVariableDeclaration` читає метадані, `CopyInitialElement` копіює початкове значення.
+The owner instructed implementing the proposed renaming in chat. The name `IOwnedVariableScope`
+shows that the node owns the variable memory. `CreateLocalVariable` and `CreateLocalArray`
+create an own scalar and array, `GetOwnedVariableElement` gives access to the current element,
+`ReadNextVariableDeclaration` reads the metadata, `CopyInitialElement` copies the initial value.
 
-`CreateLocalVariableFromBuffer` лишається доступним через інтерфейс. Публічні
-`Workflows.ReadConfigurationHeader` і `Workflows.ReadDeclarations` потребують цього методу
-для приймання декодованих значень у передану область, зокрема у власних реалізаціях.
-Відокремлення цього методу потребувало б міграції ролі, яку приймає публічний фасад.
+`CreateLocalVariableFromBuffer` remains available through the interface. The public
+`Workflows.ReadConfigurationHeader` and `Workflows.ReadDeclarations` need this method
+to accept decoded values into the passed area, including in custom implementations.
+Separating this method would require migrating the role accepted by the public facade.
 
-Міграцію джерел і прикладів завершено. Зовнішній ST-код має перейти на нові імена типу і методів.
-Володіння, пошук, Reset і формат рецепта JSON v1 збережено. Збірка й виконання на Build 4026 —
-**UNKNOWN**. [Перевірки](../../Audit/VALIDATION.md#workflow-owned-variable-names-2026-12-03)
+The migration of sources and examples is complete. External ST code must switch to the new type and method names.
+Ownership, lookup, Reset and the JSON v1 recipe format are preserved. Build and execution on Build 4026 —
+**UNKNOWN**. [Checks](../../Audit/VALIDATION.md#workflow-owned-variable-names-2026-12-03)
 
 <a id="workflow-external-variable-binder-2026-12-03"></a>
 
-## 2026-12-03. Інтерфейс прив’язки зовнішніх PLC-змінних
+## 2026-12-03. Interface for binding external PLC variables
 
-Власник погодив у чаті перейменування `IVariableBinder` на `IExternalVariableBinder`.
-`BindPlcVariable` реєструє позичене посилання в локальній області імен. Пам’ять змінної
-залишається в застосунку. Назва уточнює цю роль поруч з `IOwnedVariableScope`, який керує
-власними змінними вузла. `IWorkflowVariableBinder` належить до API `WorkflowLoader` і
-викликається після завантаження дерева для налаштування його прив’язок.
+The owner approved in chat renaming `IVariableBinder` to `IExternalVariableBinder`.
+`BindPlcVariable` registers a borrowed reference in the local namespace. The variable memory
+remains in the application. The name clarifies this role next to `IOwnedVariableScope`, which manages
+the node's own variables. `IWorkflowVariableBinder` belongs to the `WorkflowLoader` API and
+is called after the tree is loaded to configure its bindings.
 
-Перейменування застосовано до публічного типу, його реалізацій та реєстрації в проєкті.
-ID інтерфейсу, сигнатуру `BindPlcVariable` і поведінку прив’язки збережено.
-[Перевірки](../../Audit/VALIDATION.md#workflow-external-variable-binder-2026-12-03)
+The rename is applied to the public type, its implementations and the project registration.
+The interface ID, the `BindPlcVariable` signature and the binding behavior are preserved.
+[Checks](../../Audit/VALIDATION.md#workflow-external-variable-binder-2026-12-03)
 
 <a id="workflow-loop-control-contract-2026-12-05"></a>
 
-## 2026-12-05. Спільний контракт керування циклами
+## 2026-12-05. Shared loop control contract
 
-Власник доручив послідовно зробити передавання Break і Continue частиною контракту `IExclusiveCompositeActivity`
-і перенести доставку команди до спільного кроку виконання дитини. Це замінює окремі інтерфейси
-`ILoopControlForwarder` та `IActivityCompletion`. Найближчий активний `ILoopActivity` є ціллю, а
-`IWhileActivity` додає налаштування умови. Власні листки на основі `Activity` зберігають
-`PublishLoopControl`. Кожен проміжний композит перевіряє результат дитини до вибору наступної.
-Пряме повідомлення циклу залишило б проміжним композитам окремий механізм пропуску наступних кроків.
+The owner instructed making Break and Continue forwarding part of the `IExclusiveCompositeActivity`
+contract consistently and moving command delivery into the shared child execution step. This replaces the separate
+`ILoopControlForwarder` and `IActivityCompletion` interfaces. The nearest active `ILoopActivity` is the target, and
+`IWhileActivity` adds condition configuration. Own leaves based on `Activity` keep
+`PublishLoopControl`. Every intermediate composite checks the child result before selecting the next one.
+Direct loop notification would leave intermediate composites a separate mechanism for skipping subsequent steps.
 
-Команда підтверджується успішним завершенням дитини. Цикл споживає її локально, а Parallel зберігає межу
-передавання. Сторонні ексклюзивні композити мають прийняти новий контракт. Для нащадків базового FB шлях
-міграції проходить через `AdvanceChildRunning`. JSON зберігає ті самі типи та поля конфігурації.
+The command is confirmed by successful completion of the child. The loop consumes it locally, and Parallel preserves
+the transfer boundary. Third-party exclusive composites must accept the new contract. For descendants of the base FB
+the migration path goes through `AdvanceChildRunning`. JSON keeps the same types and configuration fields.
 
-Реалізовано у вихідному коді. Збірка й виконання в TwinCAT 3.1 Build 4026 — **UNKNOWN**.
-[Посібник](../../Guides/WorkflowConstruction.md#ending-or-continuing-a-loop) · [Перевірки](../../Audit/VALIDATION.md#workflow-loop-control-contract-2026-12-05)
+Implemented in the source code. Build and execution in TwinCAT 3.1 Build 4026 — **UNKNOWN**.
+[Guide](../../Guides/WorkflowConstruction.md#ending-or-continuing-a-loop) · [Checks](../../Audit/VALIDATION.md#workflow-loop-control-contract-2026-12-05)
 
 <a id="workflow-loop-control-2026-12-03"></a>
 
-## 2026-12-03. Перехід до межі найближчого циклу
+## 2026-12-03. Transition to the nearest loop boundary
 
-Історичний опис першої реалізації. Чинний контракт наведено у [рішенні від 2026-12-05](#workflow-loop-control-contract-2026-12-05).
+Historical description of the first implementation. The current contract is given in the
+[decision of 2026-12-05](#workflow-loop-control-contract-2026-12-05).
 
-Власник погодив поведінку та доручив реалізацію. `BreakActivity` успішно завершує найближчий
-`WhileActivity` без наступної перевірки умови. `ContinueActivity` пропускає решту ітерації та використовує
-штатну межу циклу на наступному `Execute`, включно з багатоцикловим скиданням.
-`SequenceActivity` передає причину до вибору наступної дитини, щоб звичайне групування кроків
-не змінювало ціль переходу. Окремий вихід із послідовності лишається за межами цього рішення.
+The owner approved the behavior and instructed implementation. `BreakActivity` successfully completes the nearest
+`WhileActivity` without the next condition check. `ContinueActivity` skips the rest of the iteration and uses
+the standard loop boundary on the next `Execute`, including multi-cycle reset.
+`SequenceActivity` passes the reason before selecting the next child, so that ordinary grouping of steps
+does not change the transition target. A separate exit from the sequence remains outside this decision.
 
-Листок перевіряє фактично активні ребра під час першого робочого `Execute`. Перехід працює в циклі
-всередині гілки Parallel. Шлях через Parallel до зовнішнього циклу або шлях без циклу дає
-конфігураційну помилку. Стан і команди життєвого циклу збережено. Опційний `IActivityCompletion`
-повідомляє причину завершення поточного запуску. Явний `ILoopControlForwarder` описує зобов’язання
-композита передати причину активної дитини. JSON зберігає конфігурацію листків.
-Парні інтерфейси `IBreakActivity` і `IContinueActivity` успадковують `IActivity` і дають змогу
-розрізнити ці ролі через `__QUERYINTERFACE`.
+The leaf checks the actually active edges during the first work `Execute`. The transition works in a loop
+inside a Parallel branch. A path through Parallel to an outer loop or a path without a loop gives
+a configuration error. State and lifecycle commands are preserved. The optional `IActivityCompletion`
+reports the completion reason of the current run. The explicit `ILoopControlForwarder` describes the composite's
+obligation to pass the active child's reason. JSON keeps the leaf configuration.
+The paired `IBreakActivity` and `IContinueActivity` interfaces extend `IActivity` and allow
+distinguishing these roles via `__QUERYINTERFACE`.
 
-Після аудиту власник уточнив межі розширення. Власний листок на основі `Activity` створює перехід
-через `PublishLoopControl`. Незалежний постачальник `IActivityCompletion` відповідає за перевірку
-активного шляху для власного переходу. `ForwardChildLoopControl` передає вже перевірений результат
-вибраної дитини. Найближчий `IWhileActivity` без внутрішньої ролі цілі дає конфігураційну помилку,
-навіть якщо підтримує передавання. Ціль підтримують штатний `WhileActivity` і нащадки, які
-зберігають контракт споживання. Якщо Reset в ітерації завершується відмовою, композити просувають
-очищення конкретної скидуваної дитини й зберігають первинну діагностику.
+After the audit, the owner clarified the extension boundaries. A custom leaf based on `Activity` creates the transition
+through `PublishLoopControl`. An independent provider of `IActivityCompletion` is responsible for checking
+the active path for a custom transition. `ForwardChildLoopControl` passes the already checked result of
+the selected child. The nearest `IWhileActivity` without an internal target role gives a configuration error,
+even if it supports forwarding. The target is supported by the standard `WhileActivity` and descendants that
+keep the consumption contract. If Reset in an iteration fails, the composites advance
+the cleanup of the specific reset child and keep the primary diagnostics.
 
-Реалізовано у вихідному коді. Збірка та виконання в TwinCAT 3.1 Build 4026 — **UNKNOWN**.
-[Посібник](../../Guides/WorkflowConstruction.md#ending-or-continuing-a-loop) · [Перевірки](../../Audit/VALIDATION.md#workflow-loop-control-2026-12-03)
+Implemented in the source code. Build and execution in TwinCAT 3.1 Build 4026 — **UNKNOWN**.
+[Guide](../../Guides/WorkflowConstruction.md#ending-or-continuing-a-loop) · [Checks](../../Audit/VALIDATION.md#workflow-loop-control-2026-12-03)
 
 <a id="workflow-execute-first-step-2026-12-01"></a>
 
-## 2026-12-01. Перший крок Workflow у Execute
+## 2026-12-01. The first Workflow step in Execute
 
-Власник погодив міграцію в чаті після аналізу точності таймерів. Прийнятий Request одразу публікує
-стан ACTIVE_RUNNING, ACTIVE_SUSPENDING, ACTIVE_CANCELLING або ACTIVE_RESETTING. Найближчий
-Execute робить перший прикладний крок, у тому числі в тому самому PLC-скані. Пауза до першої
-прикладної дії зберігає свіжий запуск, а скасування пропускає цю дію. Delay запускає або
-відновлює TON у першому робочому Execute, залишок фіксує в першому зупинковому Execute.
-Reset зберігає діагностику до завершення або до нової відмови. Момент відновлення
-власних даних визначено [контрактом областей змінних](#workflow-activity-variable-scopes-2026-12-03).
+The owner approved the migration in chat after analyzing timer accuracy. An accepted Request immediately publishes
+the state ACTIVE_RUNNING, ACTIVE_SUSPENDING, ACTIVE_CANCELLING or ACTIVE_RESETTING. The nearest
+Execute performs the first application step, including in the same PLC scan. A pause before the first
+application action keeps a fresh start, and cancellation skips this action. Delay starts or
+resumes TON in the first work Execute and records the remainder in the first stopping Execute.
+Reset keeps the diagnostics until completion or a new failure. The moment of restoring
+own data is defined by the [variable scope contract](#workflow-activity-variable-scopes-2026-12-03).
 
-Композити після прийнятої дочірньої команди просувають перший крок у своєму Execute. Якщо дитина
-вже отримала Execute у цьому проході, запит скасування у Parallel і TryCatch просувається
-наступним викликом. На межі While успішний Reset і перший крок нової ітерації можуть відбутися
-у різних фазах одного батьківського Execute. Sequence зберігає вибір дитини після завершення
-попередньої та запуск на наступному Execute. Захищені admission hooks і негайний OnFail лишаються
-синхронними. Правило явного RequestTryStopRetry використовує наступний PLC-скан.
+Composites advance the first step in their own Execute after an accepted child command. If the child
+already received Execute in this pass, a cancel request in Parallel and TryCatch is advanced
+by the next call. At the While boundary, a successful Reset and the first step of the new iteration can occur
+in different phases of one parent Execute. Sequence keeps the child selection after completion of
+the previous one and the start on the next Execute. Protected admission hooks and immediate OnFail remain
+synchronous. The explicit RequestTryStopRetry rule uses the next PLC scan.
 
-Реалізовано в робочому дереві. Для старого коду перенести читання результату після Execute та
-мігрувати власні IActivity. Для дедлайну від точної події використовувати окремий таймер задачі.
-Перевірка на Build 4026 — UNKNOWN.
-[Посібник](../../Guides/WorkflowConstruction.md#migrating-command-callers) · [Перевірка](../../Audit/VALIDATION.md#workflow-execute-first-step-implementation)
+Implemented in the working tree. For old code, move the result read after Execute and
+migrate custom IActivity. For a deadline from an exact event, use a separate task timer.
+Verification on Build 4026 — UNKNOWN.
+[Guide](../../Guides/WorkflowConstruction.md#migrating-command-callers) · [Check](../../Audit/VALIDATION.md#workflow-execute-first-step-implementation)
 
 <a id="workflow-condition-lookup-2026-12-01"></a>
 
-## 2026-12-01. Спільний пошук змінної умови
+## 2026-12-01. Shared condition variable lookup
 
-Історичний контракт пріоритету замінено [рішенням від 2026-12-03](#workflow-activity-variable-scopes-2026-12-03).
+The historical priority contract was replaced by the [decision of 2026-12-03](#workflow-activity-variable-scopes-2026-12-03).
 
-Власник підтвердив порядок штатного дерева і доручив усунути розбіжність для окремих
-реалізацій TryGetVariable. Базовий Condition використовує спільний порядок для прямого
-пошуку, який викликає WorkflowLoader, і для звичайного Evaluate. Першими є прямі
-прив'язки умови та її найближчих предків. Legacy-провайдери лишаються fallback перед
-Workflow. Evaluate може додатково отримати явний контекст із чинним пріоритетом.
-Формат v1 зберігає перевірку наявності імені. Зміни внесено у вихідний код.
-Перевірка Build 4026 — UNKNOWN.
-[Регресія й перевірки](../../Audit/VALIDATION.md#workflow-simplification-lookup-implementation)
+The owner confirmed the order of the standard tree and instructed removing the discrepancy for individual
+TryGetVariable implementations. The base Condition uses the shared order for direct
+lookup, which WorkflowLoader calls, and for normal Evaluate. First come the direct
+bindings of the condition and its nearest ancestors. Legacy providers remain a fallback before
+Workflow. Evaluate can additionally receive an explicit context with the current priority.
+Format v1 keeps the check for the presence of the name. The changes are made in the source code.
+Verification on Build 4026 — UNKNOWN.
+[Regression and checks](../../Audit/VALIDATION.md#workflow-simplification-lookup-implementation)
 
 <a id="workflow-request-acceptance"></a>
 
-## 2026-11-30. Прийняття команд Workflow
+## 2026-11-30. Workflow command acceptance
 
-Власник доручив передавати фактичний результат кореня незалежно від рішення про момент першої дії.
-`Workflow.RequestStart`, `RequestSuspend`, `RequestCancel` і `RequestReset` повертають FALSE,
-коли допуск відхиляє команду або корінь її не приймає. TRUE означає прийняття команди.
-При відмові Start або Reset Workflow зберігає свій попередній знімок. Час очищення знімка
-для прийнятого Reset визначено у рішенні від 2026-12-01. Workflow відновлює свої оголошення
-після успішного завершення прийнятого Reset у READY. Це реалізовано в робочому дереві.
-Компіляція й виконання в Build 4026 мають статус UNKNOWN.
-[Перевірка](../../Audit/VALIDATION.md#workflow-simplification-command-results)
+The owner instructed passing the actual root result regardless of the decision on the moment of the first action.
+`Workflow.RequestStart`, `RequestSuspend`, `RequestCancel` and `RequestReset` return FALSE
+when admission rejects the command or the root does not accept it. TRUE means the command was accepted.
+On a rejected Start or Reset, Workflow keeps its previous snapshot. The time of snapshot cleanup
+for an accepted Reset is defined in the decision of 2026-12-01. Workflow restores its declarations
+after successful completion of an accepted Reset in READY. This is implemented in the working tree.
+Compilation and execution on Build 4026 have status UNKNOWN.
+[Check](../../Audit/VALIDATION.md#workflow-simplification-command-results)
 
 <a id="external-workflow-construction"></a>
 
-## 2026-11-30. Зовнішнє складання статичних сценаріїв
+## 2026-11-30. External assembly of static scenarios
 
-**Статус.** Власник погодив архітектурний напрям і доручив реалізацію в чаті. Міграцію виконано у вихідному коді. Збірка й перевірка в TwinCAT мають статус UNKNOWN. Для самоконфігурації цей запис замінює рішення від 27–28 листопада.
+**Status.** The owner approved the architectural direction and instructed implementation in chat. The migration is done in the source code. The build and the check in TwinCAT have status UNKNOWN. For self-configuration, this entry replaces the decision of 27–28 November.
 
-**Контракт.** Прикладний FB містить екземпляр `Workflow` і статичні кроки й умови як поля. Під час явної ініціалізації власник налаштовує вузли, з’єднує їх і наприкінці передає готовий корінь через `SetRootActivity()`. Так само зовнішній код може складати динамічний граф, а завантажувач відновлює рецепт через десеріалізацію. Усі три шляхи використовують спільні типи та механізм виконання. Перший `Execute()` або `RequestStart()` має лише виконувати свою штатну операцію. За готового кореня повторний прогін використовує `RequestReset()`.
+**Contract.** The application FB contains a `Workflow` instance and static steps and conditions as fields. During explicit initialization the owner configures the nodes, connects them and at the end passes the ready root through `SetRootActivity()`. In the same way external code can assemble a dynamic graph, and the loader restores a recipe through deserialization. All three paths use the shared types and execution mechanism. The first `Execute()` or `RequestStart()` must only perform its standard operation. With a ready root, a repeated run uses `RequestReset()`.
 
-**Наслідки.** Захищений `Workflow.OnConfigure()` та його автоматичний виклик вилучено. Це несумісна зміна для нащадків, які перевизначали хук. Зовнішнє складання використовує чинний API приєднання і володіння. Прикладний власник повідомляє помилку складання до публікації Workflow. Фіксована місткість композитів і статичне сховище змінних залишаються окремими пропозиціями. Приклад зі статичними FB виділяє пам’ять під час конфігурації. Правила `FB_init` застосовуються й до цього сценарію. [Посібник зі складання](../../Guides/WorkflowConstruction.md#building-a-static-or-mixed-workflow)
+**Consequences.** The protected `Workflow.OnConfigure()` and its automatic call were removed. This is a breaking change for descendants that overrode the hook. External assembly uses the current attachment and ownership API. The application owner reports an assembly error before Workflow publication. Fixed composite capacity and static variable storage remain separate proposals. The example with static FBs allocates memory during configuration. The `FB_init` rules also apply to this scenario. [Assembly guide](../../Guides/WorkflowConstruction.md#building-a-dynamic-or-mixed-workflow)
 
 
 <a id="parallel-cancel-retry-2026-12-03"></a>
 
-## 2026-12-03. Явний повтор скасування гілки Parallel
+## 2026-12-03. Explicit cancel retry for a Parallel branch
 
-Власник погодив у чаті явний повтор для конкретної гілки, яка залишилася активною або
-призупиненою після відмови скасування. Застосунок усуває причину і викликає
-ParallelActivity.RequestBranchCancelRetry з нульовим індексом гілки в задачі-власнику
-поза Execute дерева. Прийнята команда ставить один запит для всього композита.
-Перший Execute на пізнішому скані споживає запит і повторно перевіряє можливість Cancel.
-Заявку, для якої гілка вже перейшла до зупинки або завершилася, споживає штатний обхід за її станом.
+The owner approved in chat an explicit retry for a specific branch that remained active or
+suspended after a cancel failure. The application removes the cause and calls
+ParallelActivity.RequestBranchCancelRetry with the branch index in the owner task
+outside the tree Execute. An accepted command places one request for the whole composite.
+The first Execute on a later scan consumes the request and re-checks whether Cancel is possible.
+A request whose branch has already started stopping or completed is consumed by the standard traversal by its state.
 
-Повторна відмова до зупинки залишає гілку доступною для нового явного запиту. Решта гілок
-просуває зупинку у звичайному порядку. Композит утримує ACTIVE_FAILING, доки гілки не
-зупиняться, і потім завершується в PASSIVE_FAILED із первинною діагностикою та першим
-зафіксованим збоєм зупинки. Термінальний OOM має пріоритет і перериває обхід до наступної гілки.
+A repeated failure before stopping leaves the branch available for a new explicit request. The remaining branches
+advance the stop in the normal order. The composite holds ACTIVE_FAILING until the branches
+stop and then completes in PASSIVE_FAILED with the primary diagnostics and the first
+recorded stop failure. Terminal OOM has priority and interrupts traversal to the next branch.
 
-Автоматична спроба у фіксований момент потребувала б гарантій повторюваності Cancel та
-готовності ресурсу. Спостереження FALSE чи винятку таких гарантій не дає. Обраний контракт
-залишає просування дитини в композиті, а рішення про момент повтору — в застосунку.
-Реалізовано у вихідному коді. Компіляція та виконання в TwinCAT — UNKNOWN.
-[Перевірки](../../Audit/VALIDATION.md#parallel-cancel-retry-2026-12-03)
+An automatic attempt at a fixed moment would require guarantees of Cancel repeatability and
+resource readiness. Observing FALSE or an exception does not give such guarantees. The chosen contract
+leaves child advancement in the composite and the decision on the retry moment in the application.
+Implemented in the source code. Compilation and execution in TwinCAT — UNKNOWN.
+[Checks](../../Audit/VALIDATION.md#parallel-cancel-retry-2026-12-03)
 
 <a id="trycatch-stop-fault-policy-2026-11-30"></a>
 
-## 2026-11-30. Відмова до початку скасування Try у TryCatchActivity
+## 2026-11-30. Failure before the start of Try cancellation in TryCatchActivity
 
-Власник погодив у чаті правило для винятку з `TryActivity.RequestCancel` до початку зупинки.
-`TryCatchActivity` зберігає посилання на дитину та обидві причини відмови й залишається
-в `ACTIVE_FAILING` з `Busy = TRUE`, доки дитина зайнята. Автоматичного повтору
-`RequestCancel` після цієї відмови немає. Звичайний `Execute` дитини та `Catch`
-не запускаються. Циклічні виклики для дренування доречні після фактичного початку зупинки.
-Після підтвердженого виходу дитини з `Busy` батько переходить у `PASSIVE_FAILED`.
+The owner approved in chat a rule for an exception from `TryActivity.RequestCancel` before the stop begins.
+`TryCatchActivity` keeps the reference to the child and both failure causes and remains
+in `ACTIVE_FAILING` with `Busy = TRUE` while the child is busy. There is no automatic retry of
+`RequestCancel` after this failure. The child's regular `Execute` and `Catch`
+are not started. Cyclic calls for draining are appropriate after the stop has actually begun.
+After the child leaves `Busy` in a confirmed way, the parent transitions to `PASSIVE_FAILED`.
 
-Власник також погодив явну команду повтору на конкретному `TryCatchActivity`. Застосунок
-подає запит після усунення причини, а композит приймає не більше одного запиту, коли очікує
-через відмову до початку зупинки. Наступний `Execute` у задачі-власнику робить одну спробу
-`TryActivity.RequestCancel`. Прийняття команди означає постановку запиту. Якщо зупинка
-почалася, композит продовжує її по одному кроку за скан. Якщо спроба знову відхилена або
-кидає до початку зупинки, зберігає діагностику й чекає нового явного рішення. `Catch` не запускається.
+The owner also approved an explicit retry command on a specific `TryCatchActivity`. The application
+submits the request after the cause is removed, and the composite accepts at most one request while it waits
+because of a failure before the stop begins. The next `Execute` in the owner task makes one attempt of
+`TryActivity.RequestCancel`. Accepting the command means placing the request. If the stop
+has begun, the composite continues it one step per scan. If the attempt is rejected again or
+throws before the stop begins, it keeps the diagnostics and waits for a new explicit decision. `Catch` is not started.
 
-Під час уже розпочатої зупинки власник погодив поведінку за станом дитини після звичайного винятку.
-Якщо дитина перейшла в `ACTIVE_FAILING`, наступні скани автоматично просувають її `OnFailing`
-як новий шлях очищення, по одному кроку. Якщо дитина лишилася зайнятою і такого переходу немає,
-композит зберігає діагностику і призупиняє дренування. Та сама явна команда дозволяє один наступний
-крок уже розпочатої зупинки. У цьому випадку виконується `Execute` дитини, коли її стан дозволяє
-крок зупинки. Новий `RequestCancel` застосовується для відмови до початку зупинки за правилом вище.
+During an already started stop, the owner approved the behavior by the child state after a regular exception.
+If the child transitioned to `ACTIVE_FAILING`, subsequent scans automatically advance its `OnFailing`
+as a new cleanup path, one step at a time. If the child remained busy and there is no such transition,
+the composite keeps the diagnostics and pauses draining. The same explicit command allows one next
+step of an already started stop. In this case the child's `Execute` is performed when its state allows
+a stop step. A new `RequestCancel` applies to a failure before the stop begins under the rule above.
 
-Це залишає ведення життєвого циклу дитини в композиті, а рішення про повтор невдалого кроку
-в застосунку. Реалізовано `RequestTryStopRetry` і перевірку номера скану в задачі-власнику.
-Перший спільний знімок причин залишається у `FailError`, наступні збої зупинки потрапляють у журнал.
-TwinCAT-перевірка — **UNKNOWN**. [Сценарій](../../Audit/VALIDATION.md#trycatch-stop-recovery-implementation-2026-11-30)
+This leaves driving the child lifecycle in the composite and the decision on retrying a failed step
+in the application. `RequestTryStopRetry` and the scan number check in the owner task are implemented.
+The first shared snapshot of causes remains in `FailError`; subsequent stop failures go to the log.
+TwinCAT check — **UNKNOWN**. [Scenario](../../Audit/VALIDATION.md#trycatch-stop-recovery-implementation-2026-11-30)
 
 <a id="invoke-task-conflict-2026-11-30"></a>
 
-## 2026-11-30. Конфлікт під час запуску спільного зовнішнього ITask
+## 2026-11-30. Conflict when starting a shared external ITask
 
-Власник погодив у чаті негайну відмову з діагностикою, якщо друга `InvokeTaskActivity`
-намагається почати запуск того самого екземпляра `ITask`, яким уже керує інша активність.
-Спільне прив’язування для запусків без перекриття дозволено. Очікування ресурсу або
-серіалізацію задає автор сценарію явно. Відхилена активність не викликає `Start`,
-`Execute`, `Cancel` чи `Reset` для чужого запуску, включно зі своїм шляхом `OnFailing`.
-`ParallelActivity` обробляє відмову дочірньої гілки за чинним контрактом і за потреби
-звертається до гілки, яка керує власним запуском.
+The owner approved in chat an immediate failure with diagnostics if a second `InvokeTaskActivity`
+tries to start the same `ITask` instance that another activity already controls.
+Shared binding for non-overlapping runs is allowed. Waiting for the resource or
+serialization is set explicitly by the scenario author. A rejected activity does not call `Start`,
+`Execute`, `Cancel` or `Reset` for someone else's run, including its own `OnFailing` path.
+`ParallelActivity` handles a child branch failure under the current contract and, if needed,
+refers to the branch that controls its own run.
 
-Власник погодив межу перевірки. Вона охоплює всі `InvokeTaskActivity` однієї задачі PLC,
-включно з різними `Workflow`, і визначає конфлікт за конкретним екземпляром `ITask`.
-Ключ резолюції та належність до графа Workflow не визначають ідентичність задачі.
-Спільне керування між різними задачами PLC потребує окремого контракту.
+The owner approved the check boundary. It covers all `InvokeTaskActivity` instances of one PLC task,
+including across different `Workflow` instances, and defines a conflict by the specific `ITask` instance.
+The resolution key and membership in a Workflow graph do not define task identity.
+Shared control between different PLC tasks requires a separate contract.
 
-Власник погодив момент передачі права для штатного завершення й скасування. Активність тримає право,
-доки `ITask` не завершиться в `STOPPED` і потрібний результат не буде перенесено у стан та діагностику
-активності. Після останнього доступу до результату цього запуску право звільняється в тому самому скані.
-Під час `STOPPING` право залишається в поточного виконавця. Якщо пізній `Cancel` повертає FALSE,
-активність далі просуває запуск і після `STOPPED` переносить потрібну діагностику.
-Термінальний `OnStopping.ERROR` доходить до `FailError` перед наступним допуском до запуску.
+The owner approved the moment of transferring the right for normal completion and cancellation. The activity holds the right
+until the `ITask` completes in `STOPPED` and the required result is transferred into the state and diagnostics of the
+activity. After the last access to the result of this run, the right is released in the same scan.
+During `STOPPING` the right remains with the current executor. If a late `Cancel` returns FALSE,
+the activity continues to advance the run and after `STOPPED` transfers the required diagnostics.
+A terminal `OnStopping.ERROR` reaches `FailError` before the next admission to the run.
 
-Під час повторного аудиту власник погодив обробку `Reset` із дочірнього `OnAfterStop`.
-Якщо після виконання видно `READY`, фінальний результат вже втрачено. Як у робочому шляху,
-так і під час зупинки `InvokeTaskActivity` публікує діагностовану відмову. Після останнього читання
-позиченого екземпляра вона звільняє слот до обробки помилки. Колишній виконавець, включно з
-`OnFailing` і локальним `RequestReset`, більше не просуває цей запуск і не втручається в наступний.
-Для задач, які повертають результат Workflow, залишайте його доступним у `STOPPED` до читання.
-Виправлення реалізовано у вихідному коді, перевірка TwinCAT — **UNKNOWN**.
-[Перевірки](../../Audit/VALIDATION.md#task-lifecycle-audit-fixes-2026-11-30)
+During the repeated audit, the owner approved handling `Reset` from the child `OnAfterStop`.
+If `READY` is visible after execution, the final result has already been lost. Both on the working path
+and during stopping, `InvokeTaskActivity` publishes a diagnosed failure. After the last read of the
+borrowed instance it releases the slot before handling the error. The former executor, including
+`OnFailing` and a local `RequestReset`, no longer advances this run and does not interfere with the next one.
+For tasks that return a Workflow result, keep it available in `STOPPED` until it is read.
+The fix is implemented in the source code, TwinCAT verification — **UNKNOWN**.
+[Checks](../../Audit/VALIDATION.md#task-lifecycle-audit-fixes-2026-11-30)
 
-Власник погодив окремий допуск до повторного використання після відомого збою звільнення.
-Завершений запуск зберігає діагностику й віддає право керування після `STOPPED`.
-Новий запуск дозволяється лише після явного підтвердження готовності від власника ресурсу.
-Постачальник `ITask` може передати цей допуск до Workflow. Загальний `FAILURE` та
-файлова ознака `FileHandle = 0` самі по собі не встановлюють причину відмови або фізичну готовність.
-Звичайний збій роботи зі штатним очищенням використовує погоджене правило передачі права.
+The owner approved a separate admission for reuse after a known release failure.
+A completed run keeps the diagnostics and gives up control after `STOPPED`.
+A new run is allowed only after an explicit readiness confirmation from the resource owner.
+An `ITask` provider can pass this admission to Workflow. A general `FAILURE` and
+the file flag `FileHandle = 0` by themselves do not establish the failure cause or physical readiness.
+A normal work failure with standard cleanup uses the agreed transfer rule.
 
-Власник погодив локальний `RequestReset` завершеної активності з зовнішнім `ITask`.
-Активність скидає власний стан і діагностику. `PASSIVE_READY` означає, що вона готова запитати
-новий запуск. Якщо під час нового запуску зовнішньому `ITask` потрібен `Reset`, його виконує
-новий виконавець після отримання права керування й перевірки допуску, перед `Start`.
-Відмова зовнішнього `Reset` проявляється під час підготовки нового запуску.
+The owner approved a local `RequestReset` of a completed activity with an external `ITask`.
+The activity resets its own state and diagnostics. `PASSIVE_READY` means that it is ready to request
+a new run. If during a new run the external `ITask` needs `Reset`, the new executor performs it after obtaining control
+and checking admission, before `Start`.
+A failure of the external `Reset` manifests during preparation of the new run.
 
-Власник погодив передавання допуску через необов’язковий інтерфейс самого зовнішнього
-екземпляра `ITask`. Інтерфейс надає поточне рішення та причину відмови для читання, однаково
-для прямої прив’язки й JSON-резолюції. Власник ресурсу змінює допуск і підтверджує готовність
-після відомої відмови звільнення. Скидання активності або задачі не відновлює допуск.
-`InvokeTaskActivity` перевіряє його перед зміною стану зовнішньої задачі. Гарантія такого
-блокування поширюється на екземпляри, що надають допуск.
+The owner approved passing admission through an optional interface of the external
+`ITask` instance itself. The interface provides the current decision and the failure reason for reading, equally
+for direct binding and JSON resolution. The resource owner changes admission and confirms readiness
+after a known release failure. Resetting the activity or the task does not restore admission.
+`InvokeTaskActivity` checks it before changing the state of the external task. The guarantee of such
+blocking applies to instances that provide admission.
 
-Власник погодив реєстр активних запусків фіксованої місткості на задачу PLC.
-Запис пов’язує конкретний екземпляр `ITask` з активністю, яка ним керує. Пошук під час
-отримання права має обмежений час і не виділяє пам’ять. На штатному циклі виконавець
-використовує вже отриманий слот. Якщо місць немає, нова спроба отримує окрему діагностику
-до зміни стану `ITask`. Запуски, що вже утримують право, зберігають свої слоти.
+The owner approved a fixed-capacity registry of active runs per PLC task.
+An entry links a specific `ITask` instance with the activity that controls it. The lookup during
+right acquisition has a bounded time and does not allocate memory. On the standard cycle the executor
+uses the already acquired slot. If there are no slots, a new attempt receives separate diagnostics
+before the `ITask` state changes. Runs that already hold the right keep their slots.
 
-Реалізовано спільний реєстр до 32 активних позичених `ITask` на кожну задачу PLC. Типізований
-`ITask` ідентифікує екземпляр, а індекси рядка та слота належать тільки активності-власнику.
-Цей самий контракт поширюється на позичене виконання через `Configure`. Вбудовані залежності
-мають виключного власника за контрактом приєднання і скидаються як раніше. Допуск постачальника
-представлено як `TOF_Tasks.ITaskRunAdmission`. Місткість 32 є реалізаційною межею, яку треба
-підтвердити на цілі разом із перенесенням живих прив’язок. TwinCAT — **UNKNOWN**.
-[Перевірки](../../Audit/VALIDATION.md#invoke-task-conflict-implementation-2026-11-30)
+A shared registry of up to 32 active borrowed `ITask` instances per PLC task is implemented. The typed
+`ITask` identifies the instance, and the row and slot indexes belong only to the owner activity.
+The same contract extends to borrowed execution through `Configure`. Embedded dependencies
+have an exclusive owner under the attachment contract and are reset as before. The provider admission
+is represented as `TOF_Tasks.ITaskRunAdmission`. The capacity of 32 is an implementation limit that must be
+confirmed on the target together with the transfer of live bindings. TwinCAT — **UNKNOWN**.
+[Checks](../../Audit/VALIDATION.md#invoke-task-conflict-implementation-2026-11-30)
 
-## 2026-11-28. Структурна замкненість `TryCatchActivity`, `ACTIVE_FAILING` та `ICatchActivity.CaptureError`
+## 2026-11-28. Structural closure of `TryCatchActivity`, `ACTIVE_FAILING` and `ICatchActivity.CaptureError`
 
-- **Структурна замкненість (`ACTIVE_FAILING` / `OnFailing`)**:
-  - У `WORKFLOW_ELEMENT_STATE` додано активний стан `ACTIVE_FAILING` (`Activity.Busy = TRUE`), що входить у `WorkflowElementHelper` (`ValidateTransition`, `displayOrder`, `ResetChildActivity`) та `ExclusiveCompositeActivity.MapChildResettingState`/`MapChildStoppingState`.
-  - Додано `ACTIVITY_FAILING_STATE` (`WORK_IN_PROGRESS`, `WORK_FAILED`) та захищений метод `Activity.OnFailing(startFailing : BOOL)`. Композити (`ExclusiveCompositeActivity`, `ParallelActivity`, `WhileActivity`) і `InvokeTaskActivity` завершують зупинку активних дочірніх активностей / задачі перед переходом у `PASSIVE_FAILED`. У `ParallelActivity` уніфіковано скасування через `ValidateTransition` (`tryCancelChild`/`cancelRemainingBranches`), у `OnStopping` забезпечено повернення `WORK_COMPLETED` для `WAIT_ANY` при завершенні зупинки решти гілок і скасування `PASSIVE_SUSPENDED` під час `ACTIVE_CANCELLING`, а збій зупинки гілки в `OnFailing` зберігає обидва контексти помилок у `"Parallel branch failed to stop: ...; initial error: ..."`.
-- **Трьохфазна машина станів `TryCatchActivity` (`TRY_CATCH_PHASE`: `RUNNING_TRY`, `ABORTING_TRY`, `RUNNING_CATCH`)**:
-  - У `RUNNING_TRY` успіх `TryActivity` завершує композит, при `_CatchActivity = 0` виняток прокидається далі (`ReThrowLastException`), а `ExclusiveCompositeActivity.OnFailing` дренує асинхронну `TryActivity` до `PASSIVE_FAILED`.
-  - За наявності `_CatchActivity` виняток `TryActivity` копіюється в довготривалий `_PendingError : TOF_Core.ERROR` (жодне циклічне посилання `IException` не переноситься за межу task cleanup), і композит переходить у `ABORTING_TRY` без запуску `Catch`.
-  - У `ABORTING_TRY` на першому допустимому кроці викликається `RequestCancel` (один раз через `_TryCancelRequested` за `Workflows.ValidateTransition`), далі викликається `Execute` на `TryActivity` до пасивного стабільного стану (`PASSIVE_CANCELLED`, `PASSIVE_FAILED` або `PASSIVE_READY`) із `Busy = FALSE`. Без таймауту зупинки (як у `ParallelActivity` і `TaskQueue`). Виняток на кроці зупинки скидає `_PendingError`, обнуляє `CurrentActivity` і піднімає `"Try failed to stop"` із текстом початкової помилки та `innerException`; `CatchActivity` не стартує. Terminal OOM (`RaiseIfAllocationFailed`) зберігає пріоритет у всіх фазах.
-  - Після зупинки `TryActivity` викликається `_CatchActivity.CaptureError(error := _PendingError)` і запускається `RUNNING_CATCH`. `CurrentActivity` під час `ABORTING_TRY` вказує на `TryActivity`.
-  - У `OnStopping` для `ABORTING_TRY`: `Cancel` дочікується зупинки `Try`, очищає `_PendingError`/`CurrentActivity` і завершує зупинку без `Catch`; `Suspend` дочікується зупинки `Try` і переводить `TryCatchActivity` в `PASSIVE_SUSPENDED` до старту `Catch` (resume через `RequestStart` запускає `Catch`, cancel зі стану `PASSIVE_SUSPENDED` пропускає `Catch`).
-- **Зміна публічного контракту (`ICatchActivity.CaptureException` → `CaptureError`)**:
-  - За погодженням з власником метод `ICatchActivity.CaptureException(exception : TOF_Core.IReadOnlyException)` і реалізацію в `CatchActivity` замінено на `CaptureError(VAR_IN_OUT CONSTANT error : TOF_Core.ERROR)`, оскільки `DynamicMemoryManager` звільняє динамічні винятки наприкінці кожного циклу задачі.
-- **Тести та перевірки**: у `WorkflowContractTestGroup` оновлено `TestCatchCleanupBoundary`, `TestTransitionDiagnostics` і додано 7 сценаріїв (усього 43 у групі включно з `TestParallelFailureDrain` і `TestParallelStoppingEdges`), а в `IsolatedOomTestProgram` додано 3 сценарії термінального OOM для всіх трьох фаз. Очікує перевірки власником у TwinCAT 3.1 Build 4026 ([validation.md](../../Audit/VALIDATION.md#workflow-trycatch-structural-closure-2026-11-28)).
+- **Structural closure (`ACTIVE_FAILING` / `OnFailing`)**:
+  - The active state `ACTIVE_FAILING` (`Activity.Busy = TRUE`) was added to `WORKFLOW_ELEMENT_STATE` and included in `WorkflowElementHelper` (`ValidateTransition`, `displayOrder`, `ResetChildActivity`) and `ExclusiveCompositeActivity.MapChildResettingState`/`MapChildStoppingState`.
+  - `ACTIVITY_FAILING_STATE` (`WORK_IN_PROGRESS`, `WORK_FAILED`) and the protected method `Activity.OnFailing(startFailing : BOOL)` were added. Composites (`ExclusiveCompositeActivity`, `ParallelActivity`, `WhileActivity`) and `InvokeTaskActivity` complete the stop of active child activities / the task before transitioning to `PASSIVE_FAILED`. In `ParallelActivity` cancellation is unified through `ValidateTransition` (`tryCancelChild`/`cancelRemainingBranches`); in `OnStopping` the return of `WORK_COMPLETED` for `WAIT_ANY` is ensured when the remaining branches finish stopping, and `PASSIVE_SUSPENDED` is cancelled during `ACTIVE_CANCELLING`; a branch stop failure in `OnFailing` keeps both error contexts in `"Parallel branch failed to stop: ...; initial error: ..."`.
+- **Three-phase state machine of `TryCatchActivity` (`TRY_CATCH_PHASE`: `RUNNING_TRY`, `ABORTING_TRY`, `RUNNING_CATCH`)**:
+  - In `RUNNING_TRY`, success of `TryActivity` completes the composite; with `_CatchActivity = 0` the exception is propagated further (`ReThrowLastException`), and `ExclusiveCompositeActivity.OnFailing` drains the asynchronous `TryActivity` to `PASSIVE_FAILED`.
+  - If `_CatchActivity` exists, the `TryActivity` exception is copied into the long-lived `_PendingError : TOF_Core.ERROR` (no cyclic `IException` reference is carried across the task cleanup boundary), and the composite transitions to `ABORTING_TRY` without starting `Catch`.
+  - In `ABORTING_TRY`, on the first admissible step `RequestCancel` is called (once via `_TryCancelRequested` under `Workflows.ValidateTransition`), then `Execute` is called on `TryActivity` until a stable passive state (`PASSIVE_CANCELLED`, `PASSIVE_FAILED` or `PASSIVE_READY`) with `Busy = FALSE`. Without a stop timeout (as in `ParallelActivity` and `TaskQueue`). An exception in the stop step resets `_PendingError`, zeroes `CurrentActivity` and raises `"Try failed to stop"` with the text of the initial error and `innerException`; `CatchActivity` does not start. Terminal OOM (`RaiseIfAllocationFailed`) keeps priority in all phases.
+  - After `TryActivity` stops, `_CatchActivity.CaptureError(error := _PendingError)` is called and `RUNNING_CATCH` starts. `CurrentActivity` during `ABORTING_TRY` points to `TryActivity`.
+  - In `OnStopping` for `ABORTING_TRY`: `Cancel` waits for `Try` to stop, clears `_PendingError`/`CurrentActivity` and completes the stop without `Catch`; `Suspend` waits for `Try` to stop and moves `TryCatchActivity` to `PASSIVE_SUSPENDED` before `Catch` starts (resume via `RequestStart` starts `Catch`; cancel from `PASSIVE_SUSPENDED` skips `Catch`).
+- **Public contract change (`ICatchActivity.CaptureException` → `CaptureError`)**:
+  - With the owner's approval, the method `ICatchActivity.CaptureException(exception : TOF_Core.IReadOnlyException)` and its implementation in `CatchActivity` were replaced by `CaptureError(VAR_IN_OUT CONSTANT error : TOF_Core.ERROR)`, because `DynamicMemoryManager` releases dynamic exceptions at the end of every task cycle.
+- **Tests and checks**: in `WorkflowContractTestGroup`, `TestCatchCleanupBoundary`, `TestTransitionDiagnostics` were updated and 7 scenarios were added (43 in total in the group, including `TestParallelFailureDrain` and `TestParallelStoppingEdges`), and 3 terminal OOM scenarios for all three phases were added to `IsolatedOomTestProgram`. Awaits owner verification in TwinCAT 3.1 Build 4026 ([validation.md](../../Audit/VALIDATION.md#workflow-trycatch-structural-closure-2026-11-28)).
 
-## 2026-11-28. Властивість `IWorkflow.Configured` та некидальний `RequestReset` до конфігурації
+## 2026-11-28. The `IWorkflow.Configured` property and a non-throwing `RequestReset` before configuration
 
-- На `IWorkflow` і `Workflow` додано властивість `Configured : BOOL` (`_ConfigurationState = WORKFLOW_CONFIGURATION_STATE.CONFIGURED AND_THEN _RootActivity <> 0`).
-- `StartingAllowed`, `ResettingAllowed`, `CancellingAllowed` і `SuspendingAllowed` перевіряють `NOT Configured` (зокрема повертають `FALSE` також під час `CONFIGURING`).
-- `Workflow.RequestReset()` при `NOT Configured` (після перевірки реентрантності `CONFIGURING` і логування запиту) повертає `FALSE` без запуску `OnConfigure()` і без `DataMemberNotSpecifiedException`, зберігаючи `FailError`. `RequestStart()`, `RequestCancel()` і `RequestSuspend()` за `_RootActivity = 0` (`_ConfigurationState <> FAILED`) далі кидають `DataMemberNotSpecifiedException`.
-- У `WorkflowContractTestGroup` додано сценарій `TestWorkflowConfiguredContract` (36 у групі) та розширено `StaticConfiguration`-сценарії. Очікує перевірки власником у TwinCAT 3.1 Build 4026 ([validation.md](../../Audit/VALIDATION.md#workflow-configured-2026-11-28)).
+- The property `Configured : BOOL` was added to `IWorkflow` and `Workflow` (`_ConfigurationState = WORKFLOW_CONFIGURATION_STATE.CONFIGURED AND_THEN _RootActivity <> 0`).
+- `StartingAllowed`, `ResettingAllowed`, `CancellingAllowed` and `SuspendingAllowed` check `NOT Configured` (in particular, they also return `FALSE` during `CONFIGURING`).
+- `Workflow.RequestReset()` with `NOT Configured` (after the `CONFIGURING` reentrancy check and request logging) returns `FALSE` without calling `OnConfigure()` and without `DataMemberNotSpecifiedException`, preserving `FailError`. `RequestStart()`, `RequestCancel()` and `RequestSuspend()` with `_RootActivity = 0` (`_ConfigurationState <> FAILED`) still throw `DataMemberNotSpecifiedException`.
+- The `TestWorkflowConfiguredContract` scenario (36 in the group) was added to `WorkflowContractTestGroup` and the `StaticConfiguration` scenarios were extended. Awaits owner verification in TwinCAT 3.1 Build 4026 ([validation.md](../../Audit/VALIDATION.md#workflow-configured-2026-11-28)).
 
-## 2026-11-27. Самоконфігурація статичних і змішаних сценаріїв (`Workflow.OnConfigure`)
+## 2026-11-27. Self-configuration of static and mixed scenarios (`Workflow.OnConfigure`)
 
-- Додано внутрішній стан `WORKFLOW_CONFIGURATION_STATE` (`UNCONFIGURED`, `CONFIGURING`, `CONFIGURED`, `FAILED`)
-  та захищений хук `Workflow.OnConfigure` для побудови графа статичних (оголошених полями з `workflow := THIS^`
-  або `0`) і змішаних сценаріїв у нащадках `Workflow`.
-- Одноразова конфігурація через приватний `ensureConfigured` запускається автоматично з `Execute()` (перед
-  `OnBeforeRootActivityExecute()`) або `RequestStart()` у стані `UNCONFIGURED` і пропускається, якщо
-  ненульовий `RootActivity` уже встановлено ззовні через `SetRootActivity` (зокрема під час `Deserialize`).
-- Заборонено реентрантні виклики `Execute`, `RequestStart`, `RequestSuspend`, `RequestCancel`, `RequestReset`
-  і `DisposeDynamicChildren` під час `CONFIGURING` (`WorkflowConfigurationException`).
-- Нетермінальна відмова `OnConfigure()` примусово скидає `_RootActivity := 0`, защеплює `FAILED` /
-  `PASSIVE_FAILED` без відновлення через `RequestReset()`, зберігає первинний `_FailError` (наступні `Request*`
-  повертають `FALSE`, `SetRootActivity`/`AttachEmbeddedDependency` кидають `WorkflowConfigurationException`).
-- Очищення в `FB_exit` та `DisposeDynamicChildren` розділено через безвинятковий `disposeDynamicChildrenInternal`;
-  повторні прогони статичних полів виконуються через `RequestReset()`, а не `DisposeDynamicChildren()`.
-- Очікує перевірки власником у TwinCAT 3.1 Build 4026 ([validation.md](../../Audit/VALIDATION.md#workflow-onconfigure-2026-11-27)).
+- Added the internal state `WORKFLOW_CONFIGURATION_STATE` (`UNCONFIGURED`, `CONFIGURING`, `CONFIGURED`, `FAILED`)
+  and the protected hook `Workflow.OnConfigure` for building a graph of static (declared as fields with `workflow := THIS^`
+  or `0`) and mixed scenarios in `Workflow` descendants.
+- One-time configuration through the private `ensureConfigured` starts automatically from `Execute()` (before
+  `OnBeforeRootActivityExecute()`) or `RequestStart()` in the `UNCONFIGURED` state and is skipped if
+  a non-zero `RootActivity` was already set externally through `SetRootActivity` (in particular during `Deserialize`).
+- Reentrant calls of `Execute`, `RequestStart`, `RequestSuspend`, `RequestCancel`, `RequestReset`
+  and `DisposeDynamicChildren` during `CONFIGURING` are forbidden (`WorkflowConfigurationException`).
+- A non-terminal failure of `OnConfigure()` forcibly resets `_RootActivity := 0`, latches `FAILED` /
+  `PASSIVE_FAILED` without recovery through `RequestReset()`, keeps the primary `_FailError` (subsequent `Request*`
+  return `FALSE`, `SetRootActivity`/`AttachEmbeddedDependency` throw `WorkflowConfigurationException`).
+- Cleanup in `FB_exit` and `DisposeDynamicChildren` is separated through the non-throwing `disposeDynamicChildrenInternal`;
+  repeated runs of static fields are performed through `RequestReset()`, not `DisposeDynamicChildren()`.
+- Awaits owner verification in TwinCAT 3.1 Build 4026 ([validation.md](../../Audit/VALIDATION.md#workflow-onconfigure-2026-11-27)).
 
-## Крок 5 плану — виконання, серіалізація і діагностика
+## Plan step 5 — execution, serialization and diagnostics
 
-Звірено `InvokeTaskActivity`, `CatchActivity.CaptureException` та `StatefulWorkflowObject.CaptureExecutionException`
-з контрактом позичених задач, task-scoped exceptions і копії `ERROR`. `Guides/WorkflowConstruction.md` тепер
-пояснює вибір Workflow, Task або циклічного коду й межу recovery щодо вже виконаних дій.
+`InvokeTaskActivity`, `CatchActivity.CaptureException` and `StatefulWorkflowObject.CaptureExecutionException`
+were checked against the contract of borrowed tasks, task-scoped exceptions and the `ERROR` copy.
+`Guides/WorkflowConstruction.md` now
+explains the choice of Workflow, Task or cyclic code and the recovery boundary with respect to already performed actions.
 
-На межі JSON перевірено `JsonConfigurationReader.Parse`/`ReadValue`, writer `Serialize` і Try-обгортки
-`AutomaticJsonSerializer`. Уточнено призначення двох API, lifetime курсора та споживання результату. Це
-поширюється на конфігурацію Workflow через `IConfigurationSerializable`. Межі WCET потребують окремих запусків.
+At the JSON boundary, `JsonConfigurationReader.Parse`/`ReadValue`, the writer `Serialize` and the Try wrappers
+of `AutomaticJsonSerializer` were checked. The purpose of the two APIs, the cursor lifetime and the consumption of
+the result were clarified. This extends to the Workflow configuration through `IConfigurationSerializable`. WCET
+boundaries require separate runs.
 
-## 2026-11-24. Часткова зміна VariableHasValueCondition при відмові
+## 2026-11-24. Partial change of VariableHasValueCondition on failure
 
-У межах звірки споживачів Comparison перевірено `Configure`, `configureInternal`, `Deserialize`,
-`Configured`, властивості стану і `OnEvaluate`. Раніше невдала підготовка нової копії міняла ім’я,
-зберігаючи попереднє значення. Тепер `Configure` запам’ятовує ім’я після успішного копіювання. Сигнатура,
-пошук змінної та потрібне звільнення часткового об’єкта після невдалого `Deserialize` збережені.
-Сценарій відмови очікує виконання в ізольованій копії [за журналом перевірок](../../Audit/VALIDATION.md#comparison-reset-2026-11-24).
+As part of the Comparison consumer check, `Configure`, `configureInternal`, `Deserialize`,
+`Configured`, the state properties and `OnEvaluate` were checked. Previously, a failed preparation of a new copy changed the name
+while keeping the previous value. Now `Configure` records the name after successful copying. The signature,
+variable lookup and the required release of the partial object after a failed `Deserialize` are preserved.
+The failure scenario awaits execution in an isolated copy
+[per the checks journal](../../Audit/VALIDATION.md#comparison-reset-2026-11-24).
 
-Актуалізовано **2026-11-19** (версія `1.0.12.0`, 89 об'єктів). Рефакторинг бібліотеки Workflow (Кроки 0–7), узгодження іменування та редизайн серіалізації конфігурації (Етап 5) виконано у вихідному коді. Історичні діагностики старих кешів `_Libraries/` та проміжних прототипів вилучено; повна історія серіалізації — у [serialization-improvements-2026-11-09.md](../../Audit/Reports/serialization-improvements-2026-11-09.md).
+Updated **2026-11-19** (version `1.0.12.0`, 89 objects). The refactoring of the Workflow library (Steps 0–7), the naming
+alignment and the configuration serialization redesign (Stage 5) are done in the source code. Historical diagnostics of
+the old `_Libraries/` caches and intermediate prototypes were removed; the full serialization history is in
+[serialization-improvements-2026-11-09.md](../../Audit/Reports/serialization-improvements-2026-11-09.md).
 
 <a id="workflow-single-facade-2026-11-11"></a>
 
-## Рефакторинг бібліотеки Workflow (2026-11-10 – 2026-11-11) — виконано
+## Workflow library refactoring (2026-11-10 – 2026-11-11) — done
 
-1. **Крок 0**: перевірено кодування CRLF/BOM, перенесено довгі рядки (>120–140 символів).
-2. **Крок 1**: приватизовано `InternalConfigure` у `configureInternal` (`VariableHasValueCondition`).
-3. **Крок 2**: виправлено описку `AddBarnch` → `AddBranch` у `IWaitAndPickActivity`, `WaitAndPickActivity` і тестах.
-4. **Крок 3**: збережено композиційну модель між `Condition` та `StatefulWorkflowObject` через `VariableScope`.
-5. **Крок 4**: `IVariableContainer` усунено та розділено на `IVariableLookup` і `IVariableBinder`; виділено `IVariableResetScope` та `IWorkflowLifecycle`; локальний пошук переведено на `ILocalVariableLookup`.
-6. **Крок 5**: додано `ICondition.EnclosingActivity` для транзитивного пошуку батьківської активності; симетризовано `Condition.ParentActivity`.
-7. **Крок 6**: `IWhileActivity` та `WhileActivity` переведено на чисту модель циклу з єдиним тілом `Body : IActivity` (успадкування від `ExclusiveCompositeActivity` замість `SequenceActivity`).
-8. **Крок 7 та іменування (2026-11-11)**: збережено тонкий публічний фасад `Workflows` із внутрішньою декомпозицією в `Internal/`; реалізовано конкретний `CatchActivity` (опційна відновлювальна дія); узгоджено документацію та іменування (`IWorkflowDependencyFactory` / `IWorkflowElementFactory`); виправлено W5 (`VariableScope.TryGetLocalVariable` `__CATCH` cleanup).
+1. **Step 0**: CRLF/BOM encoding was checked, and long lines (>120–140 characters) were moved.
+2. **Step 1**: `InternalConfigure` was made private in `configureInternal` (`VariableHasValueCondition`).
+3. **Step 2**: the typo `AddBarnch` → `AddBranch` was fixed in `IWaitAndPickActivity`, `WaitAndPickActivity` and the tests.
+4. **Step 3**: the composition model between `Condition` and `StatefulWorkflowObject` through `VariableScope` was preserved.
+5. **Step 4**: `IVariableContainer` was removed and split into `IVariableLookup` and `IVariableBinder`; `IVariableResetScope` and `IWorkflowLifecycle` were separated; local lookup was moved to `ILocalVariableLookup`.
+6. **Step 5**: `ICondition.EnclosingActivity` was added for transitive parent activity lookup; `Condition.ParentActivity` was symmetrized.
+7. **Step 6**: `IWhileActivity` and `WhileActivity` were moved to a pure loop model with a single `Body : IActivity` body (inheritance from `ExclusiveCompositeActivity` instead of `SequenceActivity`).
+8. **Step 7 and naming (2026-11-11)**: the thin public facade `Workflows` with internal decomposition in `Internal/` was preserved; a concrete `CatchActivity` was implemented (optional recovery action); documentation and naming were aligned (`IWorkflowDependencyFactory` / `IWorkflowElementFactory`); W5 was fixed (`VariableScope.TryGetLocalVariable` `__CATCH` cleanup).
 
-## Уніфікація серіалізації конфігурації (Етап 5) — виконано
+## Configuration serialization unification (Stage 5) — done
 
-- **Core**: типізовано вузли та значення (`CONFIGURATION_NODE`, `ConfigurationNodes.EMPTY_NODE`, `CONFIGURATION_VALUE_TYPE` з 25 елементарних типів IEC 61131-3), оновлено `IConfigurationReader` та `IConfigurationWriter`, впроваджено єдиний контракт `IConfigurationSerializable` із `IConfigurationDeserializationContext`.
-- **JSON**: `JsonConfigurationReader` та `JsonConfigurationWriter` (`BeginDocument` / `EndDocument`, `Parse` / `Serialize`) реалізують контракти Core із перевіркою буферів через `valueTypeToDatatype`.
-- **Workflow**: розділено ролі побудови й прив’язки за ISP (`IWorkflowElementFactory`, `IWorkflowDependencyFactory`, `IWorkflowDependencyResolver`, `IWorkflowVariableBinder`, `WorkflowLoader`); серіалізацію та десеріалізацію вбудовано через `IConfigurationSerializable` активностей, умов і кореневого `Workflow`.
-- **Деталі**: [serialization-improvements-2026-11-09.md](../../Audit/Reports/serialization-improvements-2026-11-09.md).
+- **Core**: nodes and values were typed (`CONFIGURATION_NODE`, `ConfigurationNodes.EMPTY_NODE`, `CONFIGURATION_VALUE_TYPE` with 25 elementary IEC 61131-3 types), `IConfigurationReader` and `IConfigurationWriter` were updated, and the single `IConfigurationSerializable` contract with `IConfigurationDeserializationContext` was introduced.
+- **JSON**: `JsonConfigurationReader` and `JsonConfigurationWriter` (`BeginDocument` / `EndDocument`, `Parse` / `Serialize`) implement the Core contracts with buffer checks via `valueTypeToDatatype`.
+- **Workflow**: the construction and binding roles were split by ISP (`IWorkflowElementFactory`, `IWorkflowDependencyFactory`, `IWorkflowDependencyResolver`, `IWorkflowVariableBinder`, `WorkflowLoader`); serialization and deserialization were embedded through `IConfigurationSerializable` of activities, conditions and the root `Workflow`.
+- **Details**: [serialization-improvements-2026-11-09.md](../../Audit/Reports/serialization-improvements-2026-11-09.md).
 
-## Погоджені архітектурні та конструкторські контракти
+## Agreed architectural and design contracts
 
-Цей огляд зберігає перелік типів попередньої реалізації. Чинний склад типів наведено
-в [рішенні від 2026-12-04](#workflow-type-simplification-2026-12-04).
+This overview keeps the type list of the previous implementation. The current type composition is given
+in the [decision of 2026-12-04](#workflow-type-simplification-2026-12-04).
 
-- **Життєвий цикл і винятки**: `FailError : REFERENCE TO TOF_Core.ERROR` (`_FailError`) в `IActivity`/`Activity`; на межі `Workflow` (`Execute`, `RequestStart`, `RequestSuspend`, `RequestCancel`, `RequestReset`) робочі винятки перехоплюються, копіюються в `_FailError` і логуються через `LogManager.TryLogException`, не валячи зовнішній `AutomationController` (terminal OOM `RaiseIfAllocationFailed` завжди прокидається).
-- **Стани і переходи**: 11 станів `WORKFLOW_ELEMENT_STATE` включно з `ACTIVE_RESETTING` та `ACTIVE_FAILING` (`ACTIVITY_RESETTING_STATE` і `ACTIVITY_FAILING_STATE`); перехід із паузи `PASSIVE_SUSPENDED` можливий через `Resume` або `Cancel`, із завершених станів — `Reset`. `Workflows.FormatAllowedTargetStateNames` формує діагностику за таблицею `IsTransitionAllowed`.
-- **Активності та умови**:
-  - `SequenceActivity` (відстежує `_CurrentActivityStartPending`, передає `HaltReason`), `WhileActivity` (1 крок за цикл, єдине `Body`), `IfElseActivity`, `WaitAndPickActivity` (дві узгоджені колекції `_BranchConditions`/`_BranchActivities` із відкатом при збої `AddBranch`), `ParallelActivity` (`WAIT_ANY` скасовує активні гілки та чекає виходу з `Busy`; `OnFailing` дренує гілки перед `PASSIVE_FAILED`), `TryCatchActivity` + конкретний `CatchActivity` (`CaptureError(VAR_IN_OUT CONSTANT error : TOF_Core.ERROR)` та `_Error : TOF_Core.ERROR`, старт `Catch` лише після повної зупинки `TryActivity` у пасивний не-busy стан без таймауту зупинки), `DelayActivity` (лічить лише активний час і зберігає залишок при паузі), `WaitConditionActivity`, `WaitVariableValueActivity`, `AssignVariableActivity`, `InvokeTaskActivity`.
-  - Умови (`Condition`, `CompositeCondition`, `NotCondition`, `TrueCondition`, `VariableHasValueCondition`, `CompareVariableCondition`): `TryResolveVariable` спочатку перевіряє локальні PLC-прив’язки в ланцюжку умов і делегує пошук в ієрархії активностей та Workflow, `CompareVariableCondition` використовує `GENERIC_VALUE.CompareTo` для numeric/text пар.
-- **Динамічне складання, змінні та залежності**:
-  - `Workflows.CreateElement` реєструє динамічні елементи в `Workflow` одразу після перевірки алокації до повернення позиченого інтерфейсу ([Guides/WorkflowConstruction.md](../../Guides/WorkflowConstruction.md)).
-  - `CreateLocalVariable` / `CreateLocalArray` (скаляри та непорожні 1D-масиви простих типів, збереження початкових значень і скидання при успішному `Reset` власника) та `BindPlcVariable` (позичений сигнал PLC); спільний локальний namespace відхиляє дублікати.
-  - Залежності `InvokeTaskActivity` та `CompareVariableCondition` явно розділено на вбудовані (Workflow приймає володіння, перевіряє унікальність `SelfAddress`, зберігає тип і конфігурацію) та зовнішні (рецепт зберігає стабільний ключ, володіння лишається в застосунку). Див. складання прив’язок для [компараторів](#compare-variable-configuration-api-2026-12-05) і [задач](#invoke-task-binding-api-2026-12-05).
+- **Lifecycle and exceptions**: `FailError : REFERENCE TO TOF_Core.ERROR` (`_FailError`) in `IActivity`/`Activity`; at the `Workflow` boundary (`Execute`, `RequestStart`, `RequestSuspend`, `RequestCancel`, `RequestReset`) work exceptions are caught, copied into `_FailError` and logged through `LogManager.TryLogException` without crashing the outer `AutomationController` (terminal OOM `RaiseIfAllocationFailed` is always propagated).
+- **States and transitions**: 11 `WORKFLOW_ELEMENT_STATE` states including `ACTIVE_RESETTING` and `ACTIVE_FAILING` (`ACTIVITY_RESETTING_STATE` and `ACTIVITY_FAILING_STATE`); a transition from the `PASSIVE_SUSPENDED` pause is possible via `Resume` or `Cancel`, from completed states — `Reset`. `Workflows.FormatAllowedTargetStateNames` builds diagnostics from the `IsTransitionAllowed` table.
+- **Activities and conditions**:
+  - `SequenceActivity` (tracks `_CurrentActivityStartPending`, passes `HaltReason`), `WhileActivity` (1 step per cycle, single `Body`), `IfElseActivity`, `WaitAndPickActivity` (two matched collections `_BranchConditions`/`_BranchActivities` with rollback on a failed `AddBranch`), `ParallelActivity` (`WAIT_ANY` cancels active branches and waits for them to leave `Busy`; `OnFailing` drains the branches before `PASSIVE_FAILED`), `TryCatchActivity` + concrete `CatchActivity` (`CaptureError(VAR_IN_OUT CONSTANT error : TOF_Core.ERROR)` and `_Error : TOF_Core.ERROR`, `Catch` starts only after `TryActivity` fully stops in a passive non-busy state without a stop timeout), `DelayActivity` (counts only active time and keeps the remainder on pause), `WaitConditionActivity`, `WaitVariableValueActivity`, `AssignVariableActivity`, `InvokeTaskActivity`.
+  - Conditions (`Condition`, `CompositeCondition`, `NotCondition`, `TrueCondition`, `VariableHasValueCondition`, `CompareVariableCondition`): `TryResolveVariable` first checks local PLC bindings in the condition chain and delegates lookup to the activity hierarchy and the Workflow; `CompareVariableCondition` uses `GENERIC_VALUE.CompareTo` for numeric/text pairs.
+- **Dynamic assembly, variables and dependencies**:
+  - `Workflows.CreateElement` registers dynamic elements in `Workflow` immediately after the allocation check and before returning the borrowed interface ([Guides/WorkflowConstruction.md](../../Guides/WorkflowConstruction.md)).
+  - `CreateLocalVariable` / `CreateLocalArray` (scalars and non-empty 1D arrays of simple types, retention of initial values and reset on a successful owner `Reset`) and `BindPlcVariable` (a borrowed PLC signal); the shared local namespace rejects duplicates.
+  - Dependencies of `InvokeTaskActivity` and `CompareVariableCondition` are explicitly split into embedded (Workflow takes ownership, checks `SelfAddress` uniqueness, stores the type and configuration) and external (the recipe keeps a stable key, ownership stays with the application). See binding assembly for [comparers](#compare-variable-configuration-api-2026-12-05) and [tasks](#invoke-task-binding-api-2026-12-05).
 
-## Архітектурна оцінка та відкриті межі
+## Architectural assessment and open boundaries
 
-- Композиція `Activity → Composite/Leaf → Workflow` придатна для вкладених багатоциклових рецептів; `Condition.TryResolveVariable` перевіряє локальні PLC-прив’язки умов і на промаху делегує один пошук через `Activity.TryGetVariable` (оцінка WCET на глибоких деревах — на цільовій PLC).
-- Складання сценарію з коду без JSON (`DemoWorkflowController.addMoveFromToActivity`) вимагає послідовного створення, реєстрації, конфігурації й приєднання; для спрощення подано `Workflows.CreateElement` та приклад у `Guides/WorkflowConstruction.md`.
-- Консолідовані перевірки власника (збірка, `WorkflowComprehensiveTest`, `WorkflowContractTest`, `Samples/Workflow`, online change, OOM, WCET) зібрано у [validation.md](../../Audit/VALIDATION.md#workflow-checks).
+- The `Activity → Composite/Leaf → Workflow` composition suits nested multi-cycle recipes; `Condition.TryResolveVariable` checks the local PLC bindings of conditions and on a miss delegates one lookup through `Activity.TryGetVariable` (WCET estimation on deep trees — on the target PLC).
+- Assembling a scenario from code without JSON (`DemoWorkflowController.addMoveFromToActivity`) requires consistent creation, registration, configuration and attachment; to simplify this, `Workflows.CreateElement` and an example in `Guides/WorkflowConstruction.md` are provided.
+- The consolidated owner checks (build, `WorkflowComprehensiveTest`, `WorkflowContractTest`, `Samples/Workflow`, online change, OOM, WCET) are collected in [validation.md](../../Audit/VALIDATION.md#workflow-checks).

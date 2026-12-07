@@ -1,13 +1,13 @@
-# Документація проєкту
+# Project documentation
 
-Цей каталог зберігається в Git. Технічні контракти API живуть біля декларацій.
+This directory is version-controlled in Git. Technical API contracts live beside the declarations.
 
-- [Карта архітектури](ARCHITECTURE.md).
-- [Рішення та контекст](Decisions/README.md).
+- [Architecture map](ARCHITECTURE.md).
+- [Decisions and context](Decisions/README.md).
 - [DocGen](DocGen.md).
-- [Розподіл Tests, Samples і HowTo](TestsAndExamples.md).
-- [Правила агента](../AGENTS.md) і [backlog](../BACKLOG.md).
+- [Tests, Samples and HowTo split](TestsAndExamples.md).
+- [Agent rules](../AGENTS.md) and [backlog](../BACKLOG.md).
 
-Перенесені 2026-11-29 документи зберігають дати, історичні стани та невиконані перевірки.
-Локальні посилання на `Audit/` можуть бути недоступні у свіжому клоні. Це додаткові свідчення,
-а не заміна версіонованих контрактів. Тимчасові журнали зберігаються в кореневому `Audit/`.
+Documents moved on 2026-11-29 keep their dates, historical states and pending checks.
+Local links to `Audit/` may be unavailable in a fresh clone. They are supplementary evidence,
+not a replacement for versioned contracts. Temporary journals are kept in the root `Audit/`.

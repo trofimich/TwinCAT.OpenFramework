@@ -2,7 +2,7 @@
 
 # TwinCAT.OpenFramework: Technical Capabilities
 
-This is an **object-oriented framework** developed for **TwinCAT 3.1 Build 4026+**, providing modular, predictable libraries for industrial automation (current library release: `1.0.12.0`).
+This is an **object-oriented framework** developed for **TwinCAT 3.1 Build 4026+**, providing modular, predictable libraries for industrial automation (current library release: `1.0.13.0`).
 
 It brings modern software tools — ready-to-use data structures, structured error handling, JSON configuration, and built-in PLC unit tests — directly into Structured Text.
 

@@ -1,193 +1,210 @@
-# Приклади застосування та внутрішні тести OpenFramework
+# OpenFramework usage examples and internal tests
 
-## Крок 6 плану — короткі приклади публічного API
+## Plan step 6 — short public API examples
 
-До `HowTo` підключено `BorrowedListExample`, `CyclicTimerTaskExample`, `CheckDirectoryExample`,
-`TextFileExample`, `ExceptionSnapshotExample` і `JsonConfigurationExample`. Приклади виконуються окремо в
-циклічній задачі, файлові дії починаються за явним запитом з Watch. Кожне налаштування і результати наведено
-в [HowTo README](../Sources/TwinCAT.OpenFramework.HowTo/README.md). Під'єднано потрібні бібліотеки до
-проєкту HowTo. Попередні бібліотечні резолюції збережено. Компіляцію й запуск прикладів відкладено.
+`BorrowedListExample`, `CyclicTimerTaskExample`, `CheckDirectoryExample`, `TextFileExample`,
+`ExceptionSnapshotExample` and `JsonConfigurationExample` are connected to `HowTo`. The examples run independently in a
+cyclic task; file operations start on an explicit request from Watch. Every setup and its results are described in the
+[HowTo README](../Sources/TwinCAT.OpenFramework.HowTo/README.md). The required libraries are linked to the HowTo
+project. Previous library resolutions are preserved. Compilation and execution of the examples are deferred.
 
-Розподіл файлових регресій звірено за `DirectoryTest` і `FileContentManagerOperationsTest`: створення/читання
-тексту, read-only помилка, відміна запису й повторне використання вже запускаються окремими leaf-сценаріями.
-Фікстури мають окремі каталоги. У Samples звірено `DemoWorkflowController` (`AddChildActivity`,
-`SetRootActivity`, `RequestStart`), `IntersectionController.AssignPlugins` і циклічний `Runner.Execute`.
-Практичні кроки для `Workflow` і `Intersection` лишаються в `Guides` і `Samples`.
+The split of the file regressions was checked against `DirectoryTest` and `FileContentManagerOperationsTest`:
+text creation/reading, the read-only error, write cancellation and reuse already run as separate leaf scenarios.
+The fixtures use separate directories. In Samples, `DemoWorkflowController` (`AddChildActivity`, `SetRootActivity`,
+`RequestStart`), `IntersectionController.AssignPlugins` and the cyclic `Runner.Execute` were verified.
+Practical steps for `Workflow` and `Intersection` remain in `Guides` and `Samples`.
 
-Актуалізовано **2026-11-19** (погоджена архітектура розподілу проєктів рішення).
+Updated **2026-11-19** (agreed project layout of the solution).
 
-## Погоджений розподіл проєктів
+## Agreed project layout
 
-1. **`TwinCAT_OpenFramework_HowTo`** — короткі виконувані навчальні приклади прямого використання публічних API без залежності від тестових фреймворків усередині самих прикладів (крім демонстрацій використання самої бібліотеки `Testing`, як-от `HowTo/Testing/*`). Вже містить:
-   - `IO/IOModelsExample.TcPOU` — автономний приклад прив'язки й читання `EL3001_EX`.
-   - `Testing/*` (`SingleCycleTestExample`, `MultiCycleTestExample`, `GroupedTestExample` тощо).
-   - Короткі приклади `FileSystem`, `Tasks`, `Collections`, `Exceptions` і `JSON` перелічено вище.
-2. **`TwinCAT_OpenFramework_Samples`** — цілісні прикладні демонстрації:
-   - `Intersection/` (`IntersectionController`, `TrafficLight`, `TerminalModels`, `HmiIntersectionController`) — кероване перехрестя з HMI і політиками.
-   - `Workflow/` (`DemoWorkflowController`, `DemoWorkflow`, `MoveFromToActivity`) — побудова і виконання динамічного сценарію.
-   - `StaticWorkflow/` (`PackagingStation`, `WeighBoxActivity`) — статичний Workflow пакувальної станції з візуалізацією.
-3. **`TwinCAT_OpenFramework_Tests`** — модульні та регресійні тести на базі `TwinCAT_OpenFramework_Testing` (`TestRunner<N>`, `TestGroup<N>`, `SingleCycleTest`, `MultiCycleTest`). Контракти самого тестового фреймворку перевіряє незалежний `TestRunnerContractTest`.
+1. **`TwinCAT_OpenFramework_HowTo`** — short runnable learning examples of direct public API use, without depending on
+   test frameworks inside the examples themselves (except demonstrations of the `Testing` library, such as
+   `HowTo/Testing/*`). Already contains:
+   - `IO/IOModelsExample.TcPOU` — a self-contained example of binding and reading `EL3001_EX`.
+   - `Testing/*` (`SingleCycleTestExample`, `MultiCycleTestExample`, `GroupedTestExample`, etc.).
+   - Short examples of `FileSystem`, `Tasks`, `Collections`, `Exceptions` and `JSON` are listed above.
+2. **`TwinCAT_OpenFramework_Samples`** — complete application demonstrations:
+   - `Intersection/` (`IntersectionController`, `TrafficLight`, `TerminalModels`, `HmiIntersectionController`) — a
+     controlled intersection with HMI and policies.
+   - `Workflow/` (`DemoWorkflowController`, `DemoWorkflow`, `MoveFromToActivity`) — building and executing a dynamic
+     scenario.
+   - `StaticWorkflow/` (`PackagingStation`, `WeighBoxActivity`) — a static Workflow of a packaging station with
+     visualization.
+3. **`TwinCAT_OpenFramework_Tests`** — unit and regression tests based on `TwinCAT_OpenFramework_Testing`
+   (`TestRunner<N>`, `TestGroup<N>`, `SingleCycleTest`, `MultiCycleTest`). The contracts of the test framework itself
+   are verified by the independent `TestRunnerContractTest`.
 
 ## Samples · Packaging Station
 
-Метод `Build` з’єднує вузли з полів `PackagingStation` і встановлює корінь після конфігурування.
-Під час складання списки дітей і оголошення змінних виділяють динамічну пам’ять.
+The `Build` method connects nodes from the `PackagingStation` fields and sets the root after configuration.
+During assembly, child lists and variable declarations allocate dynamic memory.
 [PackagingStation.Build](../Sources/TwinCAT.OpenFramework.Samples/StaticWorkflow/Classes/PackagingStation.TcPOU#L130)
 
-У запущеному Samples відкрий `MainVisualization` і перейди на **Static workflow**.
-Вкладка **Dynamic workflow** відкриває динамічне демо.
-У групі **Next box** вибери радіокнопку **Readable barcode** або **Unreadable barcode**.
-Вибір задає режим наступної коробки. Натисни **Start/Resume**. На схемі коробка за 2 с
-проїжджає від подачі до ваг і сканера, де зупиняється на час вимірювань.
-Від початку зважування за циклу PLC 10 мс вага стабілізується приблизно
-за 1,2 с на **1250 g**, а сканер відповідає приблизно за 8 с активного часу.
-Від ваг до виходу коробка рухається 2 с. Спершу вона доїжджає середньою доріжкою до розгалуження.
-З читабельним кодом вона піднімається до принтера й прямує
-до **Dispatch**. З нечитабельним кодом відвід спрямовує її вниз до **Reject lane**.
-На виході **Dispatch** коробка має позначку етикетки. Поле **Box result** показує **Label printed**,
-а **Label / reject reason** містить **PKG-4026 / 1250 g**. На виході **Reject lane** коробка без етикетки,
-результат — **Rejected**, причина — **Unreadable barcode**.
-Рядок **Workflow status** показує стан виконання, наприклад **Workflow status: Completed**.
+In a running Samples, open `MainVisualization` and switch to **Static workflow**.
+The **Dynamic workflow** tab opens the dynamic demo.
+In the **Next box** group, select the **Readable barcode** or **Unreadable barcode** radio button.
+The choice sets the mode of the next box. Press **Start/Resume**. On the diagram the box travels within 2 s
+from the infeed to the scales and the scanner, where it stops for the measurement time.
+From the start of weighing, at a 10 ms PLC cycle, the weight stabilizes in about
+1.2 s at **1250 g**, and the scanner responds after about 8 s of active time.
+From the scales to the exit the box moves for 2 s. First it reaches the junction along the middle lane.
+With a readable code it rises to the printer and proceeds
+to **Dispatch**. With an unreadable code, a diverter sends it down to the **Reject lane**.
+At the **Dispatch** exit the box carries a label mark. The **Box result** field shows **Label printed**,
+and **Label / reject reason** contains **PKG-4026 / 1250 g**. At the **Reject lane** exit the box is unlabeled, the
+result is **Rejected**, and the reason is **Unreadable barcode**.
+The **Workflow status** line shows the execution state, for example **Workflow status: Completed**.
 
-**Suspend** зупиняє коробку на поточній позиції. Після **Start/Resume** вона продовжує з того самого місця.
-**Cancel** доводить активний прогін до **Cancelled** і фіксує коробку на схемі. Після завершення або
-скасування **Reset** повертає її до подачі. Перемикання вкладок не впливає на виконання.
-Зважування, зчитування, друк і відбракування використовують симульовані дані.
-Для змін, що переміщують зібрані вузли, обирай повне завантаження Samples. Статичний граф зберігає
-посилання між вузлами й потребує переініціалізації після релокації.
-[Обмеження статичного графа](../Guides/WorkflowConstruction.md#an-interrupted-build)
+**Suspend** stops the box at its current position. After **Start/Resume** it continues from the same place.
+**Cancel** brings the active run to **Cancelled** and leaves the box in place on the diagram. After completion or
+cancellation, **Reset** returns it to the infeed. Switching tabs does not affect execution.
+Weighing, scanning, printing and rejection use simulated data.
+For changes that relocate assembled nodes, choose a full download of Samples. The static graph keeps
+references between nodes and requires reinitialization after relocation.
+[Static graph limitation](../Guides/WorkflowConstruction.md#an-interrupted-build)
 
-Цільову ADS-перевірку запускають з Windows PowerShell 5.1 на ізольованому запущеному Samples у стані
-**Ready**, зі штатним циклом PLC 10 мс і без одночасних команд із візуалізації.
-Передай шлях до `TwinCAT.Ads.dll` для .NET Framework 4.x
-параметром `-AdsAssembly`. Для віддаленої цілі додай `-AmsNetId`. Типовий порт Samples — 866.
+The target ADS check is run from Windows PowerShell 5.1 against an isolated running Samples in the **Ready** state,
+with the standard 10 ms PLC cycle and without simultaneous commands from the visualization.
+Pass the path to `TwinCAT.Ads.dll` for .NET Framework 4.x
+with the `-AdsAssembly` parameter. For a remote target, add `-AmsNetId`. The default Samples port is 866.
 [PackagingStationTest.ps1](../Sources/TwinCAT.OpenFramework.Samples/StaticWorkflow/PackagingStationTest.ps1)
 
-## Автозапуск Tests у TwinCAT XAE
+## Tests auto-start in TwinCAT XAE
 
-Після ініціалізації застосунку Tests основне дерево й незалежний набір контрактів тестового раннера
-автоматично виконуються один раз. Основний раннер пише `[TOF_Testing] Starting` і `[TOF_Testing] Finished`.
-У Watch `MAIN.TestAutomationUnit.TestsFinished` стає `TRUE` після завершення обох наборів,
-а `MainTestExitCode` і `ContractTestFailures` показують їхні результати.
-Щоб вимкнути тимчасовий автозапуск, зміни `TestAutomationController._AutoStartTests` на `FALSE`.
+After initialization of the Tests application, the main tree and the independent test-runner contract suite
+run automatically once. The main runner prints `[TOF_Testing] Starting` and `[TOF_Testing] Finished`.
+In Watch, `MAIN.TestAutomationUnit.TestsFinished` becomes `TRUE` after both suites finish,
+and `MainTestExitCode` and `ContractTestFailures` show their results.
+To disable the temporary auto-start, change `TestAutomationController._AutoStartTests` to `FALSE`.
 
 <a id="full-test-run-ads"></a>
 
-## Повний прогін Tests через ADS
+## Full Tests run over ADS
 
-Для окремого повного прогону через локальний ADS-порт 864 задай новий UUID. Поки триває автозапуск,
-CLI чекає готовності в межах свого тайм-ауту. Обидва набори під цим UUID починаються після
-підтвердження PLC. Виконай команду в PowerShell з кореня репозиторію.
+For a separate full run over the local ADS port 864, generate a new UUID. While the auto-start is in progress,
+the CLI waits for readiness within its own timeout. Both suites under this UUID start after the PLC
+confirmation. Run the command in PowerShell from the repository root.
 
 ```powershell
 $testRunId = [guid]::NewGuid().ToString('D')
 dotnet run --project tools/OpenFramework.TestCli -- --run-id $testRunId --start --junit artifacts/junit.xml
 ```
 
-Для вже підтвердженого прогону передай його `--run-id` і пропусти `--start`. `--junit` можна
-пропустити, якщо потрібен лише код процесу. Код `0` означає успіх обох наборів, `1` означає
-відмову тесту, `2` означає аварію, тайм-аут, помилку протоколу або недоступний прогін.
-Повтор того самого активного ID повертає поточне підтвердження. Інший ID під час прогону з `RunId`
-отримує `Busy`. Коли завершений прогін замінено до кінця читання, CLI завершується з кодом `2` без JUnit-файлу.
+For an already confirmed run, pass its `--run-id` and omit `--start`. `--junit` can be
+omitted if only the process code is needed. Code `0` means both suites succeeded, `1` means
+a test failure, `2` means a crash, a timeout, a protocol error or an unavailable run.
+Repeating the same active ID returns the current confirmation. Another ID during a run that has a `RunId`
+receives `Busy`. If a finished run is replaced before the read completes, the CLI exits with code `2` and without a
+JUnit file.
 
-`RepeatMainTestsRequest` з Watch лишається діагностичним повтором основного дерева після штатного
-завершення. Він робить попередній повний результат недоступним. Для ізольованих OOM-сценаріїв
-спочатку заверши повний прогін, а новий ADS-прогін починай після переініціалізації.
+`RepeatMainTestsRequest` from Watch remains a diagnostic repeat of the main tree after a normal
+completion. It makes the previous full result unavailable. For isolated OOM scenarios,
+finish the full run first, and start a new ADS run after reinitialization.
 
-## Вимоги до навчальних прикладів і тестів
+## Requirements for learning examples and tests
 
-- **Простий приклад (`HowTo`)**: одна навчальна мета, прямі публічні виклики без приховування логіки в абстрактних хелперах-обгортках, збереження реальних обов'язків викликача (lifetime, циклічний `Execute`, обробка відмов/закриття ресурсів) і відсутність ін'єкцій синтетичних несправностей чи test assertions усередині самого прикладу.
-- **Тестування `FileSystem` (завдання Блоку 3.2)**:
-  - розділити монолітні `DirectoryTest` і `FileContentManagerTest` на вузькі перевірки публічного API (`DirectoryExistsTest`, `DirectoryCreationTest`, `DirectoryRemovalTest`, `FileReadWriteTest`) та окремі внутрішні регресії (cancellation, failure cleanup, resource lifetime, повторний запуск, result guards);
-  - забезпечити ізоляцію шляхів (уже частково зроблено через `FileTestRoot` / `FileTestDirectory` і owned directories), використання типізованих enum замість числових етапів (`stage=1/2/3`), і не вважати `STOPPED` доказом фізичного закриття серверного файлового handle.
+- **Simple example (`HowTo`)**: one learning goal, direct public calls without hiding logic in abstract wrapper
+  helpers, preserving the real responsibilities of the caller (lifetime, cyclic `Execute`, handling failures/closing
+  resources) and no injection of synthetic faults or test assertions inside the example itself.
+- **Testing `FileSystem` (Block 3.2 task)**:
+  - split the monolithic `DirectoryTest` and `FileContentManagerTest` into narrow public API checks
+    (`DirectoryExistsTest`, `DirectoryCreationTest`, `DirectoryRemovalTest`, `FileReadWriteTest`) and separate
+    internal regressions (cancellation, failure cleanup, resource lifetime, restart, result guards);
+  - ensure path isolation (already partly done through `FileTestRoot` / `FileTestDirectory` and owned directories),
+    use typed enums instead of numeric stages (`stage=1/2/3`), and do not treat `STOPPED` as proof that the server
+    file handle is physically closed.
 
-Поточний статус реалізації й наступні дії — у [зведенні стану проєкту](../Audit/STATUS.md) та [validation.md](../Audit/VALIDATION.md).
+The current implementation status and next actions are in the [project status summary](../Audit/STATUS.md) and
+[validation.md](../Audit/VALIDATION.md).
 
-## 2026-11-30. Спрощення Task
+## 2026-11-30. Task simplification
 
-У `HowTo` приклад `SimpleTaskExample` запускає задачу, яка реалізує лише `OnRunning`. У `TextFileExample`
-власник запитує скасування та читає обидві діагностики після завершення багатокрокової зупинки.
-Файлові регресії окремо спостерігають скасування до подання open, пізній успіх, пізню помилку та
-скасування запису. Фізичне закриття підтверджується окремою перевіркою на цілі.
-[Приклади](../Sources/TwinCAT.OpenFramework.HowTo/README.md) · [Приймальні перевірки](../Audit/VALIDATION.md#task-lifecycle-simplification)
+In `HowTo`, the `SimpleTaskExample` example starts a task that implements only `OnRunning`. In `TextFileExample`,
+the owner requests cancellation and reads both diagnostics after the multi-step stop completes.
+The file regressions separately observe cancellation before the open is submitted, late success, late error and
+write cancellation. Physical closing is confirmed by a separate check on the target.
+[Examples](../Sources/TwinCAT.OpenFramework.HowTo/README.md) · [Acceptance checks](../Audit/VALIDATION.md#task-lifecycle-simplification)
 
-## 2026-11-24. Аудит усіх прикладів HowTo для новачка
+## 2026-11-24. Audit of all HowTo examples for a newcomer
 
-Охоплення — 10 програм-прикладів, 7 допоміжних FB у Testing, MAIN, PlcTask, CurrentNamespace, згенерована
-GVL версії, реєстрація об’єктів і посилання на бібліотеки у plcproj та README. Переглянуто декларації,
-методи, властивості, зв’язки між об’єктами й відповідні контракти бібліотек. Бінарні артефакти,
-фактичне розв’язання бібліотек у XAE, виконання на PLC і фізичне I/O не перевірялися.
+Coverage — 10 example programs, 7 helper FBs in Testing, MAIN, PlcTask, CurrentNamespace, the generated
+version GVL, object registration and library references in plcproj and the README. Declarations, methods,
+properties, links between objects and the corresponding library contracts were reviewed. Binary artifacts,
+actual library resolution in XAE, execution on the PLC and physical I/O were not checked.
 
-| Приклад | Оцінка і результат |
+| Example | Assessment and result |
 | --- | --- |
-| IO/IOModelsExample.Execute | Дефект спостереження. Якщо перший валідний виклик уже має InputToggle=TRUE, попередній код порівнював його з початковим FALSE і повідомляв про перехід. Додано ознаку попередньої вибірки. Перший виклик формує базу, далі порівняння залишається між сусідніми циклами. Підписано біти стану. |
-| FileSystem/TextFileExample.startOperation | Гілки читання й запису повторювали Reset, Timeout і Enqueue. Вибраній операції відповідає IFileContentTask. Менеджер зберігає роль єдиного власника файлу й виконавця черги. Збережено очищення черги після відмови Start, результат читання та діагностику. README проводить через запис і повторне читання. |
-| Testing/SingleCycleTestExample | Штатний маршрут PlcTask → MAIN → Execute був відсутній у таблиці прикладів. README веде від AdditionTest.ExecuteTest до AdditionTestRunner і результату одного тесту. Типізована перевірка ThatDInt приймає вираз напряму. |
-| Testing/MultiCycleTestExample | TimerDelayTest зберігає TON між циклами, скидає його до і після запуску та покладається на дедлайн базового тесту. Прибрано невикористане поле простору імен, задано одну тривалість для TON і перевірки. Описано BUSY/DONE та зв’язок із TimerDelayTestRunner. |
-| Testing/GroupedTestExample | BasicTestRunner → BasicTestGroup → AdditionTest і TimingTestGroup → TimerDelayTest. Масиви Children посилаються на власні постійні екземпляри, root має parent=0, вкладені елементи — свою групу. Додано очікувані два результати та посилання на всі рівні. |
-| Collections/BorrowedListExample | Один постійний INT переживає читання запису списку. Для демонстрації запозичення достатньо змінити 42 на 7 і побачити результат без повторного додавання. Уточнено Watch-символи. |
-| Exceptions/ExceptionSnapshotExample | GetLastException та ToError виконуються до очищення пам’яті задачі. Описано, яке повідомлення залишається в наступному циклі. |
-| JSON/JsonConfigurationExample | BeginDocument відкриває кореневий об’єкт, EndDocument його закриває. Вузол читається до повторного Parse. README показує поле документа, значення після читання й ознаку успіху. |
-| Tasks/CyclicTimerTaskExample | Reset готує таймер до повторного Start. Cancel лише запитує зупинку, Execute триває до Stopped. У README окремі проходи для завершення інтервалу й скасування. |
-| FileSystem/CheckDirectoryExample | Execute обслуговує перевірку до зупинки. Описано порівняння каталогу зі звичайним файлом: обидві перевірки можуть бути успішними, але DirectoryExists різний. За помилки слід читати StopMessage. |
+| IO/IOModelsExample.Execute | Observation defect. If the first valid call already has InputToggle=TRUE, the previous code compared it with the initial FALSE and reported a transition. A previous-sample flag was added. The first call establishes the baseline, after that the comparison stays between adjacent cycles. Status bits are signed. |
+| FileSystem/TextFileExample.startOperation | The read and write branches duplicated Reset, Timeout and Enqueue. The selected operation corresponds to IFileContentTask. The manager keeps the role of the single file owner and queue executor. Queue cleanup after a failed Start, the read result and diagnostics are preserved. The README walks through writing and reading back. |
+| Testing/SingleCycleTestExample | The standard PlcTask → MAIN → Execute route was missing from the examples table. The README leads from AdditionTest.ExecuteTest to AdditionTestRunner and the result of a single test. The typed ThatDInt assertion accepts the expression directly. |
+| Testing/MultiCycleTestExample | TimerDelayTest retains TON between cycles, resets it before and after the start, and relies on the base test deadline. An unused namespace field was removed, and one duration is set for both TON and the check. BUSY/DONE and the link to TimerDelayTestRunner are described. |
+| Testing/GroupedTestExample | BasicTestRunner → BasicTestGroup → AdditionTest and TimingTestGroup → TimerDelayTest. Children arrays reference their own constant instances, the root has parent=0, and nested elements have their own group. The expected two results and links to all levels were added. |
+| Collections/BorrowedListExample | One constant INT survives a list write-read. To demonstrate borrowing, it is enough to change 42 to 7 and see the result without adding again. Watch symbols are clarified. |
+| Exceptions/ExceptionSnapshotExample | GetLastException and ToError execute before the task memory is cleaned. It is described which message remains in the next cycle. |
+| JSON/JsonConfigurationExample | BeginDocument opens the root object, EndDocument closes it. The node is read before a repeated Parse. The README shows the document field, the value after reading and the success flag. |
+| Tasks/CyclicTimerTaskExample | Reset prepares the timer for a repeated Start. Cancel only requests a stop; Execute continues until Stopped. The README has separate passes for interval completion and cancellation. |
+| FileSystem/CheckDirectoryExample | Execute services the check until stop. The comparison of a directory with a regular file is described: both checks can succeed, but DirectoryExists differs. On error, StopMessage should be read. |
 
-Спільна помилка діагностики: CurrentNamespace.Name містив TOF_Tests, хоча DefaultNamespace проєкту — TOF_HowTo.
-Виправлено значення для 15 POU, що повертають посилання на цю GVL. Публічні сигнатури й штатне відображення
-задачі збережено. Незавершена частина — збірка HowTo і ручний прохід за README; окремі регресійні сценарії
-записані у validation.md. Відкритих питань щодо контрактів для цих правок немає.
+A common diagnostics error: CurrentNamespace.Name contained TOF_Tests, although the project DefaultNamespace is TOF_HowTo.
+The value was fixed for 15 POUs that return a reference to this GVL. Public signatures and the standard task
+display are preserved. The unfinished part is the HowTo build and a manual walkthrough of the README; individual
+regression scenarios are recorded in validation.md. There are no open contract questions for these edits.
 
-### Три додаткові приклади HowTo
+### Three additional HowTo examples
 
-Додано три окремі програми без прив’язок до обладнання. README показує вхідні дані та спостережуваний
-результат для кожної. Програми зареєстровано у HowTo; для масштабування додано посилання на Devices.IO
-за зразком Samples. Штатний запуск через MAIN і решту прикладів збережено.
+Three separate programs without hardware bindings were added. The README shows the input data and the observable
+result for each. The programs are registered in HowTo; for scaling, a reference to Devices.IO was added
+following the Samples pattern. The standard launch through MAIN and the remaining examples are preserved.
 
-- BuildDiagnosticMessageExample зіставляє два результати з однакових фрагментів. Короткі рядки однакові,
-  а при переповненні тільки ConcatFit255 позначає обрізання трикрапкою.
-- ScaleAnalogInputExample демонструє статичне калібрування і насичення результату на обох межах.
-  Вхід і межі використовують INT16. Це симульована шкала, окрема від PDO-моделі EL3001.
-- SequentialTaskQueueExample демонструє FIFO, перехід до зупинки після останнього таймера і повторний
-  запуск. Програма володіє двома постійними екземплярами. Черга запозичує їх, керує життєвим циклом
-  і очищає записи перед наступною постановкою. Після невдалого подання програма прибирає записи.
+- BuildDiagnosticMessageExample compares two results from identical fragments. Short strings are identical,
+  and on overflow only ConcatFit255 marks truncation with an ellipsis.
+- ScaleAnalogInputExample demonstrates static calibration and result saturation at both limits.
+  The input and limits use INT16. This is a simulated scale, separate from the EL3001 PDO model.
+- SequentialTaskQueueExample demonstrates FIFO, the transition to stop after the last timer and a repeated
+  start. The program owns two constant instances. The queue borrows them, manages their lifetime
+  and clears the entries before the next submission. After a failed submission the program removes the entries.
 
-Сценарії для штатного запуску в XAE записано у validation.md. Збірку й виконання очікуємо від власника.
+The scenarios for a standard launch in XAE are recorded in validation.md. The build and execution are awaited from
+the owner.
 
-## 2026-11-25. Публічні властивості та поля HowTo
+## 2026-11-25. Public properties and fields of HowTo
 
-Перевірено декларації й геттери всіх семи FB, зареєстрованих у HowTo, ланцюжки успадкування в Testing і Core
-та звернення до виходів у репозиторії. Для суміжної перевірки переглянуто властивості всіх 14 PROGRAM.
-Статус отримано читанням вихідного коду. Збірку, Watch і ADS на живій цілі залишено на перевірку в XAE.
+The declarations and getters of all seven FBs registered in HowTo, the inheritance chains in Testing and Core,
+and the references to outputs in the repository were checked. For an adjacent check, the properties of all
+14 PROGRAMs were reviewed. The status was obtained by reading the source code. The build, Watch and ADS on a live
+target are left for verification in XAE.
 
-| FB у HowTo | Результат |
+| FB in HowTo | Result |
 | --- | --- |
-| AdditionTestRunner, BasicTestRunner, TimerDelayTestRunner | Успадковують IObject через TestRunner і Object. Поле Root у VAR_OUTPUT відкриває власний кореневий екземпляр. У репозиторії Root використовується в ініціалізації масиву Children відповідного раннера. Поле _Children доступне через моніторинговий геттер Children, але саме поле без hide. |
-| BasicTestGroup, TimingTestGroup | Вкладені екземпляри приватні. Геттер Children має monitoring, а поле _Children без hide. |
-| AdditionTest, TimerDelayTest | Власні оголошення відповідають правилу. Є успадковані зауваження до TestCase і MultiCycleTest. |
+| AdditionTestRunner, BasicTestRunner, TimerDelayTestRunner | Inherit IObject through TestRunner and Object. The Root field in VAR_OUTPUT exposes their own root instance. In the repository, Root is used when initializing the Children array of the respective runner. The _Children field is available through the monitoring getter Children, but the field itself has no hide. |
+| BasicTestGroup, TimingTestGroup | Nested instances are private. The Children getter has monitoring, and the _Children field has no hide. |
+| AdditionTest, TimerDelayTest | Their own declarations follow the rule. There are inherited remarks on TestCase and MultiCycleTest. |
 
-Для трьох раннерів достатньо перенести Root у приватний _Root та зберегти реєстрацію через Children.
-Пошук звернень до Root з інших об’єктів репозиторію збігів не дав. Зовнішній код, який використовує Root,
-потребуватиме переходу на Children. Усім п’ятьом реалізаціям Children слід додати hide на _Children.
-Ручна перевірка після цих змін має підтвердити ті самі результати трьох прикладів у порядку
-SingleCycleTestExample, MultiCycleTestExample, GroupedTestExample — 1, 1 і 2 пройдені тести.
+For the three runners it is enough to move Root into a private `_Root` and keep registration through Children.
+A search for references to Root from other repository objects found no matches. External code that uses Root
+will need to switch to Children. All five Children implementations should add hide to `_Children`.
+A manual check after these changes should confirm the same results of the three examples in the order
+SingleCycleTestExample, MultiCycleTestExample, GroupedTestExample — 1, 1 and 2 passed tests.
 
-Успадковані зауваження стосуються бібліотеки Testing. TestRunner._ChildCount, TestCase._Assert, _Outcome,
-_FailureMessage, _Elapsed, _CycleCount і MultiCycleTest._Timeout дублюють відповідні моніторингові
-властивості у Watch. На час огляду перше читання `TestGroup.TotalTestCount` могло обійти вкладені групи
-й записати кеш.
+The inherited remarks concern the Testing library. TestRunner._ChildCount, TestCase._Assert, _Outcome,
+_FailureMessage, _Elapsed, _CycleCount and MultiCycleTest._Timeout duplicate the corresponding monitoring
+properties in Watch. At the time of the review, the first read of `TestGroup.TotalTestCount` could bypass nested
+groups and write the cache.
 
-У суміжних PROGRAM 10 полів _ClassName не мають hide попри наявність моніторингової властивості ClassName.
-У IOModelsExample чотири властивості BindingsConfigured, InputValid, InputUpdated і Voltage не мають
-monitoring, а відповідні поля не мають hide. У разі виправлення показу цих властивостей оновити імена
-Watch у README для IOModelsExample. Символи прив’язки PDO з декларації цього прикладу окремі.
+In the adjacent PROGRAMs, 10 `_ClassName` fields lack hide despite the existing monitoring property ClassName.
+In IOModelsExample, the four properties BindingsConfigured, InputValid, InputUpdated and Voltage lack
+monitoring, and the corresponding fields lack hide. If the display of these properties is fixed, update the Watch
+names in the README for IOModelsExample. The PDO binding symbols from the declaration of this example are separate.
 
-### Виправлення
+### Fixes
 
-Три раннери зберігають `_Root` у приватному `VAR`. Усі п’ять реалізацій `Children` приховують `_Children`.
-У 10 програмах приховано `_ClassName`. `IOModelsExample` показує властивості в Watch, і README використовує
-їхні публічні імена. У базових класах Testing додано `hide` до полів, які вже представлені властивостями.
+The three runners keep `_Root` in a private `VAR`. All five `Children` implementations hide `_Children`.
+In 10 programs `_ClassName` is hidden. `IOModelsExample` shows the properties in Watch, and the README uses
+their public names. In the Testing base classes, `hide` was added to fields already represented by properties.
 
-`TestGroup.TotalTestCount` до першого успішного `PrepareForRun` обчислює кількість без запису.
-`PrepareForRun` зберігає кількість після підготовки дітей. Наступні читання повертають збережене значення,
-включно з нулем. Сценарій `checkIndexedChildren` очікує два листки до підготовки, виняток за відсутнього
-слота і знову два листки після відновлення слота, як до, так і після успішного `PrepareForRun`.
-[Статус перевірки](../Audit/VALIDATION.md#total-test-count-cache-2026-12-03).
+`TestGroup.TotalTestCount` before the first successful `PrepareForRun` counts without caching.
+`PrepareForRun` stores the count after preparing the children. Subsequent reads return the stored value,
+including zero. The `checkIndexedChildren` scenario expects two leaves before preparation, an exception for a missing
+slot, and again two leaves after the slot is restored, both before and after a successful `PrepareForRun`.
+[Verification status](../Audit/VALIDATION.md#total-test-count-cache-2026-12-03).

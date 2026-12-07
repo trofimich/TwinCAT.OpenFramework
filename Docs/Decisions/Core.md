@@ -1,296 +1,376 @@
-# Core: погоджені рішення
+# Core: agreed decisions
 
-## Підсумок кроку 1 плану — 2026-11-24
+## Plan step 1 summary — 2026-11-24
 
-Опорні контракти для залежних бібліотек: `GENERIC_VALUE` копіює дескриптор, а право звільнення задає
-операція. Курсор і його `Current` мають окремі строки життя. Виняток живе в межах задачі, `ERROR` зберігає
-копію. Try зберігає terminal OOM latch для межі задачі. `LogManager` читає позичені діагностичні дані під
-час виклику. Залежні бібліотеки можуть спиратися на ці контракти в межах їхніх передумов.
+Reference contracts for the dependent libraries: `GENERIC_VALUE` copies the descriptor, and the operation determines
+the right to release. A cursor and its `Current` have separate lifetimes. An exception lives within a task, `ERROR`
+keeps a copy. Try preserves the terminal OOM latch for the task boundary. `LogManager` reads borrowed diagnostic data
+during the call. Dependent libraries may rely on these contracts within their preconditions.
 
-У `Stopwatch` уточнено фактичну дію `FB_init`/`FB_exit`. Спостереження за `Stopwatch` при online change,
-`Unknown`/`Invalid` і terminal OOM лишаються окремими перевірками. Формат ERROR погоджено: зовнішня діагностика і першопричина з окремими бюджетами при усіканні. Загальний аудит усіх алокацій за межами кроку.
-Нових висновків про TwinCAT runtime цей прохід не додає. Актуальна база — 396 успішних тестів зі слів власника.
+In `Stopwatch` the actual effect of `FB_init`/`FB_exit` was clarified. Observation of `Stopwatch` during online change,
+`Unknown`/`Invalid` and terminal OOM remain separate checks. The ERROR format was agreed: external diagnostics and
+the primary cause have separate budgets on truncation. A general audit of all allocations is outside this step.
+This pass adds no new conclusions about the TwinCAT runtime. The current baseline is 396 successful tests per the
+owner.
 
-Актуалізовано **2026-11-19**. Це конспект чинних контрактів бібліотеки `TwinCAT_OpenFramework_Core`. Деталі реалізації описано біля декларацій у коді. Цільові сценарії й результати зібрано в [матриці перевірок](../../Audit/VALIDATION.md).
+Updated **2026-11-19**. This is a summary of the current contracts of the `TwinCAT_OpenFramework_Core` library.
+Implementation details are described beside the declarations in the code. Target scenarios and results are collected
+in the [verification matrix](../../Audit/VALIDATION.md).
 
 <a id="logmanager--task-local-api-2026-11-04"></a>
 
 ## LogManager — task-local API
 
-- `CurrentTaskLogger` (get/set) та `ExecuteCurrentTaskLogger` замінили спільні `Logger`, `SetTaskLogger` і параметри logger у `TryLog*`; `NonCyclicLogger` не підтримується.
-- Кожна cyclic task має незалежний стандартний `AdsLogger` у `_DefaultLoggers` і borrowed assignment у `_TaskLoggers`; `0` скидає assignment на стандартний logger задачі.
-- Поза cyclic task: `CurrentTaskLogger` = `0`, `ExecuteCurrentTaskLogger`/setter — без дій, `TryLog*` повертає `FALSE` до читання діагностик, фільтрів, лічильників чи виклику backend.
-- Спільний backend використовується через `QueuedLogger` з одним циклічним owner-task. `LogManager` та `AdsLogger` містять no-throw fatal observations у `TryLog*` (prelatched або contained OOM → `FALSE`, latch не скидається).
+- `CurrentTaskLogger` (get/set) and `ExecuteCurrentTaskLogger` replaced the shared `Logger`, `SetTaskLogger` and the
+  logger parameters in `TryLog*`; `NonCyclicLogger` is not supported.
+- Each cyclic task has an independent standard `AdsLogger` in `_DefaultLoggers` and a borrowed assignment in
+  `_TaskLoggers`; `0` resets the assignment to the task's standard logger.
+- Outside a cyclic task: `CurrentTaskLogger` = `0`, `ExecuteCurrentTaskLogger`/the setter do nothing, `TryLog*` returns
+  `FALSE` before reading diagnostics, filters, counters or calling the backend.
+- A shared backend is used through `QueuedLogger` with a single cyclic owner task. `LogManager` and `AdsLogger` contain
+  no-throw fatal observations in `TryLog*` (prelatched or contained OOM → `FALSE`, the latch is not cleared).
 
-## Object і пам'ять
+## Object and memory
 
-- `Object.ReferenceEquals` — `FINAL`, identity comparison; `Objects.ReferenceEquals` для двох `0` повертає `TRUE`, одного `0` — `FALSE`.
-- `IObject`/`Object` надають перевизначувані `Equals(other : IObject) : BOOL` та `GetHashCode() : UDINT` (за замовчуванням — identity та адреса без кешування; рівні об'єкти повинні мати однаковий hash).
-- `ClassName` (через `VAR_STAT _ClassName := __POUNAME()` у FB, або `VAR` у `PROGRAM`) та `NamespaceName` сталі протягом життя екземпляра; повернуті посилання лише для читання.
-- `ProbeObjectReference` — діагностична спроба `__QUERYINTERFACE` із `__TRY/__CATCH` без евристики меж стеку (`TRUE` не доводить, що вихідний об'єкт не перевикористаний).
-- `Memory.GetAddressFromInterface` використовує `__QUERYPOINTER` (для `0`/невдачі повертає `0`; адреса borrowed).
+- `Object.ReferenceEquals` — `FINAL`, identity comparison; `Objects.ReferenceEquals` for two `0` returns `TRUE`, for one
+  `0` — `FALSE`.
+- `IObject`/`Object` provide overridable `Equals(other : IObject) : BOOL` and `GetHashCode() : UDINT` (by default
+  identity and address without caching; equal objects must have the same hash).
+- `ClassName` (via `VAR_STAT _ClassName := __POUNAME()` in an FB, or `VAR` in a `PROGRAM`) and `NamespaceName` are
+  constant during the instance lifetime; the returned references are read-only.
+- `ProbeObjectReference` — a diagnostic `__QUERYINTERFACE` attempt with `__TRY/__CATCH` without stack-boundary
+  heuristics (`TRUE` does not prove that the source object was not reused).
+- `Memory.GetAddressFromInterface` uses `__QUERYPOINTER` (returns `0` for `0`/failure; the address is borrowed).
 - `DynamicMemoryManager`:
-  - `Clone` явно реєструє створений dynamic exception через `RegisterAutoDisposedObject` після `__NEW` та null guard, до копіювання payload; реєстрація передає виключний ownership менеджеру до `CleanupMemory` поточної задачі.
-  - Невдала алокація виставляє глобальний terminal OOM latch (`RaiseAllocationFailure`); `HasAllocationFailed` синхронізовано спостерігає latch без скидання й без raise (використовується у `Try*`). Наприкінці кожної задачі поза recoverable handlers обов'язково викликається `RaiseIfAllocationFailed()`.
-  - У `cooperativeCleanupMemory` лічильник циклу читається напряму з `TwinCAT_SystemInfoVarList._TaskInfo[taskIndex].CycleCount` без виклику `Tc2_System.F_GetTaskInfo()` та копіювання `PlcTaskSystemInfo` (індекс `taskIndex` попередньо перевірений у `GetCurrentTaskIndex` в межах `1..System.TASK_COUNT`).
-  - Реєстр задачі росте геометрично: початкова ємність становить `16` слотів (`{attribute 'hide'} INITIAL_BUFFER_CAPACITY : DWORD := 16`, що замінила колишню публічну константу `ALLOCATE_POINTER_COUNT = 10`), надалі ємність подвоюється (`BufferCapacity * 2`) із захистом від переповнення `UDINT`-розміру в байтах для `__NEW` і `MEMCPY` та переходом у `RaiseAllocationFailure()` при неможливості розширення.
-  - Порожній базовий `FB_exit` збережено для коректного видалення через `Object` pointer (`__DELETE` через `IObject`/`PVOID` не викликає `FB_exit`).
+  - `Clone` explicitly registers the created dynamic exception via `RegisterAutoDisposedObject` after `__NEW` and the
+    null guard, before copying the payload; registration transfers exclusive ownership to the manager until
+    `CleanupMemory` of the current task.
+  - A failed allocation sets the global terminal OOM latch (`RaiseAllocationFailure`); `HasAllocationFailed`
+    synchronously observes the latch without clearing it and without raising (used in `Try*`). At the end of every
+    task, outside recoverable handlers, `RaiseIfAllocationFailed()` must be called.
+  - In `cooperativeCleanupMemory` the cycle counter is read directly from
+    `TwinCAT_SystemInfoVarList._TaskInfo[taskIndex].CycleCount` without calling `Tc2_System.F_GetTaskInfo()` and copying
+    `PlcTaskSystemInfo` (the `taskIndex` is previously validated in `GetCurrentTaskIndex` within `1..System.TASK_COUNT`).
+  - The task registry grows geometrically: the initial capacity is `16` slots
+    (`{attribute 'hide'} INITIAL_BUFFER_CAPACITY : DWORD := 16`, which replaced the former public constant
+    `ALLOCATE_POINTER_COUNT = 10`), then the capacity doubles (`BufferCapacity * 2`) with protection against overflow of
+    the `UDINT` size in bytes for `__NEW` and `MEMCPY`, and a transition to `RaiseAllocationFailure()` when expansion
+    is impossible.
+  - The empty base `FB_exit` is preserved for correct deletion through an `Object` pointer (`__DELETE` through
+    `IObject`/`PVOID` does not call `FB_exit`).
 
 ## Interfaces, Actions, Events
 
-- `INamed.Name` та `IErrorProvider.Error` — borrowed read-only views (для імен `INamed.Name` діє узгоджена ємність `WSTRING(80)`). `HasError`/`BoundToIO` не слід трактувати як загальний стан справності обладнання.
-- `ICloneable.Clone` робить копію (правила deep/shallow та ownership визначає конкретний тип). `GenericValueFactory` не повинен приймати auto-disposed exceptions як звичайні owned clones.
-- `IComparable.CompareTo` та `IComparer.Compare` працюють із `GENERIC_VALUE`; `IEqualityComparer` задає пару `AreEqual`/`GetValueHashCode`.
-- `IEnumerable.CreateEnumerator` створює незалежний dynamic cursor, який caller явно звільняє через `Memory.TryReleaseDynamicObject`. `Current` порожній до першого успішного `MoveNext`, після `Reset` та після завершення; структурна мутація джерела під час обходу не підтримана.
-- `IResourceManager`: `StartAcquire`/`StartRelease` запускають фази, `Execute` просуває їх. Один викликач,
-  стабільна конфігурація, ресурс доступний від успішного отримання до початку звільнення. Після винятку
-  стан ресурсу й можливість продовження визначає конкретний менеджер. Наслідки для життєвого циклу визначає
-  викликач згідно з власним контрактом.
-- **Actions**: `ActionDescriptor` / `requester` / `evaluator` ненульові й живі; синхронна оцінка без мутації обладнання; на `FALSE` заповнюється `rejectReason`.
-- **Events**: один instance — одна подія (без `Reset`); синхронне запозичення, `SourceObject` може бути `0`; `Handled` і `stopPropagation` незалежні; доставка не залежить від `Enabled`/`OperationalState`; виняток перериває маршрут без відкату вже виконаних ефектів.
+- `INamed.Name` and `IErrorProvider.Error` are borrowed read-only views (for names `INamed.Name` the agreed capacity
+  `WSTRING(80)` applies). `HasError`/`BoundToIO` should not be treated as the general health state of the equipment.
+- `ICloneable.Clone` makes a copy (the deep/shallow rules and ownership are defined by the concrete type).
+  `GenericValueFactory` must not accept auto-disposed exceptions as ordinary owned clones.
+- `IComparable.CompareTo` and `IComparer.Compare` work with `GENERIC_VALUE`; `IEqualityComparer` defines the pair
+  `AreEqual`/`GetValueHashCode`.
+- `IEnumerable.CreateEnumerator` creates an independent dynamic cursor that the caller explicitly releases via
+  `Memory.TryReleaseDynamicObject`. `Current` is empty before the first successful `MoveNext`, after `Reset` and after
+  completion; structural mutation of the source during traversal is not supported.
+- `IResourceManager`: `StartAcquire`/`StartRelease` start the phases, `Execute` advances them. One caller,
+  stable configuration, and the resource is available from successful acquisition until release begins. After an
+  exception, the resource state and the possibility to continue are determined by the concrete manager. The
+  caller determines the lifecycle consequences according to its own contract.
+- **Actions**: `ActionDescriptor` / `requester` / `evaluator` are non-zero and alive; synchronous evaluation without
+  mutating the equipment; on `FALSE`, `rejectReason` is filled.
+- **Events**: one instance — one event (no `Reset`); synchronous borrowing, `SourceObject` may be `0`; `Handled` and
+  `stopPropagation` are independent; delivery does not depend on `Enabled`/`OperationalState`; an exception interrupts
+  the route without rolling back effects already performed.
 
-## GENERIC_VALUE і типові операції
+## GENERIC_VALUE and typical operations
 
-- `GENERIC_VALUE` — FB-дескриптор (`Address`, `Size`, `TypeClass : GENERIC_TYPE_CLASS`, `IsMemoryOwner`, `IsNull`). Побітове копіювання копіює метадані, не payload.
-- `STRING_8` описує IEC `STRING` із 8-бітними кодовими одиницями, а `STRING_16` описує IEC `WSTRING` із 16-бітними. Теги описують представлення в пам’яті. Кодування під час перетворення тексту визначає контракт відповідної операції. Числові значення тегів збережено.
-- `Equals` / `GetHashCode` зберігають категорії типів, нормалізують NaN та signed zero і делегують `OBJECT` до `IObject`.
-- `CompareTo`: усі NaN рівні між собою й передують non-NaN; mixed integer/REAL/LREAL порівнюються точно через `compareIntegerToReal`; повні рядки порівнюються без обмеження 255 символів; `OBJECT` вимагає `IComparable`.
-- `IsConvertibleTo` перевіряє лише статичну підтримку пари `TypeClass` без читання payload чи гарантій діапазону/часу життя.
+- `GENERIC_VALUE` is an FB descriptor (`Address`, `Size`, `TypeClass : GENERIC_TYPE_CLASS`, `IsMemoryOwner`, `IsNull`).
+  Bitwise copying copies the metadata, not the payload.
+- `STRING_8` describes IEC `STRING` with 8-bit code units, and `STRING_16` describes IEC `WSTRING` with 16-bit ones.
+  The tags describe the representation in memory. The encoding during text conversion is defined by the contract of
+  the respective operation. The numeric values of the tags are preserved.
+- `Equals` / `GetHashCode` preserve type categories, normalize NaN and signed zero, and delegate `OBJECT` to `IObject`.
+- `CompareTo`: all NaNs are equal to each other and precede non-NaN values; mixed integer/REAL/LREAL are compared
+  exactly via `compareIntegerToReal`; full strings are compared without the 255-character limit; `OBJECT` requires
+  `IComparable`.
+- `IsConvertibleTo` checks only the static support of the `TypeClass` pair without reading the payload or guaranteeing
+  range/lifetime.
 
 ## System
 
-- `System.GetCurrentTaskIndex` публічний; `TASK_COUNT` визначений лише в `System` за `_TaskInfo`.
-- `TaskSystemState` зберігає незалежні ADS FB, `SystemDataValid`, кешований час/timezone та лічильник циклів для кожної cyclic task (`Execute` не повертає `BOOL`; поза cyclic task — defaults/`FALSE`/no-op).
-- `GetTaskCycleTime` повертає `0` і `ERROR` поза задачею без heap exception; множення періоду розширюється до `ULINT`.
+- `System.GetCurrentTaskIndex` is public; `TASK_COUNT` is defined only in `System` based on `_TaskInfo`.
+- `TaskSystemState` keeps independent ADS FBs, `SystemDataValid`, cached time/timezone and a cycle counter for each
+  cyclic task (`Execute` does not return `BOOL`; outside a cyclic task — defaults/`FALSE`/no-op).
+- `GetTaskCycleTime` returns `0` and `ERROR` outside a task without a heap exception; the period multiplication is
+  widened to `ULINT`.
 
-## Серіалізація конфігурації (Utilities/Configuration)
+## Configuration serialization (Utilities/Configuration)
 
-- Єдиний контракт `IConfigurationSerializable` (`Serialize(writer)` / `Deserialize(reader, node, context)`) разом з `IConfigurationDeserializationContext`, `IConfigurationReader`, `IConfigurationWriter`, `CONFIGURATION_NODE` та `CONFIGURATION_VALUE_TYPE` (25 елементарних типів IEC 61131-3).
-- Деталі реалізації JSON-адаптерів та `Workflow` див. у [serialization-improvements-2026-11-09.md](../../Audit/Reports/serialization-improvements-2026-11-09.md).
-- 2026-11-04 власник погодив залишити `AutomaticJsonSerializer` без атрибута `no_assign`. Чинні вимоги до використання екземпляра описано біля декларації.
+- A single contract `IConfigurationSerializable` (`Serialize(writer)` / `Deserialize(reader, node, context)`) together
+  with `IConfigurationDeserializationContext`, `IConfigurationReader`, `IConfigurationWriter`, `CONFIGURATION_NODE` and
+  `CONFIGURATION_VALUE_TYPE` (25 elementary IEC 61131-3 types).
+- Implementation details of the JSON adapters and `Workflow` are in
+  [serialization-improvements-2026-11-09.md](../../Audit/Reports/serialization-improvements-2026-11-09.md).
+- On 2026-11-04 the owner approved leaving `AutomaticJsonSerializer` without the `no_assign` attribute. The current
+  requirements for using an instance are described beside the declaration.
 
 <a id="fb-assignment-2026-11-29"></a>
 
-## 2026-11-29. Копіювання FB, що володіють буфером або посилаються на власні поля
+## 2026-11-29. Copying FBs that own a buffer or reference their own fields
 
-Власник погодив у чаті `no_assign` для `StringBuilder`, `WideStringBuilder`, `JUnitXmlReporter`,
-`StaticRangeAnalogValueConverter` і `DynamicRangeAnalogValueConverter`. Присвоєння значення FB
-має бути помилкою компіляції. Розглянутий `no_assign_warning` залишає небезпечну операцію доступною,
-тому його відхилено для цих типів. Штатні способи використання передбачають окрему ініціалізацію
-екземплярів та позичання живого екземпляра через посилання або інтерфейс.
+The owner approved `no_assign` in chat for `StringBuilder`, `WideStringBuilder`, `JUnitXmlReporter`,
+`StaticRangeAnalogValueConverter` and `DynamicRangeAnalogValueConverter`. Assigning an FB value
+must be a compilation error. The considered `no_assign_warning` leaves the dangerous operation available,
+so it was rejected for these types. Normal usage involves separate initialization of
+instances and borrowing a live instance through a reference or an interface.
 
-Обидва builders звільняють власний буфер. `JUnitXmlReporter` містить `StringBuilder`, тож
-побітова копія репортера теж дублює право звільнити буфер. Статичний конвертер посилається на
-чотири власні поля меж, динамічний може посилатися на власні нульові значення. Присвоєння FB
-копіює ці посилання без переприв’язки. Контракти описано біля декларацій.
+Both builders release their own buffer. `JUnitXmlReporter` contains a `StringBuilder`, so
+a bitwise copy of the reporter also duplicates the right to release the buffer. The static converter references
+four own limit fields, and the dynamic one may reference its own zero values. Assigning an FB
+copies these references without rebinding. The contracts are described beside the declarations.
 
-Усі 15 конкретних нащадків `TestRunner` в Tests і HowTo вже мають власний `no_assign`.
-Для зовнішніх нащадків діє чинний контракт базового типу про заборону побітового копіювання.
-Поведінка компілятора для прямих присвоєнь, `ThrowingTestReporter` і вкладених FB відкрита.
-[Перевірки XAE](../../Audit/VALIDATION.md#audit-1-1-1-3-2026-11-29).
+All 15 concrete descendants of `TestRunner` in Tests and HowTo already have their own `no_assign`.
+For external descendants, the current contract of the base type prohibiting bitwise copying applies.
+Compiler behavior for direct assignments, `ThrowingTestReporter` and nested FBs is open.
+[XAE checks](../../Audit/VALIDATION.md#audit-1-1-1-3-2026-11-29).
 
-## Політика `FINAL`
+## The `FINAL` policy
 
-- `FINAL` закріплено на критичних descriptor/buffer/cursor/predicate/comparer/policy-операціях; методи `Object` equality, конкретні метадані (`ClassName`, `NamespaceName`, `SelfSize`), lifecycle та розширення exception payload залишено перевизначуваними.
+- `FINAL` is fixed on critical descriptor/buffer/cursor/predicate/comparer/policy operations; the `Object` equality
+  methods, concrete metadata (`ClassName`, `NamespaceName`, `SelfSize`), lifecycle and exception payload extension
+  remain overridable.
 
-## 2026-11-23. Межі копіювання GENERIC_VALUE
+## 2026-11-23. Limits of GENERIC_VALUE copying
 
-Переглянуто FromParts, FromDWordReference, CopyTo, TryCopyTo, internalCopyTo, TryChangeValueByAny,
-TryChangeValueByAnyType і copyMappedValue. Цей прохід охоплює запозичене живе сховище та порожній результат
-фабрики. Володіння клонами, native exceptions і terminal OOM потребують окремих сценаріїв.
+FromParts, FromDWordReference, CopyTo, TryCopyTo, internalCopyTo, TryChangeValueByAny, TryChangeValueByAnyType and
+copyMappedValue were reviewed. This pass covers borrowed live storage and the empty result of the
+factory. Ownership of clones, native exceptions and terminal OOM require separate scenarios.
 
-- FromParts повертає порожній дескриптор до обробки політики, коли адреса або розмір нульові.
-  Попередній опис пропускав цю умову. Уточнено DocGen. У CopiesRepresentation кожну умову перевірено
-  окремими вхідними даними й за всіма чотирма полями результату.
-- CopyTo і TryCopyTo передають дані в internalCopyTo з MEMMOVE лише після перевірки адрес і рівності розмірів.
-  Новий сценарій CopiesRepresentation охоплює обидва напрями невідповідності розміру у TryCopyTo,
-  збереження призначення, DWORD → REAL за бітовим поданням, ту саму адресу та часткове перекриття
-  праворуч (CopyTo) і ліворуч (TryCopyTo). Очікувані байти задано явно.
-- Для TryChangeValueByAny через copyMappedValue допустимий менший розмір джерела. До ChangesCompatibleValues
-  додано копіювання STRING(1) у STRING(4) з перевіркою тексту, термінатора і всіх байтів після скопійованої області.
-  Два API копіювання мають різні вимоги до розміру, тож сценарії перевіряють їх окремо.
+- FromParts returns an empty descriptor before policy handling when the address or size is zero.
+  The previous description skipped this condition. The DocGen was refined. In CopiesRepresentation each condition was
+  checked with separate input data and across all four result fields.
+- CopyTo and TryCopyTo pass data to internalCopyTo with MEMMOVE only after checking the addresses and size equality.
+  The new CopiesRepresentation scenario covers both directions of the size mismatch in TryCopyTo,
+  destination retention, DWORD → REAL by bit representation, the same address and partial overlap
+  to the right (CopyTo) and to the left (TryCopyTo). The expected bytes are set explicitly.
+- For TryChangeValueByAny through copyMappedValue, a smaller source size is allowed. ChangesCompatibleValues
+  gained copying of STRING(1) into STRING(4) with checks of the text, the terminator and all bytes after the copied
+  area. The two copying APIs have different size requirements, so the scenarios check them separately.
 
-Виконано статичний огляд, підключено новий тест до GenericValueTestGroup і проєкту Tests.
-CopiesRepresentation та ChangesCompatibleValues увійшли до [успішного прогону 368 тестів](../../Audit/VALIDATION.md#core-collections-2026-11-23).
-Код робочих операцій не змінювався. Наступна окрема тема — lifetime та передача відповідальності
-за Release при копіюванні дескриптора, який посилається на owned storage.
+A static review was performed, and the new test was connected to GenericValueTestGroup and the Tests project.
+CopiesRepresentation and ChangesCompatibleValues were part of the
+[successful run of 368 tests](../../Audit/VALIDATION.md#core-collections-2026-11-23).
+The code of the working operations was not changed. The next separate topic is the lifetime and transfer of
+responsibility for Release when copying a descriptor that references owned storage.
 
-## Поточний склад Core і прохід за межами GENERIC_VALUE
+## Current Core composition and the pass beyond GENERIC_VALUE
 
-У поточному .plcproj 174 Compile Include. Розподіл: Actions 6, Data 55, EventLogger 1, Events 6,
+The current .plcproj has 174 Compile Include entries. Distribution: Actions 6, Data 55, EventLogger 1, Events 6,
 Exceptions 61, Interfaces 10, Internal 2, Objects 4, Parameters 1, Utilities 27, Version 1.
-Для порівняння, статичний аудит від 03.11 охоплював 165 об’єктів. Його висновки описують ту редакцію.
-У цьому проході звірено інвентар, вибрані реалізації Actions, Events, ERROR, конфігураційних типів,
-EventLogger, математики, LinearRamp, Stopwatch і переходи DeadbandHysteresis. Суцільного повторного
-перегляду кожного методу й усіх callers 174 об’єктів у цьому проході не виконано.
+For comparison, the static audit of 03.11 covered 165 objects. Its conclusions describe that revision.
+In this pass the inventory and selected implementations of Actions, Events, ERROR, configuration types,
+EventLogger, mathematics, LinearRamp, Stopwatch and the DeadbandHysteresis transitions were checked. A complete
+re-review of every method and all callers of the 174 objects was not performed in this pass.
 
-Для DeadbandHysteresis зіставлено обидва Restart, Evaluate, ResetValue та HYSTERESIS_MODE.
-Рівність з порогом активації вмикає стан, рівність з порогом скидання утримує його.
-Для рівних заданих порогів RestartWithResetValue вибирає спадний напрямок.
-Новий самостійний DeadbandHysteresisTest перевіряє обидва напрямки, перезапуск із активного стану,
-нульову ширину і повторну рівність. Зареєстровано у спільному runner та Tests.plcproj.
-Семантику не змінено. Сценарій увійшов до [успішного прогону 368 тестів](../../Audit/VALIDATION.md#core-collections-2026-11-23).
-Для LinearRamp і Stopwatch час, отриманий від нативних таймерів, статично не підтверджено.
+For DeadbandHysteresis, both Restart, Evaluate, ResetValue and HYSTERESIS_MODE were compared.
+Equality with the activation threshold enables the state, equality with the reset threshold holds it.
+For equal configured thresholds, RestartWithResetValue selects the falling direction.
+The new standalone DeadbandHysteresisTest checks both directions, a restart from the active state,
+zero width and repeated equality. It is registered in the shared runner and Tests.plcproj.
+The semantics were not changed. The scenario was part of the
+[successful run of 368 tests](../../Audit/VALIDATION.md#core-collections-2026-11-23).
+For LinearRamp and Stopwatch, the time obtained from native timers is not statically confirmed.
 
 <a id="generic-ownership-2026-11-23"></a>
 
-## 2026-11-23. Володіння сховищем GENERIC_VALUE в List і Dictionary
+## 2026-11-23. Ownership of GENERIC_VALUE storage in List and Dictionary
 
-- **Код.** [FromParts](../../Sources/TwinCAT.OpenFramework.Core/Data/Generic/GenericValueFactory.TcPOU)
-  або позичає адресу, або приймає її з правом звільнення, або створює копію. Для `OBJECT` копію створює
-  конкретний `ICloneable`. Власник і строк життя результату залежать від контракту конкретного `Clone`.
-  Копіювання `GENERIC_VALUE` копіює адресу та `IsMemoryOwner`. `Release` робить спробу звільнити сховище
-  за цим прапорцем і скидає лише цей дескриптор. `Reset` очищає лише його поля.
+- **Code.** [FromParts](../../Sources/TwinCAT.OpenFramework.Core/Data/Generic/GenericValueFactory.TcPOU)
+  either borrows the address, accepts it with the right to release, or creates a copy. For `OBJECT` the copy is created
+  by the concrete `ICloneable`. The owner and lifetime of the result depend on the contract of the concrete `Clone`.
+  Copying `GENERIC_VALUE` copies the address and `IsMemoryOwner`. `Release` attempts to free the storage
+  according to this flag and resets only this descriptor. `Reset` clears only its fields.
   [GENERIC_VALUE](../../Sources/TwinCAT.OpenFramework.Core/Data/Generic/GENERIC_VALUE.TcPOU)
-- **Погоджено і звірено з кодом.** `List.InsertGeneric` і `List.SetGeneric` та `Dictionary.SetGeneric`
-  приймають відповідальність за owned-дані після валідації, потрібного пошуку і розширення. До цього
-  відповідальність лишається у викликача. При заміні тією самою придатною адресою володіння зберігається.
-  У спільній алокації ключа й значення `Dictionary` право звільнення залишається за ключем. Зайві локальні
-  дескриптори очищаються через `Reset`. Видалення звільняє вилучені дані, а дубль дескриптора після ущільнення
-  очищається без повторного звільнення. [List](../../Sources/TwinCAT.OpenFramework.Collections/List/List.TcPOU) ·
+- **Agreed and verified against the code.** `List.InsertGeneric` and `List.SetGeneric` and `Dictionary.SetGeneric`
+  accept responsibility for owned data after validation, the required search and expansion. Before that,
+  responsibility remains with the caller. When replacing with the same suitable address, ownership is retained.
+  In the shared allocation of key and value, `Dictionary` keeps the right to release with the key. Redundant local
+  descriptors are cleared via `Reset`. Removal releases the removed data, and a duplicate descriptor after compaction
+  is cleared without a second release. [List](../../Sources/TwinCAT.OpenFramework.Collections/List/List.TcPOU) ·
   [Dictionary](../../Sources/TwinCAT.OpenFramework.Collections/Dictionary/Dictionary.TcPOU)
-- **Код, межа контракту.** `Dictionary.TryGetValueByKey` і `TryGetValueByGenericKey` повертають позичену
-  копію, яка може мати `IsMemoryOwner = TRUE`. Такий результат не можна звільнити або передати як owned.
-  При `releaseKey := TRUE` ключ звільняється після пошуку. Якщо його алокацію словник позичає для ключа
-  чи значення, звільнення порушує передумову зберігати позичене сховище живим. У такому разі успішний
-  пошук може повернути адресу вже звільненої пам’яті. Це наслідок порушення чинної передумови життя
-  сховища. За погодженням власника DocGen для `GENERIC_VALUE`, `Release` та обох методів пошуку уточнено
-  біля реалізацій і в `IReadOnlyDictionary`. Додано правило щодо права звільнення, `Reset` локальної копії
-  й межу `releaseKey`. Це зміна документації чинного контракту.
-- **TwinCAT.** `ListOwnershipReplacement` і `HashOwnershipAliases` входять до прогону 368 тестів. Вони
-  спостерігають збереження алокації при заміні та один `FB_exit` при очищенні. Фізичне повернення пам’яті,
-  повтор після `Reset()` раннера і випадки з terminal OOM потребують окремих спостережень.
+- **Code, contract boundary.** `Dictionary.TryGetValueByKey` and `TryGetValueByGenericKey` return a borrowed
+  copy that may have `IsMemoryOwner = TRUE`. Such a result must not be released or passed as owned.
+  With `releaseKey := TRUE` the key is released after the search. If the dictionary borrows its allocation for the key
+  or value, releasing it violates the precondition to keep the borrowed storage alive. In that case a successful
+  search may return an address of already freed memory. This is a consequence of violating the current storage-lifetime
+  precondition. With the owner's approval, the DocGen for `GENERIC_VALUE`, `Release` and both search methods was
+  refined beside the implementations and in `IReadOnlyDictionary`. A rule was added for the right to release,
+  `Reset` of the local copy and the `releaseKey` boundary. This is a documentation change of the current contract.
+- **TwinCAT.** `ListOwnershipReplacement` and `HashOwnershipAliases` are part of the 368-test run. They
+  observe allocation retention on replacement and a single `FB_exit` on cleanup. Physical memory return,
+  a repeat after `Reset()` of the runner and terminal OOM cases require separate observations.
 
 <a id="enumeration-2026-11-23"></a>
 
-## 2026-11-23. Перебір колекцій і фрагментів рядків
+## 2026-11-23. Collection and string fragment enumeration
 
-**Обсяг.** `IEnumerable`, `IEnumerator`, усі шість фабрик і конкретних курсорів Collections, обидва
-рядкові splitters, їхні фабрики й споживачі `Join`/`TryJoin`, звільнення через `Memory` та реєстрація
-наявних тестів. Апаратну поведінку, зовнішні реалізації `IEnumerator` і реальне повернення heap не виконували.
+**Scope.** `IEnumerable`, `IEnumerator`, all six factories and concrete cursors of Collections, both
+string splitters, their factories and `Join`/`TryJoin` consumers, release via `Memory` and registration
+of the existing tests. Hardware behavior, external `IEnumerator` implementations and actual heap return were not
+exercised.
 
-| Ділянка | Звірений контракт і код |
+| Area | Verified contract and code |
 | --- | --- |
-| `IEnumerable.CreateEnumerator` | Кожна з шести фабрик робить типовий `__NEW`, перевіряє адресу і віддає незалежний курсор власнику виклику. Для звільнення тестові виклики присвоюють `IEnumerator` змінній `IObject` і викликають `Memory.TryReleaseDynamicObject`. При помилці очищення повторно використати стару адресу не можна. |
-| `IEnumerator.Current` | Дійсний лише після успішного `MoveNext` за живого незміненого джерела. `List`, `Queue`, `Stack`, `UniqueDataSet` копіюють дескриптор і позичають дані елемента. `ByteList` повертає адресу байта всередині курсора. `Dictionary` повертає адресу пари всередині курсора, а вкладені дескриптори позичають дані запису. Копіювання дескриптора не подовжує життя цих адрес. |
-| `MoveNext`, `Reset`, конфігурація | Шість курсорів перевіряють джерело перед `MoveNext` і `Current`, до `Reset` індекс зупиняється на кінці незмінної колекції. `Reset` повертає курсор перед початком і не чіпає колекцію. `FB_init` лише зберігає посилання. |
-| `StringSplittingEnumerator`, `WideStringSplittingEnumerator` | Фабрики повертають ініціалізований FB без алокації фрагмента. Початковий рядок позичений. Фрагмент належить курсору, його `MoveNext`, `Reset` або `FB_exit` звільняє. `Join` і `TryJoin` позичають та просувають курсор, читають `Current` у межах ітерації і не беруть на себе очищення. |
+| `IEnumerable.CreateEnumerator` | Each of the six factories performs the typical `__NEW`, checks the address and hands an independent cursor to the caller. For release, the test calls assign the `IEnumerator` to an `IObject` variable and call `Memory.TryReleaseDynamicObject`. After a cleanup failure, the old address must not be reused. |
+| `IEnumerator.Current` | Valid only after a successful `MoveNext` with a live, unmodified source. `List`, `Queue`, `Stack`, `UniqueDataSet` copy the descriptor and borrow the element data. `ByteList` returns the address of the byte inside the cursor. `Dictionary` returns the address of the pair inside the cursor, and the nested descriptors borrow the entry data. Copying the descriptor does not extend the lifetime of these addresses. |
+| `MoveNext`, `Reset`, configuration | The six cursors check the source before `MoveNext` and `Current`; before `Reset` the index stops at the end of the unchanged collection. `Reset` returns the cursor to before the start and does not touch the collection. `FB_init` only stores the reference. |
+| `StringSplittingEnumerator`, `WideStringSplittingEnumerator` | The factories return an initialized FB without allocating the fragment. The source string is borrowed. The fragment belongs to the cursor, and its `MoveNext`, `Reset` or `FB_exit` releases it. `Join` and `TryJoin` borrow and advance the cursor, read `Current` within an iteration and do not take over cleanup. |
 
-**Підтверджена прогалина тесту.** [AllCursorContracts](../../Sources/TwinCAT.OpenFramework.Tests/Tests/Collections/Contract/CollectionsContractTestFixture.TcPOU)
-для всіх шести контейнерів перевіряє кількість, незалежність, порожній стан і завершення, але загальна
-перевірка `checkCursor` вимагає від `Current` лише ненульового результату. Підміна даних на перший запис при
-кожному `Current` пройшла б цю частину. Для `ByteList` існує окрема перевірка фактичних байтів, для `Stack` —
-окремий `StackIndexedAccessAndEnumerationTest`. Для `List` і `Queue` доречні незалежні очікувані послідовності,
-для `Dictionary` і `UniqueDataSet` — перевірка складу без залежності від порядку. `MissingCursorSources` покриває
-нульове джерело, а `FixtureCleanupAfterException` — збереження власника курсора після винятку та спробу
-звільнення зі збереженням джерела. Рядкові `Join` і `Split` suites перевіряють дані і викликають `Reset` у cleanup.
+**Confirmed test gap.** [AllCursorContracts](../../Sources/TwinCAT.OpenFramework.Tests/Tests/Collections/Contract/CollectionsContractTestFixture.TcPOU)
+checks the count, independence, empty state and completion for all six containers, but the common
+`checkCursor` check requires only a non-zero result from `Current`. Substituting the first entry for the data on
+every `Current` would pass this part. For `ByteList` there is a separate check of the actual bytes, for `Stack` —
+a separate `StackIndexedAccessAndEnumerationTest`. For `List` and `Queue`, independent expected sequences are
+appropriate; for `Dictionary` and `UniqueDataSet`, a check of the contents independent of order.
+`MissingCursorSources` covers a null source, and `FixtureCleanupAfterException` — retention of the cursor owner
+after an exception and a release attempt that preserves the source. The string `Join` and `Split` suites check the
+data and call `Reset` in cleanup.
 
-**Виправлено 2026-11-24.** У [Strings](../../Sources/TwinCAT.OpenFramework.Core/Data/Strings/Strings.TcPOU) і
-[WideStrings](../../Sources/TwinCAT.OpenFramework.Core/Data/Strings/WideStrings.TcPOU) публічний `Join`
-відхиляє `sourceEnumerator = 0` до запису. Тепер `InternalJoin` також перевіряє інтерфейс до очищення цілі.
-`TryJoin` повертає `FALSE` і залишає ціль як була. Сценарії для обох типів рядка додано до існуючих тестів.
-`AllCursorContracts` тепер звіряє послідовність значень `List` і `Queue`, два елементи `UniqueDataSet`
-без прив’язки до порядку та дві пари ключ–значення `Dictionary`. Для `Dictionary` перевіряє також тип
-і розмір дескриптора перед його читанням. Використано наявне володіння курсорами у фікстурі.
+**Fixed 2026-11-24.** In [Strings](../../Sources/TwinCAT.OpenFramework.Core/Data/Strings/Strings.TcPOU) and
+[WideStrings](../../Sources/TwinCAT.OpenFramework.Core/Data/Strings/WideStrings.TcPOU) the public `Join`
+rejects `sourceEnumerator = 0` before writing. Now `InternalJoin` also checks the interface before clearing the target.
+`TryJoin` returns `FALSE` and leaves the target as it was. Scenarios for both string types were added to the existing
+tests. `AllCursorContracts` now checks the value sequence of `List` and `Queue`, two `UniqueDataSet` elements
+without dependence on order, and two key–value pairs of `Dictionary`. For `Dictionary` it also checks the type
+and size of the descriptor before reading it. The existing cursor ownership in the fixture was used.
 
-**TwinCAT.** 368 успішних тестів стосуються попередньої редакції. Для цих правок очікується повторний
-прогін. Фізичне звільнення пам’яті, online change, сторонні курсори та terminal OOM потребують своїх перевірок.
+**TwinCAT.** The 368 successful tests apply to the previous revision. A repeated run is expected for these edits.
+Physical memory release, online change, third-party cursors and terminal OOM require their own checks.
 
 <a id="core-system-time-2026-11-23"></a>
 
-## 2026-11-23. Готовність системного часу і Stopwatch
+## 2026-11-23. System time readiness and Stopwatch
 
-- **Рішення власника 2026-11-24, реалізовано.** `TaskSystemState.Execute` приймає лише Standard і Daylight після завершеного успішного ADS-запиту. Unknown, Invalid або ADS-помилка залишають старт коренів заблокованим і формують новий фронт запиту. Для діагностики доступні `System.SystemTimeZoneId` та `System.SystemTimeZoneAdsErrorId` з поточної задачі. Після валідного локального часу та першого обчислення UTC готовність фіксується до переініціалізації. Перевірка географічного поясу машини до контракту не входить.
-- **Stopwatch.** Перед перенесенням активний екземпляр зберігає останній відлік і запит на відновлення. Після копіювання `FB_reinit` поновлює вимір у попередньому напрямку та режимі пам’яті. Зупинений екземпляр залишається зупиненим. Інтервал перенесення виключено. Звичайний вихід зберігає відлік без запиту на запуск. Для першого оновлення зі старого коду старий `FB_exit` ще не записує новий прапорець.
-- **Стан перевірки.** Зовнішні відповіді ADS та перенесення екземпляра потребують окремих випробувань у [TwinCAT](../../Audit/VALIDATION.md#core-clock-cursors-2026-11-23).
+- **Owner decision 2026-11-24, implemented.** `TaskSystemState.Execute` accepts only Standard and Daylight after a
+  completed successful ADS request. Unknown, Invalid or an ADS error keep the start of the roots blocked and form a new
+  request edge. For diagnostics, `System.SystemTimeZoneId` and `System.SystemTimeZoneAdsErrorId` from the current task
+  are available. After a valid local time and the first UTC calculation, readiness is fixed until reinitialization.
+  Checking the machine's geographic time zone is not part of the contract.
+- **Stopwatch.** Before the transfer, the active instance keeps the last reading and a request to resume. After
+  copying, `FB_reinit` resumes the measurement in the previous direction and memory mode. A stopped instance remains
+  stopped. The transfer interval is excluded. A normal exit keeps the reading without a start request. For the first
+  update from the old code, the old `FB_exit` does not yet record the new flag.
+- **Check status.** External ADS responses and instance transfer require separate tests in
+  [TwinCAT](../../Audit/VALIDATION.md#core-clock-cursors-2026-11-23).
 
 <a id="core-equality-2026-11-23"></a>
 
-## 2026-11-23. Рівність, хешування та порядок
+## 2026-11-23. Equality, hashing and ordering
 
-- **Код.** `GENERIC_VALUE.Equals` порівнює цілі різної ширини й знаковості за значенням. Для `REAL` та `LREAL`
-  `Equals` і `GetHashCode` використовують спільне канонічне подання, де всі NaN та обидва знаки нуля
-  утворюють відповідні класи рівності. Для `OBJECT` дескриптор делегує рівність і хеш відповідному FB. Вступний DocGen
-  `GENERIC_VALUE` тепер узгоджено з детальними описами методів, оскільки твердження про збереження всіх
-  категорій було надто широким. [GENERIC_VALUE](../../Sources/TwinCAT.OpenFramework.Core/Data/Generic/GENERIC_VALUE.TcPOU)
-- **Код.** `Dictionary` та `UniqueDataSet` спочатку порівнюють кешований хеш, потім застосовують `Equals`
-  з тією самою `IEqualityComparer`. Однаковий хеш сам по собі не встановлює рівності. `CompareTo` і
-  `IComparer` обслуговують порядок. Наприклад, ціле й дійсне `1` можуть мати однакову позицію в сортуванні,
-  але лишаються різними ключами під час вбудованого пошуку. Typed `RealComparer`, `LRealComparer`,
-  `StringComparer` та `ObjectComparer` мають власні передумови щодо представлення; вони не є стратегіями
-  `IEqualityComparer`. [IEqualityComparer](../../Sources/TwinCAT.OpenFramework.Core/Interfaces/Comparison/IEqualityComparer.TcIO) ·
+- **Code.** `GENERIC_VALUE.Equals` compares integers of different width and signedness by value. For `REAL` and `LREAL`,
+  `Equals` and `GetHashCode` use a shared canonical representation, where all NaNs and both signs of zero
+  form the respective equality classes. For `OBJECT` the descriptor delegates equality and hash to the respective FB.
+  The introductory `GENERIC_VALUE` DocGen is now consistent with the detailed method descriptions, since the statement
+  about preserving all categories was too broad. [GENERIC_VALUE](../../Sources/TwinCAT.OpenFramework.Core/Data/Generic/GENERIC_VALUE.TcPOU)
+- **Code.** `Dictionary` and `UniqueDataSet` first compare the cached hash, then apply `Equals`
+  with the same `IEqualityComparer`. An equal hash alone does not establish equality. `CompareTo` and
+  `IComparer` serve ordering. For example, integer and real `1` may have the same position in sorting,
+  but remain different keys in the built-in search. Typed `RealComparer`, `LRealComparer`,
+  `StringComparer` and `ObjectComparer` have their own representation preconditions; they are not
+  `IEqualityComparer` strategies. [IEqualityComparer](../../Sources/TwinCAT.OpenFramework.Core/Interfaces/Comparison/IEqualityComparer.TcIO) ·
   [IComparer](../../Sources/TwinCAT.OpenFramework.Core/Interfaces/Comparison/IComparer.TcIO)
-- **TwinCAT і покриття.** `HashEqualityRepresentations` у прогоні 368 тестів перевіряє `Dictionary` і
-  `UniqueDataSet` на рівних знакових/беззнакових цілих, `REAL +0`/`LREAL -0`, NaN різної ширини й порожньому
-  дескрипторі. Це інтеграційна перевірка рівності та збігу хешів. `GenericNaNOrderingTest` і
-  `GenericMixedNumericPrecisionTest` перевіряють загальний `CompareTo`. Пряме покриття каталогу `Comparison`
-  залишається в черзі його бібліотеки. [CollectionsContractTestFixture](../../Sources/TwinCAT.OpenFramework.Tests/Tests/Collections/Contract/CollectionsContractTestFixture.TcPOU) ·
-  [Відкриті питання Comparison](../../BACKLOG.md#4-comparison-workflow-filesystem-і-багатозадачне-логування)
+- **TwinCAT and coverage.** `HashEqualityRepresentations` in the 368-test run checks `Dictionary` and
+  `UniqueDataSet` with equal signed/unsigned integers, `REAL +0`/`LREAL -0`, NaNs of different widths and an empty
+  descriptor. This is an integration check of equality and hash matching. `GenericNaNOrderingTest` and
+  `GenericMixedNumericPrecisionTest` check the general `CompareTo`. Direct coverage of the `Comparison` catalog
+  remains in its library's queue.
+  [CollectionsContractTestFixture](../../Sources/TwinCAT.OpenFramework.Tests/Tests/Collections/Contract/CollectionsContractTestFixture.TcPOU) ·
+  [Open Comparison questions](../../BACKLOG.md#4-comparison-workflow-filesystem-and-multitask-logging)
 
 <a id="core-configuration-2026-11-23"></a>
 
-## 2026-11-23. Контракти Core на межі конфігурації JSON та Workflow
+## 2026-11-23. Core contracts at the JSON configuration and Workflow boundary
 
-**Обсяг.** Вісім об’єктів `Core/Utilities/Configuration`, реалізації `JsonConfigurationReader` і
-`JsonConfigurationWriter` для відповідних викликів, мапінг `JsonDatatypes`, `WorkflowLoader.Load`,
-`ReadElement`, `ResolveWorkflowLoader` і реєстрація елемента за власником. Загальна ревізія JSON та
-перевірка кожної серіалізованої активності Workflow залишаються в їхніх відповідних проходах.
+**Scope.** Eight `Core/Utilities/Configuration` objects, the `JsonConfigurationReader` and
+`JsonConfigurationWriter` implementations for the respective calls, the `JsonDatatypes` mapping, `WorkflowLoader.Load`,
+`ReadElement`, `ResolveWorkflowLoader` and element registration by owner. The general JSON revision and
+verification of each serialized Workflow activity remain in their respective passes.
 
-- **Код.** `CONFIGURATION_NODE` — позичений handle поточного документа. `ConfigurationNodes.EMPTY_NODE`
-  має `Handle = 0`. `IConfigurationReader.FindField` дає порожній handle для відсутнього поля, а `GetField`,
-  `GetItem` і `ReadValue` піднімають діагностику для неприпустимої форми, відсутнього значення або невідповідного
-  буфера. Діагностика читача є частиною JSON-адаптера. `ConfigurationValueTypes.IsValidSize` задає ширини
-  всіх 25 типів для читача і writer через спільний `JsonDatatypes`. [Core Configuration](../../Sources/TwinCAT.OpenFramework.Core/Utilities/Configuration)
-- **Код, межа контракту.** [JsonConfigurationReader.IsPresent](../../Sources/TwinCAT.OpenFramework.JSON/Configuration/JsonConfigurationReader.TcPOU)
-  перевіряє лише `Handle <> 0`. Після нового `Parse` старий ненульовий handle може й далі пройти `IsPresent`,
-  хоча за контрактом його строк уже скінчився. `FindField` обіцяє відсутність винятку для коректного
-  використання; прямі native-виклики зроблено без `__CATCH`, а перевірка часу життя і належності handle
-  до reader у форматі відсутня. Рекомендація для наступного DocGen-проходу JSON — явно описати
-  `IsPresent` як перевірку на порожній handle в межах того самого активного документа. Контракт уже
-  забороняє використання прострочених handle, тож нова поведінка тут не потрібна.
-- **Код.** `IConfigurationWriter` отримує живі буфери на час виклику; serializer керує полями, а caller —
-  зовнішнім об’єктом, коректною вкладеністю та строком життя документа. `JsonConfigurationWriter.Serialize`
-  очищає ціль і починає новий документ перед викликом джерела. `IConfigurationDeserializationContext` загалом
-  опційний. Workflow-типи з дітьми та залежностями перевіряють `IWorkflowLoader` через `__QUERYINTERFACE`.
-  `ReadElement` створює елемент із реєстрацією у workflow до `Deserialize`. `Load` на відмові очищає позичений
-  стан і намагається звільнити частковий workflow; на успіху передає готовий workflow викликачу.
+- **Code.** `CONFIGURATION_NODE` is a borrowed handle of the current document. `ConfigurationNodes.EMPTY_NODE`
+  has `Handle = 0`. `IConfigurationReader.FindField` gives an empty handle for a missing field, while `GetField`,
+  `GetItem` and `ReadValue` raise diagnostics for an inadmissible form, a missing value or a mismatched
+  buffer. Reader diagnostics are part of the JSON adapter. `ConfigurationValueTypes.IsValidSize` sets the widths
+  of all 25 types for the reader and writer through the shared `JsonDatatypes`.
+  [Core Configuration](../../Sources/TwinCAT.OpenFramework.Core/Utilities/Configuration)
+- **Code, contract boundary.** [JsonConfigurationReader.IsPresent](../../Sources/TwinCAT.OpenFramework.JSON/Configuration/JsonConfigurationReader.TcPOU)
+  checks only `Handle <> 0`. After a new `Parse`, the old non-zero handle may still pass `IsPresent`,
+  although by contract its lifetime has already ended. `FindField` promises no exception for correct
+  use; direct native calls are made without `__CATCH`, and there is no check of the handle lifetime or
+  ownership in the format. The recommendation for the next JSON DocGen pass is to describe
+  `IsPresent` explicitly as a check for an empty handle within the same active document. The contract already
+  forbids the use of expired handles, so no new behavior is needed here.
+- **Code.** `IConfigurationWriter` receives live buffers for the duration of the call; the serializer manages the
+  fields, and the caller — the external object, correct nesting and the document lifetime.
+  `JsonConfigurationWriter.Serialize` clears the target and starts a new document before calling the source.
+  `IConfigurationDeserializationContext` is generally optional. Workflow types with children and dependencies check
+  `IWorkflowLoader` via `__QUERYINTERFACE`. `ReadElement` creates an element with registration in the workflow before
+  `Deserialize`. On failure, `Load` clears the borrowed state and attempts to release the partial workflow; on
+  success it passes the ready workflow to the caller.
   [WorkflowLoader](../../Sources/TwinCAT.OpenFramework.Workflow/Configuration/WorkflowLoader.TcPOU)
-- **TwinCAT.** `JsonConfigurationReaderTest`, `JsonConfigurationWriterTest` і `JsonConfigurationRoundTripTest`
-  входять до прогону 368 тестів. Вони перевіряють відсутні поля, форму вузлів, помилки буферів і кругову
-  передачу типів. Покриття фактичного звільнення часткового native-графа й довільних сторонніх контекстів
-  цим прогоном окремо не встановлено.
+- **TwinCAT.** `JsonConfigurationReaderTest`, `JsonConfigurationWriterTest` and `JsonConfigurationRoundTripTest`
+  are part of the 368-test run. They check missing fields, node forms, buffer errors and round-trip
+  transfer of types. Coverage of the actual release of a partial native graph and arbitrary third-party contexts
+  was not separately established by this run.
 
 <a id="core-logging-2026-11-23"></a>
 
-## 2026-11-23. Маршрут діагностики та terminal OOM після callback
+## 2026-11-23. Diagnostics route and terminal OOM after a callback
 
-- **Код.** `LogManager` підбирає backend поточної задачі, синхронізує лічильники короткими критичними
-  секціями і викликає спільний фільтр та backend поза блокуванням. `AdsLogger` обмежує аргумент ADS до
-  253 байтів разом із номерним префіксом. `QueuedLogger` копіює текст у чергу й викликає backend у його
-  задачі. Успішний прийом у чергу означає admission, а кінцеву спробу доставки обліковують окремо.
+- **Code.** `LogManager` selects the backend of the current task, synchronizes the counters in short critical
+  sections and calls the shared filter and backend outside the lock. `AdsLogger` limits the ADS argument to
+  253 bytes together with the number prefix. `QueuedLogger` copies the text into the queue and calls the backend in
+  its task. Successful enqueueing means admission, while the final delivery attempt is accounted separately.
   [LogManager](../../Sources/TwinCAT.OpenFramework.Core/Utilities/Logging/LogManager.TcPOU) ·
   [AdsLogger](../../Sources/TwinCAT.OpenFramework.Core/Utilities/Logging/AdsLogger.TcPOU) ·
   [QueuedLogger](../../Sources/TwinCAT.OpenFramework.Loggers/QueuedLogger/QueuedLogger.TcPOU)
-- **Підтверджена розбіжність із LOG26-02.** У трьох `LogManager.TryLog*` latch перевіряється на вході та
-  після backend. Якщо `ILogFilter.ShouldLog` перехопить terminal OOM і поверне `TRUE`, фасад інкрементує
-  `PassedFilter` і викличе обраний backend, а вже потім поверне `FALSE`. У `TryLogException` getter `ClassName`
-  аналогічно може залишити latch установленим до входу у фільтр. Старий звіт LOG26-02 описував перевірки
-  після callback як виконані. Поточний код їх не містить. [Попередній звіт Loggers](../../Audit/Reports/loggers-audit-2026-11-04.md)
-- **Виправлено 2026-11-24.** У `TryLogException` latch перевіряється одразу після отримання метаданих,
-  в усіх трьох методах — після виклику фільтра, перед лічильниками `PassedFilter` і backend. Уже виконані
-  інкременти `Total` зберігаються. Результат `FALSE` і підняття винятку на межі задачі відповідають
-  чинному контракту. Ізольована регресія — у [validation.md](../../Audit/VALIDATION.md#core-clock-cursors-2026-11-23).
-- **TwinCAT.** Прогін 368 охоплює наявні локальні маршрути, rejection і доставку черги. Рядок `Finished`
-  підтверджує одну доставку ADS для цього повідомлення. Він не встановлює коректне multi-task interleaving,
-  UTF-8 на всіх виходах чи поведінку callback при terminal OOM.
+- **Confirmed discrepancy with LOG26-02.** In the three `LogManager.TryLog*` methods the latch is checked on entry and
+  after the backend. If `ILogFilter.ShouldLog` catches terminal OOM and returns `TRUE`, the facade increments
+  `PassedFilter` and calls the selected backend, and only then returns `FALSE`. In `TryLogException` the `ClassName`
+  getter can similarly leave the latch set before entering the filter. The old LOG26-02 report described the checks
+  after the callback as completed. The current code does not contain them.
+  [Previous Loggers report](../../Audit/Reports/loggers-audit-2026-11-04.md)
+- **Fixed 2026-11-24.** In `TryLogException` the latch is checked immediately after obtaining the metadata,
+  and in all three methods — after the filter call, before the `PassedFilter` counters and the backend. Already
+  performed `Total` increments are preserved. The `FALSE` result and raising the exception at the task boundary
+  match the current contract. The isolated regression is in
+  [validation.md](../../Audit/VALIDATION.md#core-clock-cursors-2026-11-23).
+- **TwinCAT.** The 368 run covers the existing local routes, rejection and queue delivery. The `Finished` line
+  confirms a single ADS delivery for this message. It does not establish correct multi-task interleaving,
+  UTF-8 on all outputs or callback behavior under terminal OOM.
 
-Час життя `IReadOnlyException`, знімок `ERROR` і підміну native wrapper після callback розглянуто окремо.
-[exceptions-status.md](Exceptions.md#error-snapshot-2026-11-24)
+The lifetime of `IReadOnlyException`, the `ERROR` snapshot and the replacement of the native wrapper after a callback
+are considered separately. [exceptions-status.md](Exceptions.md#error-snapshot-2026-11-24)
 
 <a id="dmm-aggregate-growth-2026-11-26"></a>
 
-## 2026-11-26. Оптимізація росту буферів DynamicMemoryManager та AggregateException
+## 2026-11-26. Buffer growth optimization in DynamicMemoryManager and AggregateException
 
-- **DynamicMemoryManager.** У `cooperativeCleanupMemory` усунено виклик `Tc2_System.F_GetTaskInfo()` та стекову копію `PlcTaskSystemInfo`; `CycleCount` читається напряму з `TwinCAT_SystemInfoVarList._TaskInfo[taskIndex].CycleCount`. Лінійне розширення буфера реєстру кроком `+10` замінено на початкову ємність `16` слотів (`{attribute 'hide'} INITIAL_BUFFER_CAPACITY : DWORD := 16`) і подальше подвоєння ємності (`BufferCapacity * 2`) з обмеженням відносно максимуму `UDINT` байтового розміру для `__NEW` та `MEMCPY`. Поведінка `CleanupMemory(releaseBuffer := FALSE/TRUE)`, ігнорування повторної реєстрації того самого об'єкта, `MissedCleanupCount` і `RaiseIfAllocationFailed` збережена без змін.
-- **AggregateException.** Додано приватне поле `_InnerExceptionCapacity : UINT` і константу `INITIAL_INNER_EXCEPTION_CAPACITY : UINT := 4`. Замість переаллокації кроком `+1` на кожному `AddInnerException` масив `_InnerExceptions` росте за послідовністю `4 -> 8 -> 16 -> 32 -> 64 -> 128 -> 255` (обмежено `MAX_INNER_EXCEPTION_COUNT = 255`). `Clear()` скидає `_InnerExceptionCapacity := 0` при звільненні масиву, а `CopyFields` попередньо резервує ємність під елементи джерела.
-- **Покриття тестами.** У `ObjectLifetimeTestGroup` (тепер 5 сценаріїв) додано `DynamicMemoryRegistryGrowthTest` (`RegistryGrowthAndReuse`): перевіряє старт зі звільненого буфера, реєстрацію 35 динамічних `ObjectExitProbe` через пороги `16` і `32`, ігнорування дублікатів до й після переаллокацій, одноразовий `FB_exit` на межі циклу, повторний цикл із 20 об'єктами на вже розширеному буфері та незмінність `MissedCleanupCount`. У `ExceptionTestGroup` (тепер 13 сценаріїв) додано `AggregateExceptionGrowthTest` (`AggregateBufferGrowth`): перевіряє пряме додавання й розплющення 35 причин через пороги `4 -> 8 -> 16 -> 32 -> 64`, збереження порядку, клонування з попереднім резервуванням, `Clear()` та повторне заповнення після `Clear()`. Очікує перевірки власником у TwinCAT ([validation.md](../../Audit/VALIDATION.md#dmm-aggregate-growth-2026-11-26)).
+- **DynamicMemoryManager.** In `cooperativeCleanupMemory` the `Tc2_System.F_GetTaskInfo()` call and the stack copy of
+  `PlcTaskSystemInfo` were eliminated; `CycleCount` is read directly from
+  `TwinCAT_SystemInfoVarList._TaskInfo[taskIndex].CycleCount`. Linear growth of the registry buffer by `+10` was
+  replaced by an initial capacity of `16` slots (`{attribute 'hide'} INITIAL_BUFFER_CAPACITY : DWORD := 16`) and
+  subsequent doubling of the capacity (`BufferCapacity * 2`) limited relative to the maximum `UDINT` byte size for
+  `__NEW` and `MEMCPY`. The behavior of `CleanupMemory(releaseBuffer := FALSE/TRUE)`, ignoring repeated registration
+  of the same object, `MissedCleanupCount` and `RaiseIfAllocationFailed` is preserved unchanged.
+- **AggregateException.** A private field `_InnerExceptionCapacity : UINT` and the constant
+  `INITIAL_INNER_EXCEPTION_CAPACITY : UINT := 4` were added. Instead of reallocation by `+1` on every
+  `AddInnerException`, the `_InnerExceptions` array grows in the sequence `4 -> 8 -> 16 -> 32 -> 64 -> 128 -> 255`
+  (limited by `MAX_INNER_EXCEPTION_COUNT = 255`). `Clear()` resets `_InnerExceptionCapacity := 0` when releasing the
+  array, and `CopyFields` reserves capacity for the source elements in advance.
+- **Test coverage.** `DynamicMemoryRegistryGrowthTest` (`RegistryGrowthAndReuse`) was added to
+  `ObjectLifetimeTestGroup` (now 5 scenarios): it checks the start from a released buffer, registration of
+  35 dynamic `ObjectExitProbe` objects across the `16` and `32` thresholds, ignoring duplicates before and
+  after reallocations, a single `FB_exit` at the cycle boundary, a repeated cycle with 20 objects on the already
+  expanded buffer, and the unchanged `MissedCleanupCount`. `AggregateExceptionGrowthTest` (`AggregateBufferGrowth`)
+  was added to `ExceptionTestGroup` (now 13 scenarios): it checks direct addition and flattening of 35 causes across the
+  `4 -> 8 -> 16 -> 32 -> 64` thresholds, order retention, cloning with prior reservation, `Clear()` and refilling
+  after `Clear()`. Awaits owner verification in TwinCAT
+  ([validation.md](../../Audit/VALIDATION.md#dmm-aggregate-growth-2026-11-26)).

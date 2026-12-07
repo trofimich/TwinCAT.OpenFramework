@@ -1,49 +1,59 @@
-# Винятки: підсумок E1–E9 і чинні контракти
+# Exceptions: E1–E9 summary and current contracts
 
-Актуалізовано **2026-11-19**. Підсумковий стан підсистеми `Core/Exceptions` та суміжних політик; перевірки на цільовому PLC виконує власник ([validation.md](../../Audit/VALIDATION.md)).
+Updated **2026-11-19**. Final state of the `Core/Exceptions` subsystem and the adjacent policies; checks on the target
+PLC are performed by the owner ([validation.md](../../Audit/VALIDATION.md)).
 
 <a id="copy-to-error-current-snapshot-2026-11-30"></a>
 
-## 2026-11-30. Актуальність знімка CopyToError
+## 2026-11-30. Freshness of the CopyToError snapshot
 
-Власник погодив, що кожен виклик `ExceptionManager.CopyToError` формує знімок із
-поточного вмісту живого винятку та призначає запитану severity. Це поширюється на
-повторне копіювання того самого динамічного екземпляра в одному PLC-скані, зокрема
-після зміни агрегату або вкладеної причини. Раніше скопійований `ERROR` залишається
-самостійним знімком. Час життя й транспорт винятку визначає чинний контракт.
+The owner approved that every call to `ExceptionManager.CopyToError` produces a snapshot of
+the current contents of the live exception and assigns the requested severity. This applies to
+repeated copying of the same dynamic instance within one PLC scan, in particular
+after an aggregate or an inner cause has changed. A previously copied `ERROR` remains
+an independent snapshot. The lifetime and transport of the exception are defined by the current contract.
 
-Кеш за ідентичністю з рішення R-2 пропускав зміни payload. Погоджена
-семантика замінює правило кешування з R-2. Обробники з однаковим контекстом
-можуть повторно використовувати вже скопійований `ERROR`, якщо така оптимізація
-знадобиться за вимірами аварійного шляху. Реалізовано пряме копіювання без кешу за ідентичністю та додано регресію в `AggregateExceptionPropagationTest`. TwinCAT-перевірка і виміри відкриті.
+The identity-based cache from decision R-2 skipped payload changes. The agreed
+semantics replace the R-2 caching rule. Handlers with the same context
+may reuse an already copied `ERROR` if such an optimization becomes necessary based on failure-path measurements.
+Direct copying without an identity cache is implemented, and a regression was added in
+`AggregateExceptionPropagationTest`. TwinCAT verification and measurements are open.
 
 <a id="registration-context-native-error-2026-11-30"></a>
 
-## 2026-11-30. Відхилення реєстрації поза циклічним контекстом
+## 2026-11-30. Rejection of registration outside a cyclic context
 
-Власник погодив збереження `RTSEXCPT_ACCESS_VIOLATION` для відмови реєстрації динамічного
-об’єкта поза циклічним контекстом. Така відмова не встановлює й не скидає глобальний
-OOM-латч. Відмова фактичної алокації надалі використовує terminal OOM.
+The owner approved retaining `RTSEXCPT_ACCESS_VIOLATION` for rejecting registration of a dynamic
+object outside a cyclic context. Such a rejection neither sets nor clears the global
+OOM latch. A failed actual allocation continues to use terminal OOM.
 
-Власник погодив зберегти відповідальність менеджера за спробу звільнення переданого
-живого динамічного об’єкта, що до виклику належав виключно викликачу. Старим вказівником
-після відмови користуватися заборонено. Це зберігає поведінку прямих `Clone`, які
-реєструють щойно виділений об’єкт і покладаються на менеджер при відмові. Варіант із
-попередньою перевіркою до `__NEW` та збереженням власності у викликача потребував би
-міграції шляхів створення. Обов’язковий контракт `FB_exit` зберігається.
+The owner approved keeping the manager responsible for attempting to release the passed
+live dynamic object that belonged exclusively to the caller before the call. Using the old pointer
+after a failure is forbidden. This preserves the behavior of direct `Clone` calls, which
+register a freshly allocated object and rely on the manager on failure. The option of
+checking in advance before `__NEW` and keeping ownership with the caller would require migrating
+creation paths. The mandatory `FB_exit` contract is preserved.
 
-За невалідного індексу нативний виняток тепер піднімається поза обробником
-terminal OOM. Перевірка TwinCAT і спостереження `FB_exit` у нециклічному контексті — **UNKNOWN**.
+With an invalid index, the native exception is now raised outside the terminal OOM
+handler. TwinCAT verification and observation of `FB_exit` in a non-cyclic context — **UNKNOWN**.
 
-## Lifetime і transport
+## Lifetime and transport
 
-- `Exception` — подія поточного PLC-циклу; `ERROR` зберігає скопійований стан довше (між циклами).
-- Dynamic exceptions створюються в `Clone` (`__NEW` → null guard → `DynamicMemoryManager.RegisterAutoDisposedObject` → копіювання payload) і належать виключно `DynamicMemoryManager` до `CleanupMemory` поточної задачі. Ручне видалення, передача між задачами або утримання посилань після `CleanupMemory` заборонені.
-- У `FB_init`, `FB_exit`, `FB_reinit` не виконують `Throw` і не створюють dynamic exceptions (статичні шаблони допустимі без спільного мутабельного використання з кількох задач).
-- `ExceptionManager` має per-task payload та per-task `SystemException` wrapper; `DynamicMemoryManager` має per-task реєстр і лічильник `MissedCleanupCount` (насичується на максимумі `UDINT`, звичайний cleanup його не скидає). Поза циклічною задачею операції відхиляються native guard без heap exception.
-- `Shutdown` (`CleanupAllTasks`) дозволений лише при зупиненому циклічному виконанні.
-- **Terminal OOM**: глобальний latch під короткою критичною секцією (`RaiseAllocationFailure`); після збою алокації кидається одразу і повторно на межі задачі (`RaiseIfAllocationFailed`). Latch не скидається наступного циклу (лише переініціалізація застосунку). `Try*` методи містять перевірку `HasAllocationFailed` без очищення latch і без підняття винятку всередині `Try`.
-- Задачі без `AutomationRunner` наприкінці кожного циклу поза recoverable catch виконують:
+- `Exception` is an event of the current PLC cycle; `ERROR` keeps a copied state longer (between cycles).
+- Dynamic exceptions are created in `Clone` (`__NEW` → null guard → `DynamicMemoryManager.RegisterAutoDisposedObject`
+  → payload copy) and belong exclusively to `DynamicMemoryManager` until `CleanupMemory` of the current task. Manual
+  deletion, transfer between tasks or holding references after `CleanupMemory` is forbidden.
+- `FB_init`, `FB_exit` and `FB_reinit` do not perform `Throw` and do not create dynamic exceptions (static templates
+  are allowed without shared mutable use from several tasks).
+- `ExceptionManager` has a per-task payload and a per-task `SystemException` wrapper; `DynamicMemoryManager` has a
+  per-task registry and a `MissedCleanupCount` counter (saturates at the `UDINT` maximum; a normal cleanup does not
+  reset it). Outside a cyclic task, operations are rejected by a native guard without a heap exception.
+- `Shutdown` (`CleanupAllTasks`) is allowed only with cyclic execution stopped.
+- **Terminal OOM**: a global latch under a short critical section (`RaiseAllocationFailure`); after an allocation
+  failure it is thrown immediately and again at the task boundary (`RaiseIfAllocationFailed`). The latch is not
+  cleared in the next cycle (only application reinitialization does that). `Try*` methods contain a
+  `HasAllocationFailed` check without clearing the latch and without raising an exception inside `Try`.
+- Tasks without `AutomationRunner` perform the following at the end of every cycle, outside a recoverable catch:
 
 ```structuredtext
 TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
@@ -52,141 +62,199 @@ TOF_Core.ExceptionManager.Cleanup();
 TOF_Core.DynamicMemoryManager.CleanupMemory();
 ```
 
-## Представлення, Zero-Allocation Throwing та вкладення
+## Representation, zero-allocation throwing and nesting
 
-- **Статичний фасад `TOF_Core.Exceptions`**: `ThrowStandard`, `ThrowArgumentNotSpecified`, `ThrowArgumentOutOfRange`, `ThrowDataMemberNotSpecified`, `ThrowNullReference` тощо форматують повідомлення у фіксованому буфері на стеку без динамічного `StringBuilder`/`WideStringBuilder`.
-- `ERROR_MESSAGE` = `WSTRING(Parameters.ERROR_MESSAGE_WIDE_CHAR_SIZE)` (за замовчуванням **500** wide-символів; надлишок обрізається до `capacity - 1` + `WideStrings.ELLIPSIS` без нового overflow exception).
-- Framework timestamps фіксуються при `Throw`; native timestamps — при `GetLastException` (для `SystemException` буфер дати перенесено на `VAR_IN_OUT ERROR_MESSAGE`); `Clone` зберігає timestamps.
-- `SystemException` — спільний мутабельний wrapper поточної задачі: перед вкладеним handling, яке може викликати інший native catch, слід викликати `Clone` або скопіювати в `ERROR` через `ToError`.
-- `ReThrowLastException` передає caught code/context; збережений `IException` передається через `Throw(exception)`.
-- `Source` / `SourceMessage` — read-only references; `InnerException`, `GetRootException` і `GetInnerException` повертають `IReadOnlyException`. Граф вкладених винятків перевіряється на ациклічність до мутації (`StandardException`).
-- `AggregateException`: максимум 255 записів (256-й запис спричиняє terminal allocation failure до підготовки/клонування чергового елемента); внутрішній буфер `_InnerExceptions` росте геометрично (`4 -> 8 -> 16 -> 32 -> 64 -> 128 -> 255` через `_InnerExceptionCapacity : UINT`), `Clear()` скидає `_InnerExceptionCapacity := 0`, а `CopyFields` попередньо резервує ємність для непустого джерела; `ToError` бере root першої причини та повідомлення агрегату.
-- Для `Exception.ToError` та `SystemException.ToError` джерело й повідомлення форматуються одноразово, а root отримує копії top; у `GeneralException`/`AggregateException` top і root можуть описувати різні об'єкти.
-- Колишні описки перейменовані в `StringOverflowException` та `IncompatibleGenericValueTypeException` (оновлено всю кодову базу).
-- Довгі діагностичні параметри (>255 символів) передаються через `VAR_IN_OUT CONSTANT`, короткі (`STRING(255)` / `WSTRING(255)`) та `Concat`/`Append` helpers — за значенням.
+- **Static facade `TOF_Core.Exceptions`**: `ThrowStandard`, `ThrowArgumentNotSpecified`, `ThrowArgumentOutOfRange`,
+  `ThrowDataMemberNotSpecified`, `ThrowNullReference` and others format the message in a fixed stack buffer without a
+  dynamic `StringBuilder`/`WideStringBuilder`.
+- `ERROR_MESSAGE` = `WSTRING(Parameters.ERROR_MESSAGE_WIDE_CHAR_SIZE)` (by default **500** wide characters; the excess
+  is truncated to `capacity - 1` + `WideStrings.ELLIPSIS` without a new overflow exception).
+- Framework timestamps are captured on `Throw`; native timestamps — on `GetLastException` (for `SystemException` the
+  date buffer was moved into `VAR_IN_OUT ERROR_MESSAGE`); `Clone` preserves timestamps.
+- `SystemException` is a shared mutable wrapper of the current task: before nested handling that may trigger another
+  native catch, call `Clone` or copy into `ERROR` via `ToError`.
+- `ReThrowLastException` passes the caught code/context; a stored `IException` is passed via `Throw(exception)`.
+- `Source` / `SourceMessage` are read-only references; `InnerException`, `GetRootException` and `GetInnerException`
+  return `IReadOnlyException`. The graph of nested exceptions is checked for acyclicity before mutation
+  (`StandardException`).
+- `AggregateException`: at most 255 entries (the 256th entry causes a terminal allocation failure before preparing or
+  cloning the next element); the internal `_InnerExceptions` buffer grows geometrically
+  (`4 -> 8 -> 16 -> 32 -> 64 -> 128 -> 255` via `_InnerExceptionCapacity : UINT`), `Clear()` resets
+  `_InnerExceptionCapacity := 0`, and `CopyFields` reserves capacity in advance for a non-empty source; `ToError` takes
+  the root of the first cause and the message of the aggregate.
+- For `Exception.ToError` and `SystemException.ToError`, the source and message are formatted once, and the root
+  receives copies of the top; in `GeneralException`/`AggregateException` the top and the root may describe different
+  objects.
+- Former typos were renamed to `StringOverflowException` and `IncompatibleGenericValueTypeException` (the whole
+  codebase was updated).
+- Long diagnostic parameters (>255 characters) are passed via `VAR_IN_OUT CONSTANT`, and short ones
+  (`STRING(255)` / `WSTRING(255)`) and `Concat`/`Append` helpers — by value.
 
-## Policies, logging та відоме обмеження runtime
+## Policies, logging and a known runtime limitation
 
-- `IExceptionHandlingPolicy` аналізує контекст і повертає `EXCEPTION_REACTION` без підняття чи обробки вкладених винятків; `IGNORE` залишає логування, але не записує `ERROR` і не зупиняє компонент (крім фаз `Initialize`, `Reset` і `OnRecover` в `Automation`, які мають фіксовану `CRITICAL`/`STOPPED` або `INVALID` поведінку).
-- Logging APIs приймають `IReadOnlyException` (borrowed лише на час виклику); `SimpleTextFileLogger` використовує zero-allocation кільцевий буфер на 50 слотів; `AdsLogger` передає `messageNumber` також для singleton aggregate.
-- **Принцип раціонального використання винятків**: штатні очікувані результати виражаються через return value / стан (`Try*`, відсутність, очікування), а винятки — лише для переривання неможливої операції за контрактом (`Concepts/Exceptions/ExceptionsConcept.md#when-to-use-exceptions`).
-- **Відоме обмеження Build 4026.27/28**: на первинному `F_RaiseException` власник спостерігав native code `3902013441` замість `28`. Обгортка зберігає отриманий код, але не може відновити інформацію, втрачену до `__CATCH`.
+- `IExceptionHandlingPolicy` analyzes the context and returns `EXCEPTION_REACTION` without raising or handling nested
+  exceptions; `IGNORE` keeps logging but does not record `ERROR` and does not stop the component (except the
+  `Initialize`, `Reset` and `OnRecover` phases in `Automation`, which have fixed `CRITICAL`/`STOPPED` or `INVALID`
+  behavior).
+- Logging APIs accept `IReadOnlyException` (borrowed only for the duration of the call); `SimpleTextFileLogger` uses a
+  zero-allocation ring buffer of 50 slots; `AdsLogger` passes `messageNumber` also for a singleton aggregate.
+- **Principle of rational exception use**: normal expected results are expressed through a return value / state
+  (`Try*`, absence, waiting), and exceptions only for interrupting an operation that is impossible under the contract
+  (`Concepts/Exceptions/ExceptionsConcept.md#when-to-use-exceptions`).
+- **Known limitation of Build 4026.27/28**: on the primary `F_RaiseException` the owner observed native code
+  `3902013441` instead of `28`. The wrapper preserves the received code but cannot restore information lost before
+  `__CATCH`.
 
 <a id="error-snapshot-2026-11-24"></a>
 
-## 2026-11-24. Час життя винятку й копія ERROR
+## 2026-11-24. Exception lifetime and the ERROR copy
 
-**Обсяг.** Шість об’єктів `Core/Data/Errors`, `IReadOnlyException`, `IException`, чотири реалізації `ToError`,
-передавання й очищення в `ExceptionManager` та `DynamicMemoryManager`, місця виклику в Automation,
-Workflow і логерах, наявні тести знімка та native wrapper. Конкретні `Clone` інших типів розглянуто лише
-як залежність цього шляху. Перевірка статична, PLC і тести в цьому проході не запускалися.
+**Scope.** Six `Core/Data/Errors` objects, `IReadOnlyException`, `IException`, four `ToError` implementations,
+passing and cleanup in `ExceptionManager` and `DynamicMemoryManager`, call sites in Automation,
+Workflow and the loggers, the existing snapshot tests and the native wrapper. Specific `Clone` implementations of
+other types were considered only as a dependency of this path. The check is static; the PLC and the tests were not run
+in this pass.
 
-| Ділянка | Що підтверджено кодом |
+| Area | What was confirmed by the code |
 | --- | --- |
-| `IReadOnlyException` і `IException` | `IReadOnlyException` позичає живий об’єкт чи його вкладені причини. Деякі властивості повертають змінюваний за можливостями ST `REFERENCE TO` з контрактом читання. `IException.Clear` змінює дані джерела. `GetMessage` та `GetSourceDescription` повертають значення. |
-| `ExceptionManager` і очищення | Framework payload та статичний `SystemException` окремі для кожної задачі. Наступний native catch у тій самій задачі перезаписує wrapper. `CleanupMemory` скидає framework payload до звільнення зареєстрованих екземплярів. Переносити `IReadOnlyException` чи посилання на його поля через цю межу не можна. |
-| `ERROR.Fill`, `Clear` і доступ | Дві копії рядків повідомлення, два джерела, severity та обидва timestamps зберігаються у власних полях. Після `ToError` ці дані зберігаються, поки живе сам `ERROR` і його не очищено чи не замінено. `IErrorProvider.Error` повертає живий позичений запис компонента. `HasError` самого `ERROR` перевіряє `TopMessage`. |
-| Чотири `ToError` | `Exception` і `SystemException` копіюють однакові top/root. `GeneralException` копіює повідомлення ланцюжка і найглибшу причину окремо. `AggregateException` копіює повідомлення агрегату та найглибшу причину першого елемента. Усі чотири ігнорують незв’язану ціль і збирають діагностику до `Fill`. |
-| Споживачі | `AutomationComponent.ProcessException` робить потрібну копію до `TryLogException`. `CatchActivity` зберігає `ERROR` перед виконанням recovery. `StatefulWorkflowObject.CaptureExecutionException` стабілізує статичний native wrapper клонуванням перед наступними callbacks і записує запасне повідомлення при невдалій конверсії. |
+| `IReadOnlyException` and `IException` | `IReadOnlyException` borrows a live object or its nested causes. Some properties return an ST-mutable `REFERENCE TO` with a read contract. `IException.Clear` changes the source data. `GetMessage` and `GetSourceDescription` return values. |
+| `ExceptionManager` and cleanup | The framework payload and the static `SystemException` are separate for each task. The next native catch in the same task overwrites the wrapper. `CleanupMemory` resets the framework payload before releasing registered instances. `IReadOnlyException` or references to its fields must not be carried across this boundary. |
+| `ERROR.Fill`, `Clear` and access | Two copies of the message strings, two sources, severity and both timestamps are kept in their own fields. After `ToError` this data is retained while the `ERROR` itself lives and is not cleared or replaced. `IErrorProvider.Error` returns the component's live borrowed record. `HasError` of the `ERROR` itself checks `TopMessage`. |
+| The four `ToError` | `Exception` and `SystemException` copy identical top/root. `GeneralException` copies the chain message and the deepest cause separately. `AggregateException` copies the aggregate message and the deepest cause of the first element. All four ignore an unbound target and collect diagnostics before `Fill`. |
+| Consumers | `AutomationComponent.ProcessException` makes the required copy before `TryLogException`. `CatchActivity` retains `ERROR` before performing recovery. `StatefulWorkflowObject.CaptureExecutionException` stabilizes the static native wrapper by cloning before subsequent callbacks and records a fallback message when conversion fails. |
 
-### Виправлено — підміна винятку фільтром у журналі
+### Fixed — exception replaced by a filter in the log
 
 [LogManager.TryLogException](../../Sources/TwinCAT.OpenFramework.Core/Utilities/Logging/LogManager.TcPOU)
-раніше після читання `exception.ClassName` викликав спільний `ILogFilter.ShouldLog`, потім передавав той самий
-`IReadOnlyException` бекенду. Фільтр може обробити інший native виняток без повторного входу в LogManager.
-Виклик [GetLastException](../../Sources/TwinCAT.OpenFramework.Core/Exceptions/ExceptionManager.TcPOU) тоді
-заповнить той самий wrapper новим кодом, місцем catch і timestamps. Бекенд прочитає другий виняток
-як перший. Уже скопійований `AutomationComponent.Error` лишиться від першого, тож стан компонента й лог
-можуть розійтися. `ILogFilter` забороняє повторний вхід у LogManager, але не забороняє вкладене опрацювання
-винятків. `IExceptionHandlingPolicy` має окрему явну заборону такого вкладення.
+previously read `exception.ClassName`, called the shared `ILogFilter.ShouldLog`, and then passed the same
+`IReadOnlyException` to the backend. The filter may process another native exception without re-entering LogManager.
+The [GetLastException](../../Sources/TwinCAT.OpenFramework.Core/Exceptions/ExceptionManager.TcPOU) call would then
+fill the same wrapper with a new code, catch site and timestamps. The backend would read the second exception
+as the first. The already copied `AutomationComponent.Error` would stay from the first, so the component state and
+the log could diverge. `ILogFilter` forbids re-entry into LogManager but does not forbid nested exception processing.
+`IExceptionHandlingPolicy` has a separate explicit prohibition of such nesting.
 
-2026-11-24 додано локальний `SystemException`. Якщо налаштовано фільтр і вхідний інтерфейс збігається з
-перезавантажуваною обгорткою поточної задачі, код, catch point і timestamps копіюються до локального FB
-перед callback. Бекенд читає цей FB під час синхронного виклику. Збережено тип, формат, сигнатури та
-допустимість обробки вкладеного винятку у фільтрі. Копія займає місце в стеку виклику і не алокує heap.
-В `CurrentTaskLoggerRoutingTest` фільтр перезаписує оригінал і пропускає запис, а фікстура окремо звіряє
-підміну коду оригіналу та первинний catch point у повідомленні черги. Прогін відкладено.
+On 2026-11-24 a local `SystemException` was added. If a filter is configured and the incoming interface matches the
+reloadable wrapper of the current task, the code, catch point and timestamps are copied to the local FB before the
+callback. The backend reads this FB during the synchronous call. The type, format, signatures and the admissibility of
+nested exception handling in the filter are preserved. The copy occupies stack space in the call and does not
+allocate the heap. In `CurrentTaskLoggerRoutingTest` the filter overwrites the original and rejects the record, and
+the fixture separately checks the replacement of the original code and the primary catch point in the queue message.
+The run is deferred.
 
-### EventLoggerMessage і terminal OOM — 2026-11-24
+### EventLoggerMessage and terminal OOM — 2026-11-24
 
-У Core `InternalTrySend` міг продовжити native `CreateEx`, якщо getter `EventEntry` перехопив terminal OOM і
-повернув запис. Додано guard перед роботою, після getter, після створення й встановлення JSON та після Send.
-Успішно створений native екземпляр залишається врахованим для звичайного звільнення. `Loggers.EventLogger`
-вже перевіряє latch біля native send і має окремий контракт `ILogger`. Власник експлуатує кожен екземпляр
-EventLoggerMessage в одній задачі. Перевірка примусового збою відокремлена від звичайного прогону.
+In Core, `InternalTrySend` could continue native `CreateEx` if the `EventEntry` getter caught terminal OOM and
+returned an entry. A guard was added before the work, after the getter, after creating and setting the JSON, and after
+Send. A successfully created native instance remains accounted for normal release. `Loggers.EventLogger`
+already checks the latch near the native send and has a separate `ILogger` contract. The owner operates each
+EventLoggerMessage instance in a single task. The forced-failure check is separated from the normal run.
 
-### Підтверджені особливості форматування
+### Confirmed formatting specifics
 
-- 2026-11-24 погоджено зберігати крайні повідомлення. `GeneralException.ToError` бере повідомлення обгортки з її кодом помилки та окремо найглибшу причину. У листка поля однакові. `AggregateException.ToError` копіює кількість записів та корінь першої гілки. `GetMessage()` зберігає формат ланцюга чи переліку.
-- `ToString()` друкує однаковий текст один раз. Різні повідомлення ділять місткість після резервування роздільника, коротший звільняє місце довшому. Джерело й час дописуються в залишок. Очікування оновлено в основному раннері. Попередні 396 успішних тестів передували зміні.
-- `ToString` обіцяє припиняти форматування після усікання. `WideStrings.TryAppendFit` повертає `TRUE`, коли
-  штатно усік текст до еліпсиса, тому `ToString` далі обробляє решту полів. Підтверджено розбіжність DocGen
-  з потоком викликів. Помилкового кінцевого тексту лише через продовження цих дописувань не встановлено.
-  2026-11-24 DocGen уточнено щодо результату без обіцянки раннього завершення.
+- On 2026-11-24 it was agreed to keep the edge messages. `GeneralException.ToError` takes the wrapper message with its
+  error code and separately the deepest cause. In a leaf the fields are identical. `AggregateException.ToError` copies
+  the entry count and the root of the first branch. `GetMessage()` preserves the chain or list format.
+- `ToString()` prints identical text once. Different messages share the capacity after reserving the separator; the
+  shorter one frees space for the longer one. Source and time are appended in the remainder. The expectation was
+  updated in the main runner. The previous 396 successful tests predate the change.
+- `ToString` promises to stop formatting after truncation. `WideStrings.TryAppendFit` returns `TRUE` when it has
+  truncated the text to an ellipsis normally, so `ToString` continues to process the remaining fields. A discrepancy
+  between the DocGen and the call flow was confirmed. No incorrect final text caused only by continuing these
+  appends was established. On 2026-11-24 the DocGen was refined to describe the result without promising early
+  termination.
 
-### Покриття і статус
+### Coverage and status
 
-`AggregateExceptionPropagationTest` перевіряє копії повідомлень і severity в межах одного виклику.
-`SystemExceptionCloneTest` перевіряє збереження першого винятку в клоні після повторної конфігурації wrapper.
-2026-11-24 `StandardExceptionChainTest` переведено на `MultiCycleTest`. Він зберігає попередні перевірки
-ланцюжка і копіює `ERROR` в першому циклі. На наступному PLC-циклі звіряє повідомлення, джерела, severity,
-timestamps, форматований UTC і `Clear`. Фікстура не зберігає інтерфейси винятків між циклами. Сценарій
-очікує запуску. Останній результат від власника — 396 успішних тестів до цих змін.
+`AggregateExceptionPropagationTest` checks message copies and severity within one call.
+`SystemExceptionCloneTest` checks that the first exception is preserved in the clone after the wrapper is reconfigured.
+On 2026-11-24 `StandardExceptionChainTest` was converted to `MultiCycleTest`. It keeps the previous checks of the
+chain and copies `ERROR` in the first cycle. In the next PLC cycle it checks the message, sources, severity,
+timestamps, the formatted UTC and `Clear`. The fixture does not keep exception interfaces between cycles. The scenario
+awaits a run. The last owner result is 396 successful tests before these changes.
 
-2026-11-24 власник повідомив про збій `ExceptionTest/StandardExceptions` на перевірці місткості.
-Фікстура писала кодові одиниці через покажчик і покладалася на нулі після тексту. Тепер вона явно
-завершує вхідний рядок в обох сценаріях, формує еталон незалежно від `WideStrings.AppendFit255`
-і порівнює весь результат разом із нульовим словом. Джерело й UTC запитуються в обох сценаріях.
-Повторний прогін у TwinCAT очікується.
+On 2026-11-24 the owner reported a failure of `ExceptionTest/StandardExceptions` in the capacity check.
+The fixture wrote code units through a pointer and relied on zeros after the text. Now it explicitly
+terminates the input string in both scenarios, builds the reference independently of `WideStrings.AppendFit255`
+and compares the whole result including the zero word. The source and UTC are requested in both scenarios.
+A repeated run in TwinCAT is expected.
 
 <a id="aggregate-buffer-growth-2026-11-26"></a>
 
-### Геометричний ріст буфера AggregateException та реєстру DynamicMemoryManager — 2026-11-26
+### Geometric growth of the AggregateException buffer and the DynamicMemoryManager registry — 2026-11-26
 
-- У `AggregateException` усунено переаллокацію `_InnerExceptions` кроком `+1` на кожному `AddInnerException`. Додано приватне поле `_InnerExceptionCapacity : UINT`, константу `INITIAL_INNER_EXCEPTION_CAPACITY : UINT := 4` та приватний метод `ensureInnerExceptionCapacity`, який розширює масив за послідовністю `4 -> 8 -> 16 -> 32 -> 64 -> 128 -> 255`.
-- Перевірка ліміту `_InnerExceptionCount >= MAX_INNER_EXCEPTION_COUNT` у `AddInnerException` залишена перед клонуванням/підготовкою вхідної причини. `Clear()` скидає `_InnerExceptionCapacity := 0` разом зі звільненням `_InnerExceptions`. `CopyFields` попередньо резервує ємність для елементів джерела перед циклом додавання.
-- У `DynamicMemoryManager` лічильник циклу в `cooperativeCleanupMemory` читається напряму з `TwinCAT_SystemInfoVarList._TaskInfo[taskIndex].CycleCount`, а буфер реєстру росте від `INITIAL_BUFFER_CAPACITY = 16` подвоєнням із захистом від переповнення `UDINT`-розміру в байтах.
-- Додано регресійні сценарії `AggregateExceptionGrowthTest` (`ExceptionTest/AggregateBufferGrowth`, 13-й тест у `ExceptionTestGroup`) та `DynamicMemoryRegistryGrowthTest` (`ObjectLifetimeTest/RegistryGrowthAndReuse`, 5-й тест у `ObjectLifetimeTestGroup`). Перевірка на TwinCAT 3.1 Build 4026 очікується ([validation.md](../../Audit/VALIDATION.md#dmm-aggregate-growth-2026-11-26)).
+- In `AggregateException`, reallocation of `_InnerExceptions` by `+1` on every `AddInnerException` was eliminated. A
+  private field `_InnerExceptionCapacity : UINT`, a constant `INITIAL_INNER_EXCEPTION_CAPACITY : UINT := 4` and a
+  private method `ensureInnerExceptionCapacity` were added; the latter expands the array in the sequence
+  `4 -> 8 -> 16 -> 32 -> 64 -> 128 -> 255`.
+- The limit check `_InnerExceptionCount >= MAX_INNER_EXCEPTION_COUNT` in `AddInnerException` remains before cloning or
+  preparing the incoming cause. `Clear()` resets `_InnerExceptionCapacity := 0` together with releasing
+  `_InnerExceptions`. `CopyFields` reserves capacity for the source elements before the add loop.
+- In `DynamicMemoryManager` the cycle counter in `cooperativeCleanupMemory` is read directly from
+  `TwinCAT_SystemInfoVarList._TaskInfo[taskIndex].CycleCount`, and the registry buffer grows from
+  `INITIAL_BUFFER_CAPACITY = 16` by doubling, with protection against overflow of the `UDINT` size in bytes.
+- Regression scenarios were added: `AggregateExceptionGrowthTest` (`ExceptionTest/AggregateBufferGrowth`, the 13th test
+  in `ExceptionTestGroup`) and `DynamicMemoryRegistryGrowthTest` (`ObjectLifetimeTest/RegistryGrowthAndReuse`, the 5th
+  test in `ObjectLifetimeTestGroup`). Verification on TwinCAT 3.1 Build 4026 is expected
+  ([validation.md](../../Audit/VALIDATION.md#dmm-aggregate-growth-2026-11-26)).
 
 <a id="exceptions-cycle-impact-audit-2026-11-26"></a>
 
-### Наскрізний аудит раціонального використання винятків і впливу аварійних шляхів на час PLC-циклу — 2026-11-26
+### End-to-end audit of rational exception use and the impact of failure paths on PLC cycle time — 2026-11-26
 
-- Повний звіт записано в [`exceptions-cycle-impact-audit-2026-11-26.md`](../../Audit/Reports/exceptions-cycle-impact-audit-2026-11-26.md).
-- Підтверджені порушення правил (P1/P2) — **виправлено 2026-11-26**:
-  - **V-1 (`SimpleTextFileLogger.Execute` та `processPendingMessages`)**: усунено внутрішній control-flow через `ThrowStandard` із негайним перехопленням у власному `__CATCH`; замінено на прямий перехід у стан `FAILED`.
-  - **V-2 (`LeafAutomationComponent.Initialize` та `BranchAutomationComponent.Initialize`)**: додано `GeneralException.ConfigureDiagnostic` та `Configure(...)` на `StandardException`, `TimeoutException`, `DataMemberNotSpecifiedException`, `ClassInitializationException`; локальні перевірки та таймаут у `Initialize` переведено на стекову конфігурацію без `__NEW`, `RegisterAutoDisposedObject` та `F_RaiseException`.
-  - **V-3 (`HowTo`)**: додано `DynamicMemoryManager.CleanupMemory()` у `BuildDiagnosticMessageExample` та `IOModelsExample`, а також `TOF_Core.System.Execute()` у 5 автономних прикладах (`ExceptionSnapshotExample`, `JsonConfigurationExample`, `SingleCycleTestExample`, `MultiCycleTestExample`, `GroupedTestExample`).
-- Архітектурні оптимізації аварійних шляхів (погоджено з власником і **впроваджено 2026-11-26**):
-  - **R-1 (`FileSystem` + `Task.handleRunning`)**: нативні помилки ОС (`bError = TRUE`, `nErrId`) у `OnRunning` усіх 15 задач `FileSystem` переведено з `ThrowFileSystem` на `processingState := TASK_PROCESSING_STATE.ERROR` із форматуванням `stopReasonMessage` через `TOF_Core.Exceptions.ERROR_CODE_PREFIX`, а в `Task.handleRunning` додано логування `TryLogDiagnosticMessage` при переході в `TASK_STOP_REASON.FAILURE` (перевірки невалідної конфігурації `ThrowDataMemberNotSpecified` / `ThrowInvalidPath` та `FileHandleResourceManager.executeAcquire` залишено на винятках).
-  - **R-2 (`ExceptionManager.CopyToError` + `Workflow.LogStateChanges`)**: додано per-task кешування `ERROR` у `ExceptionManager.CopyToError` для динамічних винятків (усуває `D` повторних форматувань `ToError` при підйомі винятку через ієрархію `Activity` -> `Workflow` / `CatchActivity`) та властивість `IWorkflow.LogStateChanges : BOOL` (за замовчуванням `TRUE`) для керування `INFORMATION`-логуванням переходів станів.
-  - **R-5 (`QueuedLogger.MaxMessagesPerExecute`)**: додано константу `Parameters.QUEUED_LOGGER_MAX_MESSAGES_PER_EXECUTE : UINT := 16` та властивість `QueuedLogger.MaxMessagesPerExecute : UINT` для обмеження кількості повідомлень, що дренуються за один цикл `Execute()`, і оновлено `QueuedLoggerAggregateTest`.
+- The full report is recorded in [`exceptions-cycle-impact-audit-2026-11-26.md`](../../Audit/Reports/exceptions-cycle-impact-audit-2026-11-26.md).
+- Confirmed rule violations (P1/P2) — **fixed 2026-11-26**:
+  - **V-1 (`SimpleTextFileLogger.Execute` and `processPendingMessages`)**: internal control flow through
+    `ThrowStandard` with immediate catching in its own `__CATCH` was removed; it was replaced by a direct transition
+    to the `FAILED` state.
+  - **V-2 (`LeafAutomationComponent.Initialize` and `BranchAutomationComponent.Initialize`)**:
+    `GeneralException.ConfigureDiagnostic` and `Configure(...)` were added on `StandardException`, `TimeoutException`,
+    `DataMemberNotSpecifiedException`, `ClassInitializationException`; the local checks and the timeout in `Initialize`
+    were moved to stack configuration without `__NEW`, `RegisterAutoDisposedObject` and `F_RaiseException`.
+  - **V-3 (`HowTo`)**: `DynamicMemoryManager.CleanupMemory()` was added to `BuildDiagnosticMessageExample` and
+    `IOModelsExample`, and `TOF_Core.System.Execute()` to 5 standalone examples (`ExceptionSnapshotExample`,
+    `JsonConfigurationExample`, `SingleCycleTestExample`, `MultiCycleTestExample`, `GroupedTestExample`).
+- Architectural failure-path optimizations (approved by the owner and **implemented 2026-11-26**):
+  - **R-1 (`FileSystem` + `Task.handleRunning`)**: native OS errors (`bError = TRUE`, `nErrId`) in `OnRunning` of all
+    15 `FileSystem` tasks were converted from `ThrowFileSystem` to `processingState := TASK_PROCESSING_STATE.ERROR`
+    with `stopReasonMessage` formatted via `TOF_Core.Exceptions.ERROR_CODE_PREFIX`, and logging
+    `TryLogDiagnosticMessage` was added to `Task.handleRunning` on the transition to `TASK_STOP_REASON.FAILURE`
+    (the invalid configuration checks `ThrowDataMemberNotSpecified` / `ThrowInvalidPath` and
+    `FileHandleResourceManager.executeAcquire` are still left on exceptions).
+  - **R-2 (`ExceptionManager.CopyToError` + `Workflow.LogStateChanges`)**: per-task caching of `ERROR` was added in
+    `ExceptionManager.CopyToError` for dynamic exceptions (eliminating repeated `ToError` formatting when an exception
+    is raised through the `Activity` -> `Workflow` / `CatchActivity` hierarchy) plus the
+    `IWorkflow.LogStateChanges : BOOL` property (default `TRUE`) to control `INFORMATION` logging of state
+    transitions.
+  - **R-5 (`QueuedLogger.MaxMessagesPerExecute`)**: the constant
+    `Parameters.QUEUED_LOGGER_MAX_MESSAGES_PER_EXECUTE : UINT := 16` and the
+    `QueuedLogger.MaxMessagesPerExecute : UINT` property were added to limit the number of messages drained per
+    `Execute()` cycle, and `QueuedLoggerAggregateTest` was updated.
 
 
 <a id="automation-runner-boundary-2026-11-29"></a>
 
-## 2026-11-29. Межа циклу AutomationRunner і поведінка у STOPPED
+## 2026-11-29. AutomationRunner cycle boundary and behavior in STOPPED
 
-Власник погодив у чаті такі рішення.
+The owner approved the following decisions in chat.
 
-- Один `AutomationRunner` володіє межею циклічної задачі й приймає масив її коренів. Звичайний
-  необроблений виняток із сервісу циклу або кореня припиняє обхід. Runner копіює `ERROR` до очищення,
-  очищає task-local payload і реєстр автозвільнення та передає первинний код із `__CATCH` нативному
-  raise. Перетворення коду самим runtime лишається платформною межею.
-- `ReadUnhandledException` на конкретному `AutomationRunner` копіює останній завершений знімок у
-  сховище викликача. Коди відмови форматування і виходу з cleanup доступні окремо. При відмові
-  форматування Runner зберігає первинний код і записує запасне повідомлення. Знімок не позичає
-  task-local об'єкт винятку. Цей метод не розширює `IAutomationRunner`.
-- Terminal OOM має пріоритет. Якщо latch уже зведено, Runner піднімає OOM поза recoverable handler
-  перед формуванням знімка та звичайним очищенням. Поточну синхронізацію latch зберігати до
-  кваліфікації незмінювального синхронізованого читання на фактичних цілях.
-- `SystemDataWaitTime` показує час до порога `SystemDataWaitDiagnosticDelay` (30 с за замовчуванням)
-  і зберігає останній відлік після готовності. Очікування готовності лишається необмеженим. На порозі
-  дозволено одну спробу попередження.
-- У `STOPPED` джерелом команд для `AnalogOutput` та `DigitalOutput` лишається застосунок. Окрема
-  команда зупинки потребує вимог конкретного обладнання, зокрема до значення при відмові конвертера та
-  до моменту відновлення команди після `Reset`.
+- One `AutomationRunner` owns the cyclic task boundary and receives the array of its roots. A regular
+  unhandled exception from a cycle service or a root stops the traversal. The Runner copies `ERROR` before cleanup,
+  clears the task-local payload and the auto-release registry, and passes the primary code from `__CATCH` to the
+  native raise. Code transformation by the runtime itself remains a platform boundary.
+- `ReadUnhandledException` on a concrete `AutomationRunner` copies the last completed snapshot into
+  the caller's storage. Formatting and cleanup-exit failure codes are available separately. On a formatting
+  failure the Runner keeps the primary code and records a fallback message. The snapshot does not borrow
+  the task-local exception object. This method does not extend `IAutomationRunner`.
+- Terminal OOM has priority. If the latch is already set, the Runner raises OOM outside the recoverable handler
+  before forming the snapshot and performing the normal cleanup. Keep the current latch synchronization until
+  non-variable synchronized reading is qualified on real targets.
+- `SystemDataWaitTime` shows the time until the `SystemDataWaitDiagnosticDelay` threshold (30 s by default)
+  and keeps the last count after readiness. Waiting for readiness remains unbounded. At the threshold,
+  one warning attempt is allowed.
+- In `STOPPED`, the command source for `AnalogOutput` and `DigitalOutput` remains the application. A separate
+  stop command requires the requirements of the specific equipment, in particular for the value on converter failure
+  and for the moment the command is restored after `Reset`.
 
-Реалізовано межу Runner та уточнено DocGen часу очікування. Фактичні результати XAE записуються
-окремо. [Перевірки](../../Audit/VALIDATION.md#automation-runner-boundary-2026-11-29).
-
+The Runner boundary is implemented and the DocGen of the wait time is refined. The actual XAE results are recorded
+separately. [Checks](../../Audit/VALIDATION.md#automation-runner-boundary-2026-11-29).

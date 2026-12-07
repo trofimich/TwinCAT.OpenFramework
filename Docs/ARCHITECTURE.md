@@ -1,40 +1,99 @@
-# Карта архітектури
+# Architecture map
 
-Оновлено **2026-11-19** (редакція `1.0.12.0`, TwinCAT 3.1 Build 4026). Це оглядова карта погоджених меж між підсистемами; деталі контрактів живуть біля декларацій у коді.
+Updated **2026-12-07** (release `1.0.13.0`, TwinCAT 3.1 Build 4026). This is an overview map of the agreed
+boundaries between subsystems; detailed contracts live beside the declarations in the code.
 
-- **Solution**: `Sources/TwinCAT.OpenFramework.sln`. ST зберігається у XML/CDATA (UTF-8 з BOM і CRLF); існуючі object IDs та `[TwinCAT Open Framework ...]` placeholders у `.plcproj` зберігаються.
-- **`Core` (`TOF_Core`)**: `Object`/`IObject` (`Equals`/`GetHashCode` через identity та адресу), `GENERIC_VALUE` (25 категорій `GENERIC_TYPE_CLASS`, borrowing/cloning/adoption), `DynamicMemoryManager` (per-task реєстр, terminal OOM latch + `HasAllocationFailed`), `ExceptionManager` (per-task payload), `TOF_Core.Exceptions` (zero-allocation фасад), `ERROR` та `ERROR_MESSAGE` (`WSTRING(Parameters.ERROR_MESSAGE_WIDE_CHAR_SIZE)` = 500), `System` (per-task readiness/time/cycle count), `LogManager` (task-local `CurrentTaskLogger`/`ExecuteCurrentTaskLogger`), `EventLoggerMessage`, `IConfigurationSerializable` / `IConfigurationReader` / `IConfigurationWriter` / `IConfigurationDeserializationContext`, базові interfaces `Actions`/`Events`.
+- **Solution**: `Sources/TwinCAT.OpenFramework.sln`. ST is stored in XML/CDATA (UTF-8 with BOM and CRLF); existing
+  object IDs and `[TwinCAT Open Framework ...]` placeholders in `.plcproj` are preserved.
+- **`Core` (`TOF_Core`)**: `Object`/`IObject` (`Equals`/`GetHashCode` by identity and address), `GENERIC_VALUE`
+  (25 `GENERIC_TYPE_CLASS` categories, borrowing/cloning/adoption), `DynamicMemoryManager` (per-task registry,
+  terminal OOM latch + `HasAllocationFailed`), `ExceptionManager` (per-task payload), `TOF_Core.Exceptions`
+  (zero-allocation facade), `ERROR` and `ERROR_MESSAGE` (`WSTRING(Parameters.ERROR_MESSAGE_WIDE_CHAR_SIZE)` = 500),
+  `System` (per-task readiness/time/cycle count), `LogManager` (task-local
+  `CurrentTaskLogger`/`ExecuteCurrentTaskLogger`), `EventLoggerMessage`,
+  `IConfigurationSerializable` / `IConfigurationReader` / `IConfigurationWriter` /
+  `IConfigurationDeserializationContext`, base `Actions`/`Events` interfaces.
 - **`Comparison` (`TOF_Comparison`) & `Collections` (`TOF_Collections`)**:
-  - `Comparison` забезпечує стратегії порівняння та рівності для `GENERIC_VALUE`; `GENERIC_VALUE.CompareTo` реалізує NaN-first, точне змішане integer/real порівняння і порівняння повних рядків.
-  - `Collections` (`List`, `ByteList`, `Dictionary`, `UniqueDataSet`, `Queue`, `Stack`) використовують `no_assign` (заборона побітового копіювання), хеш-бекенд у `Dictionary`/`UniqueDataSet`, перевірку `HasAllocationFailed` у Try-методах, optional default `CompareTo` у `List.Sort` та курсори `IEnumerable.CreateEnumerator` із явним звільненням.
+  - `Comparison` provides comparison and equality strategies for `GENERIC_VALUE`; `GENERIC_VALUE.CompareTo`
+    implements NaN-first ordering, exact mixed integer/real comparison and full string comparison.
+  - `Collections` (`List`, `ByteList`, `Dictionary`, `UniqueDataSet`, `Queue`, `Stack`) use `no_assign` (bitwise copy
+    forbidden), a hash backend in `Dictionary`/`UniqueDataSet`, `HasAllocationFailed` checks in Try methods, an
+    optional default `CompareTo` in `List.Sort`, and `IEnumerable.CreateEnumerator` cursors with explicit release.
 - **`Automation` (`TOF_Automation`)**: `MAIN → AutomationRunner → AutomationController<N> / CompositeAutomationComponent<N> / LeafAutomationComponent`.
-  - `AutomationRunner` приймає масив коренів у `FB_init`, має стани `INITIALIZING`, `RUNNING`, `INVALID`, працює без вкладеності в одній задачі, на кожному `Execute()` обслуговує `System.Execute()`, `LogManager.ExecuteCurrentTaskLogger()`, `DynamicMemoryManager.RaiseIfAllocationFailed()` та task cleanup.
-  - Фіксоване дерево перевіряється перед initialization hooks (обов'язковий constructor-bound `Parent`, ненульові та унікальні слоти `Children`).
-  - Cycle-service hooks контролера (`OnCycleStart` / `OnCycleEnd` для `IAutomationControllerPlugin` / `HmiAutomationComponentElement`) обслуговуються в `WORKING` та `STOPPED` навіть за `Enabled = FALSE`; технологічні I/O і робочі фази вимагають `Enabled = TRUE`.
-  - Перехід стану під час фази виходів зупиняє подальший обхід виходів гілки; під час входу при `Enabled = TRUE` обхід продовжується.
-  - `Reset` (працює лише в `Enabled` і `STOPPED`) та `OnRecover` не консультуються з `ExceptionHandlingPolicy` для власних hooks — їхня відмова завжди записує `CRITICAL` помилку та переводить/залишає компонент у `STOPPED`. Для помилок дітей у `Branch.Reset`/`doWork` діє `IChildCriticalErrorHandlingPolicy` (`Ignore`/`SetErrorAndContinue` продовжують обхід решти дітей); `Branch.doWork` не викликає `OnRecover`, доки активна критична помилка увімкненої дитини під `SET_ERROR_AND_CONTINUE`.
-  - `OnAfterChildrenInitializing` викликається через `AND_THEN` лише після готовності всіх дітей; `InitializationTimeout` одразу замінює `T#0S` у сеттері та розширюється в гілці до максимуму серед дітей; `Stop` переводить `WORKING → STOPPED` незалежно від `Enabled`, а `Enable` не виконує автоматичний `Reset`.
-  - Поточний звіт: [automation-audit-2026-11-18.md](../Audit/Reports/automation-audit-2026-11-18.md).
+  - `AutomationRunner` takes the root array in `FB_init`, has `INITIALIZING`, `RUNNING`, `INVALID` states, runs
+    without nesting in one task, and on every `Execute()` services `System.Execute()`,
+    `LogManager.ExecuteCurrentTaskLogger()`, `DynamicMemoryManager.RaiseIfAllocationFailed()` and task cleanup.
+  - The fixed tree is validated before initialization hooks (mandatory constructor-bound `Parent`, non-zero and
+    unique `Children` slots).
+  - Controller cycle-service hooks (`OnCycleStart` / `OnCycleEnd` for `IAutomationControllerPlugin` /
+    `HmiAutomationComponentElement`) are serviced in `WORKING` and `STOPPED` even with `Enabled = FALSE`;
+    technology I/O and work phases require `Enabled = TRUE`.
+  - A state transition during the outputs phase stops further traversal of the branch outputs; during the input
+    phase with `Enabled = TRUE` traversal continues.
+  - `Reset` (works only in `Enabled` and `STOPPED`) and `OnRecover` do not consult `ExceptionHandlingPolicy` for
+    their own hooks — their failure always records a `CRITICAL` error and moves/keeps the component in `STOPPED`.
+    For child errors in `Branch.Reset`/`doWork`, `IChildCriticalErrorHandlingPolicy` applies
+    (`Ignore`/`SetErrorAndContinue` continue traversing the remaining children); `Branch.doWork` does not call
+    `OnRecover` while an enabled child has an active critical error under `SET_ERROR_AND_CONTINUE`.
+  - `OnAfterChildrenInitializing` is called through `AND_THEN` only after all children are ready;
+    `InitializationTimeout` immediately replaces `T#0S` in the setter and is extended in a branch to the maximum
+    among children; `Stop` moves `WORKING → STOPPED` regardless of `Enabled`, and `Enable` does not run an automatic
+    `Reset`.
+  - Current report: [automation-audit-2026-11-18.md](../Audit/Reports/automation-audit-2026-11-18.md).
 - **`IO.Models` (`TOF_IOModels`) & `Devices.IO` (`TOF_Devices_IO`)**:
-  - `IO.Models` — пасивні mapping-структури терміналів EtherCAT (`EL*`/`EP*` + `_EX`), звірені з Beckhoff ESI; один owner-task, без вбудованих locks або перевірок лінків ([io-models-terminal-recheck-2026-11-06.md](../Audit/Reports/io-models-terminal-recheck-2026-11-06.md), [Guides/IOModels.md](../Guides/IOModels.md)).
-  - `Devices.IO` — пристрої `DigitalInput`/`DigitalOutput`/`AnalogInput`/`AnalogOutput` і конвертери `Direct`/`StaticRange`/`DynamicRange`. Повторний аудит від 2026-11-19 зафіксував `DIO19-01..06` ([devices-io-audit-2026-11-19.md](../Audit/Reports/devices-io-audit-2026-11-19.md)).
+  - `IO.Models` — passive mapping structures for EtherCAT terminals (`EL*`/`EP*` + `_EX`), verified against
+    Beckhoff ESI; a single owner task, no built-in locks or link checks
+    ([io-models-terminal-recheck-2026-11-06.md](../Audit/Reports/io-models-terminal-recheck-2026-11-06.md),
+    [Guides/IOModels.md](../Guides/IOModels.md)).
+  - `Devices.IO` — `DigitalInput`/`DigitalOutput`/`AnalogInput`/`AnalogOutput` devices and
+    `Direct`/`StaticRange`/`DynamicRange` converters. The re-audit of 2026-11-19 recorded `DIO19-01..06`
+    ([devices-io-audit-2026-11-19.md](../Audit/Reports/devices-io-audit-2026-11-19.md)).
 - **`Tasks` (`TOF_Tasks`), `Timers` (`TOF_Timers`), `FileSystem` (`TOF_FileSystem`), `Loggers` (`TOF_Loggers`)**:
-  - Кооперативна машина станів `Task` із фазами `PROCESSING` та `STOPPING`. Початкова причина зберігається при вході в зупинку. `TaskQueue` просуває поточну дитину. [Міграція API](../Guides/TaskLifecycleMigration.md)
-  - `Timers` розширює `Task` для часових інтервалів (`Timer`).
-  - `FileSystem` виконує файлові й каталожні задачі асинхронно. `FileContentManager` володіє open, дренуванням файлової черги та close. Перед online change власник завершує ці операції ([Guides/FileSystemOnlineChange.md](../Guides/FileSystemOnlineChange.md)).
-  - `Loggers` реалізує `SimpleTextFileLogger` (кільцевий буфер без динамічної пам'яті, незалежні `AdsLogger` для внутрішніх задач), `EventLogger` (на базі `Core.EventLoggerMessage`) та `QueuedLogger` (безпечний міст для shared backend з однією owner-task).
+  - Cooperative `Task` state machine with `PROCESSING` and `STOPPING` phases. The initial cause is retained when
+    entering stop. `TaskQueue` advances the current child.
+    [API migration](../Guides/TaskLifecycleMigration.md)
+  - `Timers` extends `Task` for time intervals (`Timer`).
+  - `FileSystem` executes file and directory tasks asynchronously. `FileContentManager` owns open, draining the
+    file queue and close. Before an online change the owner completes these operations
+    ([Guides/FileSystemOnlineChange.md](../Guides/FileSystemOnlineChange.md)).
+  - `Loggers` implements `SimpleTextFileLogger` (ring buffer without dynamic memory, independent `AdsLogger` for
+    internal tasks), `EventLogger` (based on `Core.EventLoggerMessage`) and `QueuedLogger` (a safe bridge to a
+    shared backend with a single owner task).
 - **`JSON` (`TOF_JSON`) & `Workflow` (`TOF_Workflow`)**:
-  - `JSON`: `AutomaticJsonSerializer` (`ANY`/`VAR_INFO`) та `JsonConfigurationReader` / `JsonConfigurationWriter` (потокове читання/запис `IConfigurationSerializable`). Обидва та `EventLoggerMessage` вимагають одного owner-task на екземпляр без реентрантності ([Guides/JsonAndEventLoggerOwnership.md](../Guides/JsonAndEventLoggerOwnership.md)).
-  - `Workflow` виконує сценарії з активностей, умов і областей змінних активностей і Workflow (`IWorkflowLifecycle.TryGetVariable`, `IOwnedVariableScope`, `IExternalVariableBinder`). Прикладний власник складає статичний або динамічний граф у ST, а `WorkflowLoader` відновлює граф із конфігурації через `IConfigurationSerializable`. Встановлений корінь позначає готовність у всіх трьох випадках. [Рішення Workflow](Decisions/Workflow.md#external-workflow-construction)
-  - `ILoopActivity` визначає межу найближчого циклу для Break і Continue. `IExclusiveCompositeActivity`
-    передає успішний перехід від активної дитини перед вибором наступної. Parallel утворює межу передавання.
-  - `Workflows` надає операції складання зі ST, прив’язки задач і компараторів для рецептів та доступ до таблиці переходів. `WorkflowConfiguration`
-    читає й записує спільні поля вузлів, вкладені конфігурації та прив’язки, а також тлумачить IEC-типи
-    й оператори збереженого сценарію. [Рішення про поділ API](Decisions/Workflow.md#workflow-program-api-2026-12-04)
+  - `JSON`: `AutomaticJsonSerializer` (`ANY`/`VAR_INFO`) and `JsonConfigurationReader` / `JsonConfigurationWriter`
+    (streaming read/write of `IConfigurationSerializable`). Both of them and `EventLoggerMessage` require one owner
+    task per instance, without reentrancy ([Guides/JsonAndEventLoggerOwnership.md](../Guides/JsonAndEventLoggerOwnership.md)).
+  - `Workflow` executes scenarios of activities, conditions, and variable scopes of activities and of the Workflow
+    (`IWorkflowLifecycle.TryGetVariable`, `IOwnedVariableScope`, `IExternalVariableBinder`). The application owner
+    assembles a static or dynamic graph in ST, and `WorkflowLoader` restores the graph from configuration through
+    `IConfigurationSerializable`. A set root marks readiness in all three cases.
+    [Workflow decisions](Decisions/Workflow.md#external-workflow-construction)
+  - `ILoopActivity` defines the nearest cycle boundary (`While`, `For`) for Break and Continue.
+    `IExclusiveCompositeActivity` passes the successful transition from the active child before selecting the next
+    one. Parallel forms a transfer boundary.
+  - `IReadAdsVariableActivity` / `IWriteAdsVariableActivity` transfer a single scalar or one-dimensional array of a
+    work variable over ADS by symbol path or index pair. Full payload — up to 4096 bytes, both ends share the same
+    byte representation, and one task remains the owner.
+    [Decision](Decisions/Workflow.md#workflow-ads-variable-activities-2026-12-05) ·
+    [Arrays](Decisions/Workflow.md#workflow-ads-array-activities-2026-12-05)
+  - `IActivity.ExecutionTimeout` limits the active execution of each run; the remaining budget is retained across
+    Suspend, and expiry follows the regular failure path.
+    [Decision](Decisions/Workflow.md#workflow-execution-timeout-2026-12-05)
+  - `Workflows` provides assembly operations from ST, task and comparator bindings for recipes, and access to the
+    transition table. `WorkflowConfiguration` reads and writes shared node fields, nested configurations and
+    bindings, and interprets the IEC types and operators of the stored scenario.
+    [API split decision](Decisions/Workflow.md#workflow-program-api-2026-12-04)
 - **`Testing` (`TOF_Testing`), `Tests`, `Samples`, `HowTo`**:
-  - `Testing`: один FB на тест (`SingleCycleTest`/`MultiCycleTest` із `TEST_CYCLE_RESULT` `BUSY`/`DONE`), абстрактні `TestGroup<N>`/`TestRunner<N>` із фіксованими `Children` і `GetPath()`, 26 типізованих assertion-контекстів + generic `AssertionContext`, `AdsReporter` і `JUnitXmlReporter` ([Testing README](../Sources/TwinCAT.OpenFramework.Testing/README.md)).
-  - `Tests`: регресійні набори `TwinCAT.OpenFramework.Testing` і окремий `TestRunnerContractTest` для перевірки самого фреймворку.
-  - `Samples`: цілісні прикладні демонстрації (`Intersection`, `Workflow`).
-  - `HowTo`: короткі автономні навчальні приклади без тестових фреймворків у самих прикладах (`IO/IOModelsExample`, `Testing/*`).
+  - `Testing`: one FB per test (`SingleCycleTest`/`MultiCycleTest` with `TEST_CYCLE_RESULT` `BUSY`/`DONE`),
+    abstract `TestGroup<N>`/`TestRunner<N>` with fixed `Children` and `GetPath()`, 26 typed assertion contexts +
+    generic `AssertionContext`, `AdsReporter` and `JUnitXmlReporter`
+    ([Testing README](../Sources/TwinCAT.OpenFramework.Testing/README.md)).
+  - `Tests`: regression suites of `TwinCAT.OpenFramework.Testing` and a separate `TestRunnerContractTest` that
+    verifies the framework itself.
+  - `Samples`: complete application demonstrations (`Intersection`, `Workflow`).
+  - `HowTo`: short self-contained learning examples without test frameworks inside the examples themselves
+    (`IO/IOModelsExample`, `Testing/*`).
 
-Чинні детальні рішення: [Core](Decisions/Core.md), [Tasks/FileSystem](Decisions/Tasks.md), [Exceptions](Decisions/Exceptions.md). Відкриті питання та межі: [findings.md](../BACKLOG.md), матриця перевірок: [validation.md](../Audit/VALIDATION.md).
+Current detailed decisions: [Core](Decisions/Core.md), [Tasks/FileSystem](Decisions/Tasks.md),
+[Exceptions](Decisions/Exceptions.md). Open questions and boundaries: [findings.md](../BACKLOG.md), verification
+matrix: [validation.md](../Audit/VALIDATION.md).

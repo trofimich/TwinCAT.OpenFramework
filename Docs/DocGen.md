@@ -1,27 +1,25 @@
-# Коментарі DocGen — 2026-10-06
+# DocGen comments — 2026-10-06
 
-## Рішення та межі
+## Decision and scope
 
-За дорученням власника старі та додані під час аудиту документаційні коментарі
-в деклараціях Sources переведено на XML-формат TwinCAT Documentation Generation
-(TcDocGen, TE1030). Це зміна документації, а не нове погодження контрактів.
-Зміст пояснень і передумов збережено; відсутні описи не дописувалися автоматично.
+On the owner's instruction, the old documentation comments in the Sources declarations and those added during the audit
+were converted to the TwinCAT Documentation Generation XML format (TcDocGen, TE1030). This is a documentation change,
+not a new contract approval. The meaning of the explanations and preconditions was preserved; missing descriptions were
+not written automatically.
 
-Охоплено `.TcPOU`, `.TcIO`, `.TcDUT`, `.TcGVL`, включно з вкладеними деклараціями
-методів і властивостей. Коментарі алгоритмів усередині реалізацій та закоментований
-код залишаються звичайними ST-коментарями: вони не є API-документацією.
-Історичні матеріали аудиту не переписувалися під нову ліцензію.
+Covered `.TcPOU`, `.TcIO`, `.TcDUT`, `.TcGVL`, including nested method and property declarations. Algorithm comments
+inside implementations and commented-out code remain ordinary ST comments: they are not API documentation.
+Historical audit materials were not rewritten for the new license.
 
-Джерело актуальної ліцензії — кореневий `LICENSE.txt`: MIT.
-Наявні SPDX notices з LGPL-3.0-only замінено на MIT; авторство й роки збережено.
-Файлам без наявного notice автоматично не приписувалося авторство.
+The source of the current license is the root `LICENSE.txt`: MIT.
+Existing LGPL-3.0-only SPDX notices were replaced with MIT; authorship and years were preserved.
+Files without an existing notice were not automatically assigned authorship.
 
-## Формат DocGen для бібліотечного API
+## DocGen format for the library API
 
-Документацію розташовуємо в Declaration перед декларацією об'єкта й attributes.
-Для одного об'єкта використовуємо один summary; деталізацію контракту пишемо
-в description. Для методу чи властивості опис розміщуємо біля їхньої декларації,
-а не в загальному заголовку FB.
+Place documentation in the Declaration before the object declaration and attributes.
+Use one summary per object; write contract details in the description. For a method or property, place the description
+beside its declaration, not in the general FB header.
 
 ```structuredtext
 (*
@@ -43,82 +41,79 @@ VAR_INPUT
 END_VAR
 ```
 
-Ліцензійний блок — звичайний коментар; не додаємо його до summary API.
-DocGen-коментарі починаються з `(*!` або `//!`. Не змішуємо Markdown/rST
-з XML-розміткою DocGen. У тексті XML екрануємо `&`, `<`, `>`.
-За потреби розділів використовуємо підтримувану DocGen розмітку,
-наприклад `<h2>`, а не Markdown-заголовки.
-Мову наявних описів під час цієї міграції не змінювали.
+The license block is an ordinary comment; do not add it to the API summary.
+DocGen comments start with `(*!` or `//!`. Do not mix Markdown/rST with DocGen XML markup. In XML text escape
+`&`, `<`, `>`. When sections are needed, use markup supported by DocGen, for example `<h2>`, not Markdown headings.
+The language of the existing descriptions was not changed during this migration.
 
-Підстава формату — документація Beckhoff:
-[правила коментарів](https://infosys.beckhoff.com/content/1033/te1030_tc3_documentation_generation/10365497611.html),
-[опис параметрів](https://infosys.beckhoff.com/content/1033/te1030_tc3_documentation_generation/10806225291.html).
+The format is based on Beckhoff documentation:
+[comment rules](https://infosys.beckhoff.com/content/1033/te1030_tc3_documentation_generation/10365497611.html),
+[parameter description](https://infosys.beckhoff.com/content/1033/te1030_tc3_documentation_generation/10806225291.html).
 
-## Статус
+## Status
 
-Формат і MIT погоджені власником. Генерацію документації та вигляд результату
-в його конфігурації ще перевіряє власник. Кількісний migration report і резервні
-копії docgen-before видалені під час погодженого прибирання 2026-10-16.
+The format and MIT were approved by the owner. Generation of documentation and the appearance of the result in his
+configuration are still to be verified by the owner. The quantitative migration report and the docgen-before backups
+were removed during the agreed cleanup on 2026-10-16.
 
-## Розширена розмітка — 2026-11-25
+## Extended markup — 2026-11-25
 
-1. У Testing упорядкувати опис TestRunner, оформити повторний прогін списком і додати переходи
-   до потрібних членів. У JUnitXmlReporter виділити час життя буфера й дати посилання на приклад.
-2. У Core додати до IReadOnlyException.ToError короткий виклик із наявного HowTo.
-   У GENERIC_VALUE показати критерій вибору між Release і Reset у таблиці.
-3. Переглянути зміни декларацій і записати, що звірити у TwinCAT XAE.
+1. In Testing, tidy the TestRunner description, format the re-run as a list and add links to the relevant members.
+   In JUnitXmlReporter, highlight the buffer lifetime and link to an example.
+2. In Core, add a short call from the existing HowTo to IReadOnlyException.ToError.
+   In GENERIC_VALUE, show the criterion for choosing between Release and Reset in a table.
+3. Review the declaration changes and record what to verify in TwinCAT XAE.
 
-Джерела синтаксису для цього кроку — [розмітка Beckhoff](https://infosys.beckhoff.com/content/1033/te1030_tc3_documentation_generation/10365497611.html)
-та [перехресні посилання](https://infosys.beckhoff.com/content/1033/te1030_tc3_documentation_generation/10806191371.html).
+Syntax sources for this step — [Beckhoff markup](https://infosys.beckhoff.com/content/1033/te1030_tc3_documentation_generation/10365497611.html)
+and [cross references](https://infosys.beckhoff.com/content/1033/te1030_tc3_documentation_generation/10806191371.html).
 
-Зміни внесено у чотири PLC-файли. Перегляд diff підтвердив, що правки стосуються лише
-коментарів біля декларацій. Виклик ToError звірено з ExceptionSnapshotExample,
-а ціль посилання з JUnitXmlReporter — з версією прикладу в origin/main.
+The changes were made in four PLC files. A diff review confirmed that the edits touch only comments beside declarations.
+The ToError call was checked against ExceptionSnapshotExample, and the link target from JUnitXmlReporter — against the
+example version in origin/main.
 
-Перевірка відображення в TwinCAT XAE залишається за власником. У Generate Documentation Preview
-перевірити нумерацію кроків Reset і переходи до Execute та IsFinished, блок інформації
-і перехід до прикладу з JUnitXmlReporter, блок коду ToError і перехід до ERROR,
-а також заголовки та таблицю GENERIC_VALUE. Генерацію DocGen не запускали.
+Verification of the display in TwinCAT XAE remains with the owner. In Generate Documentation Preview, check the
+numbering of the Reset steps and the links to Execute and IsFinished, the information block and the link to the example
+from JUnitXmlReporter, the ToError code block and the link to ERROR, as well as the GENERIC_VALUE headings and table.
+DocGen generation was not run.
 
-### Володіння пам’яттю та життєвий цикл винятків
+### Memory ownership and exception lifetime
 
-- У Memory та DynamicMemoryManager описано вибір способу звільнення залежно від власника та виду
-  пам’яті, стан адреси після TryRelease і порядок викликів на межі PLC-задачі.
-- У ExceptionManager.GetLastException розмежовано час життя зареєстрованого винятку та спільної
-  нативної обгортки. Для Clone описано реєстрацію до копіювання, а для GeneralException
-  й AggregateException — правила роботи зі спільними внутрішніми причинами.
-- У GenericValueFactory описано запозичення, прийняття у власність і клонування.
-  В IEnumerable.CreateEnumerator, List.ContainsGeneric та Dictionary.SetGeneric виділено, хто
-  звільняє курсор, аргумент пошуку й дані після успішного прийняття у власність.
+- In Memory and DynamicMemoryManager, the choice of release method depending on the owner and the kind of memory, the
+  address state after TryRelease and the order of calls at the PLC task boundary are described.
+- In ExceptionManager.GetLastException, the lifetime of the registered exception is distinguished from that of the
+  shared native wrapper. For Clone, registration before copying is described, and for GeneralException and
+  AggregateException — the rules for working with shared inner causes.
+- In GenericValueFactory, borrowing, adoption and cloning are described.
+  In IEnumerable.CreateEnumerator, List.ContainsGeneric and Dictionary.SetGeneric it is stated who releases the cursor,
+  the search argument and the data after successful adoption.
 
-Для перегляду в XAE відкрийте Memory, DynamicMemoryManager, GetLastException, Exception.Clone
-і GenericValueFactory. Перевірте таблиці, примітки, порядок кроків і блок прикладу на межі задачі.
-Огляд diff охопив лише ці зміни DocGen. Генерацію не запускали.
+To review in XAE, open Memory, DynamicMemoryManager, GetLastException, Exception.Clone and GenericValueFactory. Check the
+tables, notes, step order and the example block at the task boundary. The diff review covered only these DocGen changes.
+Generation was not run.
 
-### Циклічне виконання в Tasks, Workflow та Automation
+### Cyclic execution in Tasks, Workflow and Automation
 
-- Tasks. В ITask описано цикл від Start до Reset, у Task — контракт одного кроку OnRunning, типізований
-  результат OnStopping і дві причини завершення, в TaskQueue — окреме володіння чергою та дочірніми задачами.
-- Workflow. Виділено передачу володіння під час RegisterChild, різницю між DisposeDynamicChildren
-  та циклічним очищенням, вибір вбудованої або зовнішньої задачі та умови безпечного повторного
-  використання ресурсу після TryCatchActivity. У InvokeTaskActivity розведено результат
-  EXTERNAL_CANCEL під час нормального виконання та під час зупинки згідно з OnRunning і OnStopping.
-- Automation. В IAutomationComponent зіставлено Enable, Disable, Stop і Reset. В AutomationRunner.Execute
-  описано очищення на межі поточної PLC-задачі, а в AutomationController — наслідки зміни стану
-  посеред обробки виходів.
+- Tasks. In ITask the cycle from Start to Reset is described; in Task — the contract of one OnRunning step, the typed
+  OnStopping result and the two completion reasons; in TaskQueue — separate ownership of the queue and child tasks.
+- Workflow. The transfer of ownership during RegisterChild, the difference between DisposeDynamicChildren and cyclic
+  cleanup, the choice of an embedded or external task and the conditions for safe reuse of a resource after
+  TryCatchActivity are highlighted. In InvokeTaskActivity the EXTERNAL_CANCEL result during normal execution and during
+  stop is separated according to OnRunning and OnStopping.
+- Automation. In IAutomationComponent, Enable, Disable, Stop and Reset are compared. In AutomationRunner.Execute,
+  cleanup at the boundary of the current PLC task is described, and in AutomationController — the consequences of a
+  state change in the middle of output processing.
 
-Звірено декларації, відповідні реалізації й diff. У Generate Documentation Preview переглянути
-список ITask, таблиці InvokeTaskActivity та IAutomationComponent і примітки до очищення та відновлення.
-Генерацію DocGen не запускали.
+The declarations, the corresponding implementations and the diff were checked. In Generate Documentation Preview,
+review the ITask list, the InvokeTaskActivity and IAutomationComponent tables and the notes on cleanup and recovery.
+DocGen generation was not run.
 
-## Область застосування DocGen — 2026-11-25
+## DocGen scope — 2026-11-25
 
-Власник погодив звузити вимогу в AGENTS.md до публічного API бібліотек і захищених
-членів, доступних нащадкам. Для простої декларації достатньо summary. Деталізацію
-в description, описи параметрів і багатшу розмітку додаємо за потреби контракту.
+The owner approved narrowing the requirement in AGENTS.md to the public API of libraries and protected members
+available to descendants. A summary is enough for a simple declaration. Description details, parameter descriptions and
+richer markup are added as the contract requires.
 
-У 632 файлах PLC-рішення 3327 блоків документації приватних і внутрішніх декларацій,
-змінних реалізації, тестів та прикладів переведено у звичайні коментарі ST. Описи
-залишено біля декларацій. Переглянуто diff і приклади робіт із параметрами,
-локальними змінними, тестовими переліками та програмами HowTo. Компіляцію й
-перегляд у TwinCAT XAE не запускали.
+In 632 files of the PLC solution, 3327 documentation blocks of private and internal declarations, implementation
+variables, tests and examples were converted to ordinary ST comments. Descriptions were kept beside the declarations.
+The diff and the sample works with parameters, local variables, test enumerations and HowTo programs were reviewed.
+Compilation and review in TwinCAT XAE were not run.

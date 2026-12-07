@@ -1,119 +1,148 @@
-# Tasks і FileSystem: чинні рішення
+# Tasks and FileSystem: current decisions
 
 <a id="task-queue-fixed-capacity-2026-12-03"></a>
 
-## 2026-12-03. Фіксована місткість TaskQueue
+## 2026-12-03. Fixed TaskQueue capacity
 
-Після огляду власник доручив реалізувати доцільні зміни. Місткість задає нащадок через
-`EXTENDS TaskQueue<N>`. Додатне `N` резервує слоти всередині екземпляра й включає поточну задачу.
-`N = 0` обирає динамічне сховище й зберігає поведінку `StandardTaskQueue` та `FileContentManager`.
-Властивість `Dynamic` відображає режим сховища, як у колекціях. Повна статична черга користується
-чинною відмовою `List` через `StaticCollectionFullException`.
+After the review, the owner instructed to implement the worthwhile changes. Capacity is set by a descendant through
+`EXTENDS TaskQueue<N>`. A positive `N` reserves slots inside the instance and includes the current task.
+`N = 0` selects dynamic storage and preserves the behavior of `StandardTaskQueue` and `FileContentManager`.
+The `Dynamic` property reflects the storage mode, as in the collections. A full static queue uses
+the existing `List` failure through `StaticCollectionFullException`.
 
-Захищений `EnqueueTask` зберігає контроль нащадків над допуском, зокрема прив'язування файлового
-ресурсу. `ClearWaitingTasks` зберігає поточний запис протягом `STOPPING`; реалізацію методу звірено
-й збережено. Статичні слоти повторно використовують `List` без окремого механізму зберігання.
-Збірка і прогін на Build 4026 мають статус **UNKNOWN**. [Перевірки](../../Audit/VALIDATION.md#task-queue-fixed-capacity-2026-12-03)
+The protected `EnqueueTask` keeps descendant control over admission, in particular binding of a file
+resource. `ClearWaitingTasks` keeps the current entry during `STOPPING`; the implementation of the method was verified
+and preserved. Static slots reuse `List` without a separate storage mechanism.
+The build and run on Build 4026 have status **UNKNOWN**. [Checks](../../Audit/VALIDATION.md#task-queue-fixed-capacity-2026-12-03)
 
 <a id="task-lifecycle-direction"></a>
 
-## 2026-11-30. Напрям наступного перегляду API Task
+## 2026-11-30. Direction of the next Task API review
 
-Власник погодив спростити загальний контракт до циклічної роботи й керованої зупинки. Отримання та звільнення дескриптора переходять до FileContentManager. Первинна причина фіксується при вході в STOPPING, пізній Cancel повертає FALSE. Мета — щоб автор звичайної задачі міг реалізувати її, розуміючи лише роботу та її завершення. Для нинішніх споживачів ресурсних підстанів це несумісна зміна. Варіант окремого універсального ResourceTask відкладено до появи незалежного споживача з такими самими правилами відмови й володіння.
+The owner approved simplifying the general contract to cyclic work and a controlled stop. Acquiring and releasing
+the handle move to FileContentManager. The primary cause is recorded on entry to STOPPING; a late Cancel returns
+FALSE. The goal is that the author of an ordinary task can implement it by understanding only the work and its
+completion. For current consumers of resource sub-states this is a breaking change. The option of a separate
+universal ResourceTask is deferred until an independent consumer with the same failure and ownership rules appears.
 
-Власник також погодив типізований результат OnStopping із трьома станами: зупинка триває, завершена або завершена з помилкою. Останній результат публікує FAILURE із власною діагностикою і зберігає первинну причину та її повідомлення. Такий контракт дозволяє завершити одноразову спробу закриття з невизначеним фізичним результатом. Деталі міграції наведено у [плані](../../Audit/PLAN.md#task-lifecycle-simplification). Міграцію реалізовано у вихідному коді. Збірка й виконання на Build 4026 мають статус **UNKNOWN**. [Інструкція для споживачів](../../Guides/TaskLifecycleMigration.md)
+The owner also approved a typed OnStopping result with three states: stop in progress, completed, or completed with an
+error. The last result publishes FAILURE with its own diagnostics and retains the primary cause and its message. This
+contract allows a one-shot close attempt with an unknown physical outcome to be completed. Migration details are in
+the [plan](../../Audit/PLAN.md#task-lifecycle-simplification). The migration is implemented in the source code. The
+build and execution on Build 4026 have status **UNKNOWN**. [Consumer guide](../../Guides/TaskLifecycleMigration.md)
 
-## 2026-12-03. Числове кодування підстанів Task
+## 2026-12-03. Numeric encoding of Task sub-states
 
-Власник погодив у чаті `PROCESSING = 0` і `STOPPING = 1`, щоб дві робочі фази мали послідовні значення від нуля.
-Попередній варіант зберігав `1` і `3` для сумісності з ADS. Нове кодування потребує оновлення числових зіставлень
-ADS-клієнтів разом із бібліотеками. Реалізовано у вихідному коді. Збірка, тести й покази ADS на цілі мають статус
-**UNKNOWN**. [Інструкція для споживачів](../../Guides/TaskLifecycleMigration.md#update-ads-and-online-change-clients)
+The owner approved `PROCESSING = 0` and `STOPPING = 1` in chat, so that the two work phases have consecutive values
+starting from zero. The previous option kept `1` and `3` for ADS compatibility. The new encoding requires updating the
+numeric mappings of ADS clients together with the libraries. Implemented in the source code. The build, tests and ADS
+displays on the target have status **UNKNOWN**.
+[Consumer guide](../../Guides/TaskLifecycleMigration.md#update-ads-and-online-change-clients)
 
-## 2026-11-30. Передача помилки дитини під час зупинки
+## 2026-11-30. Propagating a child error during stop
 
-Власник погодив у чаті зберігати первинну причину й повідомлення батьківської задачі. Якщо `TaskQueue`
-вперше бачить кінцевий `FAILURE` дитини під час `OnStopping`, вона копіює дочірній текст і повертає `ERROR`
-після дренування. Помилка, яку вже переніс `OnRunning`, залишається первинною причиною черги.
-Наступна дитина залишається `READY`.
+The owner approved in chat retaining the primary cause and message of the parent task. If `TaskQueue`
+sees the final `FAILURE` of a child for the first time during `OnStopping`, it copies the child text and returns
+`ERROR` after draining. An error already propagated by `OnRunning` remains the primary cause of the queue.
+The next child remains `READY`.
 
-`FileContentManager` зберігає результат дренування, допоки не завершиться поданий open і, за наявності
-дескриптора, одноразово поданий close. Після термінального винятку close фізичний результат невідомий.
-Якщо також відмовила дитина, підсумковий текст ідентифікує обидва збої навіть при обрізанні деталей.
-Штатний `close.bError` журналюється з `nErrId` за чинним best-effort контрактом.
-Реалізовано у вихідному коді. Збірка, тести й незалежне спостереження I/O — **UNKNOWN**.
-[Перевірки](../../Audit/VALIDATION.md#task-lifecycle-audit-fixes-2026-11-30)
+`FileContentManager` retains the drain result until the submitted open completes and, if a handle exists, the
+one-shot submitted close completes. After a terminal exception of close, the physical result is unknown.
+If a child also failed, the summary text identifies both failures even when details are truncated.
+A regular `close.bError` is logged with `nErrId` under the current best-effort contract.
+Implemented in the source code. The build, tests and independent I/O observation — **UNKNOWN**.
+[Checks](../../Audit/VALIDATION.md#task-lifecycle-audit-fixes-2026-11-30)
 
-## Крок 3 плану — завершення, повторний запуск та I/O
+## Plan step 3 — completion, restart and I/O
 
-Звірено `Task.Cancel`/`Reset`/`handleRunning`, `TaskQueue.OnRunning`/`OnStopping`/`OnReset`, етапи
-`Timer.prepareRestart`, `FileContentManager.OnStopping`, відкриття й закриття у `FileHandleResourceManager`,
-`WriteBytesToFile` та `QueuedLogger.Execute`. Наявні `TaskStoppingTestGroup`, `TaskQueueCleanupTestGroup`,
-`TimerTimingTestGroup`, `FileContentManagerOperationsTest` і `LoggerContractTestGroup` перевіряють ці шляхи.
+`Task.Cancel`/`Reset`/`handleRunning`, `TaskQueue.OnRunning`/`OnStopping`/`OnReset`, the `Timer.prepareRestart`
+stages, `FileContentManager.OnStopping`, opening and closing in `FileHandleResourceManager`,
+`WriteBytesToFile` and `QueuedLogger.Execute` were checked. The existing `TaskStoppingTestGroup`,
+`TaskQueueCleanupTestGroup`, `TimerTimingTestGroup`, `FileContentManagerOperationsTest` and `LoggerContractTestGroup`
+cover these paths.
 
-- `Task` призначений для циклічної операції зі станом і керованим завершенням. `Timer` підходить, коли
-  затримка має той самий lifecycle; для локальної затримки без такого контракту достатньо native TON.
-- Рестарт таймера просуває завершення один раз і повертає відмову, якщо воно триває. Його можна повторити
-  після подальших `Execute`. Черга чекає завершення поточної дитини, а її `Reset` не скидає дочірні екземпляри.
-- FileSystem підходить для послідовного керування асинхронним I/O та lifetime файлу. Уточнено DocGen
-  `FileContentManager.OnStopping`: спочатку дренується дитина, потім незавершений open, після чого
-  починається close. Штатна помилка close журналюється, а виняток завершує спробу окремою помилкою.
-  Короткий запис є відмовою. Фізичне закриття вимагає незалежного спостереження.
-- `QueuedLogger` підходить, коли кілька задач надсилають діагностику одному бекенду. Прийняття в чергу
-  означає лише прийняття повідомлення. Обробка одноразова у задачі-власнику, бекенд викликається поза lock.
-  Нових гарантій міжзадачного доступу до інших логерів або online change не встановлено.
+- `Task` is intended for a cyclic operation with state and controlled completion. `Timer` fits when
+  the delay has the same lifecycle; for a local delay without such a contract, native TON is enough.
+- A timer restart advances completion once and returns a failure if it is in progress. It can be repeated
+  after further `Execute` calls. The queue waits for the current child to finish, and its `Reset` does not reset
+  child instances.
+- FileSystem fits sequential control of asynchronous I/O and the file lifetime. The DocGen of
+  `FileContentManager.OnStopping` was clarified: first the child is drained, then the outstanding open, and after that
+  close starts. A regular close error is logged, and an exception finishes the attempt with a separate error.
+  A short write is a failure. Physical closing requires independent observation.
+- `QueuedLogger` fits when several tasks send diagnostics to one backend. Enqueueing
+  means only that the message was accepted. Processing happens once in the owner task; the backend is called outside
+  the lock. No new guarantees are established for cross-task access to other loggers or for online change.
 
-Runtime-дренування, фізичне закриття та робота на кількох задачах ведуться у [validation.md](../../Audit/VALIDATION.md).
+Runtime draining, physical closing and multi-task operation are tracked in [validation.md](../../Audit/VALIDATION.md).
 
-Актуалізовано **2026-11-19**. Це конспект погоджених контрактів підсистем `Tasks`, `Timers`, `FileSystem` та інтеграції з `Loggers`. [Перевірки Tasks і Timers](../../Audit/VALIDATION.md#task-lifecycle-simplification) · [Аудит FileSystem](../../Audit/Reports/filesystem-audit-2026-11-04.md) · [Аудит Loggers](../../Audit/Reports/loggers-audit-2026-11-04.md)
+Updated **2026-11-19**. This is a summary of the agreed contracts of the `Tasks`, `Timers`, `FileSystem` subsystems
+and their integration with `Loggers`. [Tasks and Timers checks](../../Audit/VALIDATION.md#task-lifecycle-simplification) · [FileSystem audit](../../Audit/Reports/filesystem-audit-2026-11-04.md) · [Loggers audit](../../Audit/Reports/loggers-audit-2026-11-04.md)
 
-## DiagnosticLogger (незалежна діагностика задач)
+## DiagnosticLogger (independent task diagnostics)
 
-- Конкретний `Task` надає опціональний borrowed `DiagnosticLogger : ILogger`.
-- `0` зберігає стандартний маршрут `LogManager.CurrentTaskLogger`; ненульовий екземпляр викликається напряму (минаючи фільтр і лічильники `LogManager`) і не повинен повертатися в активний ланцюжок логування.
-- Налаштування виконується до `Start`; одна owner-task; задача не володіє logger-ом і не викликає його циклічно. Винятки діагностики ізолюються, fatal OOM latch зберігається.
-- `FileContentManager` прив'язує цей destination до свого resource manager у `OnBeforeStart`; `SimpleTextFileLogger` призначає внутрішнім файловим задачам власний незалежний `AdsLogger`, щоб уникнути зворотного зв'язку через `LogManager`/`QueuedLogger`.
+- A concrete `Task` provides an optional borrowed `DiagnosticLogger : ILogger`.
+- `0` keeps the standard route `LogManager.CurrentTaskLogger`; a non-zero instance is called directly (bypassing the
+  `LogManager` filter and counters) and must not return into the active logging chain.
+- Configuration is done before `Start`; one owner task; the task does not own the logger and does not call it
+  cyclically. Diagnostic exceptions are isolated, and the fatal OOM latch is preserved.
+- `FileContentManager` binds this destination to its resource manager in `OnBeforeStart`; `SimpleTextFileLogger`
+  assigns its own independent `AdsLogger` to internal file tasks, to avoid feedback through
+  `LogManager`/`QueuedLogger`.
 
-## Task і Timer — спільне завершення
+## Task and Timer — shared completion
 
-- **Метадані (`Name` / `ClassName`)**: `_ClassName` зберігається у `VAR_STAT` (`__POUNAME()`), готовому до `FB_init`. `Task.FB_init` одразу копіює непорожній `name : WSTRING` або `Object.GetDefaultName()`; `Start`/`Reset` ім'я не змінюють.
-- **Фаза `STOPPING`** починається після кінцевого результату `OnRunning`, винятку роботи або прийнятого `Cancel`.
-  - Після звичайного кінцевого результату перший `OnStopping` відбувається в тому самому `Execute`.
-    Після винятку роботи або прийнятого `Cancel` він відбувається в наступному `Execute`.
-  - `Cancel` приймається тільки в `PROCESSING`. Первинна причина й текст фіксуються до callback і зберігаються до `Reset`.
-  - `OnStopping` повертає `BUSY`, `DONE` або `ERROR`. `ERROR` публікує фінальний `FAILURE` з окремим текстом.
-    Виняток, що вийшов із hook, залишає `RUNNING / STOPPING`, допускає наступний виклик `OnStopping`
-    і дає одну спробу журналювання винятку за запуск.
-- **Отримання повідомлення винятку**: захищене; за відмови використовується fallback `"Task '<Name>' processing failed"` або фіксований текст фази.
+- **Metadata (`Name` / `ClassName`)**: `_ClassName` is stored in `VAR_STAT` (`__POUNAME()`), ready for `FB_init`.
+  `Task.FB_init` immediately copies the non-empty `name : WSTRING` or `Object.GetDefaultName()`; `Start`/`Reset` do
+  not change the name.
+- **The `STOPPING` phase** begins after the final result of `OnRunning`, a work exception or an accepted `Cancel`.
+  - After a normal final result, the first `OnStopping` happens in the same `Execute`.
+    After a work exception or an accepted `Cancel`, it happens in the next `Execute`.
+  - `Cancel` is accepted only in `PROCESSING`. The primary cause and text are recorded before the callback and kept
+    until `Reset`.
+  - `OnStopping` returns `BUSY`, `DONE` or `ERROR`. `ERROR` publishes the final `FAILURE` with a separate text.
+    An exception escaping the hook leaves `RUNNING / STOPPING`, allows the next `OnStopping` call
+    and gives one exception-logging attempt per run.
+- **Obtaining the exception message**: protected; on failure the fallback `"Task '<Name>' processing failed"` or the
+  fixed phase text is used.
 - **`Timer` (`TOF_Timers.Timer`)**:
-  - Додатний `Interval` запускає TON у `Start` (`Triggered` у тому самому `Execute`, що виявив `TON.Q`).
-  - Нульовий `Interval` обчислюється в першому `Execute` після `Start` і одразу дає `Elapsed`/`Triggered`.
-  - `Triggered` не споживається читанням, скидається наступним `Execute`, `Reset` або `Restart`.
+  - A positive `Interval` starts TON in `Start` (`Triggered` in the same `Execute` that detected `TON.Q`).
+  - A zero `Interval` is evaluated in the first `Execute` after `Start` and immediately yields
+    `Elapsed`/`Triggered`.
+  - `Triggered` is not consumed by reading; it is reset by the next `Execute`, `Reset` or `Restart`.
 
 ## TaskQueue
 
-- `OnRunning` лише вибирає й просуває активну дочірню задачу та оцінює її `FinalStopReason`; винятки передаються базовому `Task`.
-- `OnStopping` запитує `Cancel` активної дитини й просуває її одним `Execute` за виклик. Після дренування
-  повертає раніше не перенесену кінцеву відмову дитини. Наступна дитина лишається `READY`.
-- `Reset` зі `STOPPED` очищує список і посилання на поточну задачу без `Reset` чи видалення дітей (`READY` — no-op, `RUNNING` — відхиляється).
-- `Enqueue` вимагає `READY` та унікальності; час життя дітей — borrowed. `ClearWaitingTasks` у `RUNNING` зберігає лише фактичну поточну задачу.
+- `OnRunning` only selects and advances the active child task and evaluates its `FinalStopReason`; exceptions are
+  passed to the base `Task`.
+- `OnStopping` requests `Cancel` of the active child and advances it by one `Execute` per call. After draining,
+  it returns the child's final failure that has not yet been propagated. The next child remains `READY`.
+- `Reset` from `STOPPED` clears the list and the reference to the current task without `Reset` or removal of children
+  (`READY` — no-op, `RUNNING` — rejected).
+- `Enqueue` requires `READY` and uniqueness; children have borrowed lifetime. `ClearWaitingTasks` in `RUNNING` keeps
+  only the actual current task.
 
-## FileSystem і Online Change
+## FileSystem and Online Change
 
-- `FileContentManager` володіє дескриптором і позичає його дітям до завершення їхнього I/O.
-  Штатний `close.bError` журналюється за best-effort контрактом. Виняток під час close закінчує
-  спробу з фінальним `FAILURE`, а фізичний результат потребує незалежного підтвердження.
-- Усі 7 файлових операцій та каталожні задачі (`LoadFile`, `DeleteFile`, `RenameFile`, `CreateDirectory`, `RemoveEmptyDirectory`, `CheckDirectoryExists`, `CreateDirectoryIfNotExists`, `RemoveEmptyDirectoryIfExists`) дренують pending native FB у `OnStopping` до `NOT bBusy` (з одноразовим фронтом abort для enumeration, де потрібно) без запуску нового I/O.
-- `SetFileHandleResource` дозволяє призначити/очистити прив'язку лише в `READY`; для від'єднаної `STOPPED` дитини викликач має зробити `Reset`.
-- `WriteBytes` перевіряє `cbWrite = cbWriteLen`; short write без `bError` формує діагностику `ERROR`/`FAILURE` без автоматичного дописування.
-- **Підготовка до online change**: активні файлові задачі, `FileContentManager`, `SimpleTextFileLogger` і `QueuedLogger` мають бути повністю дреновані й зупинені до `STOPPED` перед виконанням online change ([Guides/FileSystemOnlineChange.md](../../Guides/FileSystemOnlineChange.md)).
+- `FileContentManager` owns the handle and lends it to children until their I/O completes.
+  A regular `close.bError` is logged under the best-effort contract. An exception during close ends the
+  attempt with the final `FAILURE`, and the physical result requires independent confirmation.
+- All 7 file operations and directory tasks (`LoadFile`, `DeleteFile`, `RenameFile`, `CreateDirectory`,
+  `RemoveEmptyDirectory`, `CheckDirectoryExists`, `CreateDirectoryIfNotExists`, `RemoveEmptyDirectoryIfExists`) drain
+  the pending native FB in `OnStopping` until `NOT bBusy` (with a one-shot abort edge for enumeration where needed)
+  without starting new I/O.
+- `SetFileHandleResource` allows setting/clearing the binding only in `READY`; for a detached `STOPPED` child the
+  caller must perform `Reset`.
+- `WriteBytes` checks `cbWrite = cbWriteLen`; a short write without `bError` produces `ERROR`/`FAILURE` diagnostics
+  without automatic completion of the write.
+- **Preparation for online change**: active file tasks, `FileContentManager`, `SimpleTextFileLogger` and `QueuedLogger`
+  must be fully drained and stopped to `STOPPED` before the online change is performed
+  ([Guides/FileSystemOnlineChange.md](../../Guides/FileSystemOnlineChange.md)).
 
+## 2026-11-29. SimpleTextFileLogger package buffer choice
 
-## 2026-11-29. Вибір буфера пакета SimpleTextFileLogger
-
-Власник погодив спочатку виміряти доступний бюджет статичної пам'яті на цілі. Для типової
-конфігурації межа повного пакета становить 50 102 байти на екземпляр. Якщо бюджет дозволяє,
-рекомендований повний статичний пакет зберігає кількість операцій запису. Менший пакет потребує
-оцінки пропускної здатності та повторного рішення про розмір. Черга дочірніх задач менеджера файлу
-має власне динамічне сховище. [Сценарії та розрахунок](../../Audit/VALIDATION.md#audit-file-format-1-6-2026-11-29).
-
+The owner approved first measuring the available static memory budget on the target. For a typical
+configuration the limit of a full package is 50 102 bytes per instance. If the budget allows,
+the recommended full static package preserves the number of write operations. A smaller package requires
+a throughput estimate and a new decision on the size. The manager's child task queue
+has its own dynamic storage. [Scenarios and calculation](../../Audit/VALIDATION.md#audit-file-format-1-6-2026-11-29).

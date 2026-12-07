@@ -1,81 +1,82 @@
-# Testing та публікація результатів через ADS
+# Testing and result publication over ADS
 
 <a id="ads-confirmed-run-id-2026-11-30"></a>
 
-## 2026-11-30. Ідентифікація запитаного прогону
+## 2026-11-30. Identification of the requested run
 
-Власник погодив у чаті явний вибір прогону. PLC підтверджує, який `RunId` прийняв для запуску.
-Оператор або CI передає саме цей ідентифікатор у CLI. Клієнт приймає завершений результат
-очікуваного запуску. Ідентифікація має розрізняти запуски також після переініціалізації PLC.
+The owner approved an explicit choice of the run in chat. The PLC confirms which `RunId` it accepted for the start.
+The operator or CI passes exactly this identifier to the CLI. The client accepts the completed result
+of the expected run. Identification must distinguish runs also after PLC reinitialization.
 
-Попередній клієнт починав читання з `TestsFinished`. Цей прапорець міг бути істинним для старого
-прогону, а окремо прочитаний код міг уже належати наступному. Вибір за підтвердженим
-ідентифікатором відображає намір викликача, навіть якщо той запускає CLI після початку тестів.
-Читання останнього завершеного прогону або очікування першого запуску після підключення
-не заміняють ідентифікацію потрібного запуску.
+The previous client started reading from `TestsFinished`. That flag could be true for an old
+run, and a separately read code could already belong to the next one. Selection by the confirmed
+identifier reflects the caller's intent even if the caller starts the CLI after the tests have begun.
+Reading the last completed run or waiting for the first run after connecting
+does not replace identification of the required run.
 
-Власник погодив склад повного прогону для CLI та CI. Основне дерево і незалежний набір,
-який перевіряє тестовий фреймворк, виконуються заново в межах одного `RunId`. Повний результат
-публікується після завершення обох. Повтор лише основного дерева придатний для налагодження
-й не є новим повним прогоном.
+The owner approved the composition of a full run for the CLI and CI. The main tree and the independent suite
+that verifies the test framework run again within one `RunId`. The full result
+is published after both complete. A repeat of only the main tree is suitable for debugging
+and is not a new full run.
 
-Власник погодив публікацію з одним буфером JUnit. Код завершення, діагностика та прочитані
-порції мають належати очікуваному `RunId`. Попередній опублікований результат стає недоступним
-до першої зміни його даних. Якщо заміна почалася до завершення ADS-читання, CLI явно відмовляє
-й залишає вихідний звіт неопублікованим. Якщо повний результат потрібного `RunId` уже прочитано
-і перевірено, його можна опублікувати після старту наступного прогону.
+The owner approved publication with a single JUnit buffer. The exit code, diagnostics and the read
+portions must belong to the expected `RunId`. The previously published result becomes unavailable
+before its data first changes. If replacement starts before the ADS read completes, the CLI explicitly fails
+and leaves the source report unpublished. If the full result of the required `RunId` has already been read
+and verified, it can be published after the next run starts.
 
-Власник погодив один шлях запуску повного прогону для CLI, включно з першим після запуску PLC.
-Ініціатор, оператор або CI, задає унікальний `RunId` у явній команді старту. PLC підтверджує
-прийняття цього ідентифікатора. Клієнт читання використовує підтверджений ID. Повний прогін
-для CLI починається за явною командою після готовності PLC.
+The owner approved a single path for starting a full run for the CLI, including the first one after the PLC starts.
+The initiator, operator or CI sets a unique `RunId` in an explicit start command. The PLC confirms
+acceptance of this identifier. The reading client uses the confirmed ID. A full run
+for the CLI starts on an explicit command after the PLC is ready.
 
-Власник погодив реакцію на повторну команду під час активного прогону. Повтор поточного
-`RunId` повертає підтвердження вже прийнятого запуску. Команда з іншим ID отримує явне
-`Busy` без постановки в чергу або переривання поточного прогону.
+The owner approved the reaction to a repeated command during an active run. Repeating the current
+`RunId` returns the confirmation of the already accepted start. A command with a different ID receives an explicit
+`Busy` without being queued or interrupting the current run.
 
-Власник погодив читання через ADS RPC. Один RPC читає підсумок завершеного прогону,
-інший читає одну порцію JUnit. Обидва одержують очікуваний `RunId`. PLC перевіряє
-ідентифікатор і доступність опублікованих даних разом із копіюванням відповідного підсумку
-або порції. Захист охоплює один виклик і не утримує буфер на весь сеанс читання.
+The owner approved reading over ADS RPC. One RPC reads the summary of the completed run,
+another reads one JUnit chunk. Both receive the expected `RunId`. The PLC checks
+the identifier and the availability of the published data together with copying the corresponding summary
+or chunk. Protection covers one call and does not hold the buffer for the whole reading session.
 
-Реалізовано три RPC на `MAIN.TestAutomationUnit`: `RequestFullTestRun`, `ReadFullTestRun` і
-`ReadRunJUnitChunk`. UUID передається двома `ULINT` у порядку старшої та молодшої половин.
-Команда повертає підтверджені половини при `Accepted`. Підсумок і порція повертають дані лише
-зі статусом `Ready`. Доступ до ID і опублікованого буфера захищено в межах одного RPC.
-Коли основне дерево завершилося аварійним `ExitCode = -1`, результат доступний для діагностики,
-а новий повний запуск вимагає переініціалізації після усунення причини. Поточний репортер JUnit
-повторно використовує буфер; незалежний набір створюється заново. Збірка й перевірка ADS у TwinCAT — **UNKNOWN**.
-[Використання CLI](../TestsAndExamples.md#full-test-run-ads) · [Регресійні сценарії](../../Audit/VALIDATION.md#ads-run-id-implementation-2026-11-30)
+Three RPCs are implemented on `MAIN.TestAutomationUnit`: `RequestFullTestRun`, `ReadFullTestRun` and
+`ReadRunJUnitChunk`. The UUID is passed as two `ULINT` values, high half first, then low half.
+The command returns the confirmed halves with `Accepted`. The summary and the chunk return data only
+with the `Ready` status. Access to the ID and the published buffer is protected within a single RPC.
+When the main tree finished with the crash `ExitCode = -1`, the result is available for diagnostics,
+and a new full run requires reinitialization after the cause is removed. The current JUnit reporter
+reuses the buffer; the independent suite is created anew. The build and the ADS check in TwinCAT — **UNKNOWN**.
+[CLI usage](../TestsAndExamples.md#full-test-run-ads) · [Regression scenarios](../../Audit/VALIDATION.md#ads-run-id-implementation-2026-11-30)
 
 <a id="tests-startup-run-2026-12-01"></a>
 
-## 2026-12-01. Тимчасовий автозапуск Tests у TwinCAT XAE
+## 2026-12-01. Temporary auto-start of Tests in TwinCAT XAE
 
-Власник попросив повернути автоматичний старт тестів після ручного запуску проєкту у TwinCAT.
-Застосунок починає одноразовий прогін обох наборів у першому робочому циклі після ініціалізації.
-Результати автозапуску доступні в журналі й у Watch. Окремий прогін для CLI, як і раніше, починається
-за командою з `RunId`. Під час автозапуску ADS повертає `NotReady`, щоб CLI дочекався вільного раннера
-і запустив обидва набори під підтвердженим ID. Тимчасовий режим вимикається через `_AutoStartTests`.
-[Інструкція](../TestsAndExamples.md#автозапуск-tests-у-twincat-xae) · [Перевірка](../../Audit/VALIDATION.md#tests-startup-run-2026-12-01)
+The owner asked to restore the automatic start of tests after a manual project start in TwinCAT.
+The application starts a one-time run of both suites in the first working cycle after initialization.
+The auto-start results are available in the log and in Watch. A separate run for the CLI, as before, starts
+on a command with a `RunId`. During the auto-start, ADS returns `NotReady`, so that the CLI waits for a free runner
+and starts both suites under the confirmed ID. The temporary mode is disabled through `_AutoStartTests`.
+[Instructions](../TestsAndExamples.md#tests-auto-start-in-twincat-xae) · [Check](../../Audit/VALIDATION.md#tests-startup-run-2026-12-01)
 
-## 2026-12-03. Загальна кількість тестів у піддереві
+## 2026-12-03. Total number of tests in a subtree
 
-Власник погодив у чаті перейменування `ITestElement.TestCount` на `TotalTestCount`. Назва
-`TotalTestCount` описує кількість усіх тестів у піддереві, а `ChildCount` задає кількість
-безпосередніх дітей. Алгоритм підрахунку збережено. Зовнішні клієнти й власні реалізації
-`ITestElement` мають перейти на нову назву.
+The owner approved in chat renaming `ITestElement.TestCount` to `TotalTestCount`. The name
+`TotalTestCount` describes the number of all tests in the subtree, while `ChildCount` defines the number
+of direct children. The counting algorithm is preserved. External clients and custom implementations of
+`ITestElement` must switch to the new name.
 
-Інтерфейс, реалізації, виклики й тести перейменовано. Збірка та прогін у TwinCAT — **UNKNOWN**.
+The interface, implementations, calls and tests were renamed. The build and run in TwinCAT — **UNKNOWN**.
 
 <a id="prepare-for-run-2026-12-03"></a>
 
-## 2026-12-03. Підготовка тестового елемента до прогону
+## 2026-12-03. Preparing a test element for a run
 
-Власник доручив виконати план перейменування `ITestElement.Reset(reporter)` на `PrepareForRun(reporter)`.
-Нова назва охоплює очищення стану та встановлення репортера для конкретного прогону. На старті раннер
-передає активний репортер. Під час відновлення після переривання він негайно готує дерево з `reporter := 0`.
-Детальний контракт описано біля `ITestElement.PrepareForRun`.
+The owner instructed to carry out the plan to rename `ITestElement.Reset(reporter)` to `PrepareForRun(reporter)`.
+The new name covers clearing the state and setting the reporter for a specific run. At start the runner
+passes the active reporter. During recovery after an interruption it immediately prepares the tree with
+`reporter := 0`. The detailed contract is described beside `ITestElement.PrepareForRun`.
 
-Виконано пряме перейменування публічного API. Зовнішні реалізації, перевизначення та прямі виклики потребують
-міграції й перебудови. Параметр, переходи станів і порядок викликів збережено. Збірка та прогін у TwinCAT — **UNKNOWN**.
+A direct rename of the public API was performed. External implementations, overrides and direct calls require
+migration and a rebuild. The parameter, state transitions and call order are preserved. The build and run in
+TwinCAT — **UNKNOWN**.

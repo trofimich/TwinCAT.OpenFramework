@@ -34,6 +34,11 @@ to read it; directory names alone do not load instructions.
 | `Audit/VALIDATION.md` | Pending checks and actual verification evidence |
 | `Audit/Reports/`, `Audit/History/` | Detailed local audit journals and historical reports |
 | `Sources/`, `Concepts/`, `Guides/` | Existing sources, concepts, and usage guides |
+| `README.md`, `TECHNICAL_DESCRIPTION.md`, `Tags.txt` | Public entry, capability overview, and publication tags |
+| `tools/` | Developer utilities outside the PLC rules; change only on explicit instruction |
+| `OpenFramework.TestCli` | C# CLI that reads PLC test results over ADS; keep its CLI contract and exit codes |
+| `CompiledLibraries/` | Compiled library artifacts (build output; Git-ignored) |
+| `Icons/`, `Screenshots/` | Images referenced by README and guides |
 
 `Audit/` is local and Git-ignored; a fresh checkout may lack it. Initialize working files only when needed;
 never invent missing decisions or results. Consult its index, status, validation, relevant journals and `BACKLOG.md`

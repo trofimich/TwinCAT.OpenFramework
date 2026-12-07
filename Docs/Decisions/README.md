@@ -1,15 +1,15 @@
-# Рішення та їхній контекст
+# Decisions and their context
 
-- [Core: контракти та рішення](Core.md).
-- [Tasks і FileSystem](Tasks.md).
-- [Automation, HMI та Devices.IO](AutomationAndDevicesIO.md).
+- [Core: contracts and decisions](Core.md).
+- [Tasks and FileSystem](Tasks.md).
+- [Automation, HMI and Devices.IO](AutomationAndDevicesIO.md).
 - [Exceptions](Exceptions.md).
 - [Workflow](Workflow.md).
-- [Testing та ADS](Testing.md).
-- [Тести й приклади](../TestsAndExamples.md).
+- [Testing and ADS](Testing.md).
+- [Tests and examples](../TestsAndExamples.md).
 
-Записи містять погоджені контракти, історію змін, відкриті питання та результати перевірок.
-Історичні документи зберігають дати й статуси після перенесення 2026-11-29.
-Чинність кожного запису визначають його дата і статус; пропозиція не стає погодженою через перенесення.
-Для нових рішень записувати дату, статус, контекст, рішення, наслідки й відхилені альтернативи,
-коли вони відомі. Не вигадувати відсутню історію погодження. Деталі API лишаються біля декларацій.
+Records contain agreed contracts, change history, open questions and verification results.
+Historical documents keep their dates and statuses after the move on 2026-11-29.
+The validity of each record is determined by its date and status; a proposal does not become agreed by being moved.
+For new decisions record the date, status, context, decision, consequences and rejected alternatives
+when they are known. Do not invent missing approval history. API details stay beside the declarations.
