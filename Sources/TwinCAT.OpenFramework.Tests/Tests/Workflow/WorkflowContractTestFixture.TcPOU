@@ -174,6 +174,7 @@ VAR
 	_ReleaseContenderWorkflow : TOF_Workflow.Workflow;
 	_ReleaseContender : TOF_Workflow.InvokeTaskActivity(workflow := _ReleaseContenderWorkflow);
 	_ReleaseTask : WorkflowContractTask(name := "Release failure task");
+	_SelfResetTask : SelfResettingContractTask(name := "Self reset task");
 	_ReleaseReplacement : WorkflowContractTask(name := "Release replacement task");
 
 	_CleanupWorkflow : TOF_Workflow.Workflow;
@@ -340,7 +341,7 @@ END_VAR]]></Declaration>
 		testFactoryDeclarations(assertions := assertions);
 
 	WORKFLOW_CONTRACT_TEST_SCENARIO.ARRAY_VALIDATION:
-		testArrayValidation(assertions := assertions);
+		testDeclarationValidation(assertions := assertions);
 
 	WORKFLOW_CONTRACT_TEST_SCENARIO.WORKFLOW_ISOLATION:
 		testWorkflowIsolation(assertions := assertions);
@@ -809,7 +810,7 @@ assertions.ThatString(
       </Implementation>
     </Method>
     <Method Name="testConditionScopePrecedence" Id="{d54cfd66-8e51-4e3b-8ef1-bcd56fa4e3ee}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(* Exercises nested conditions, shadowing, sibling isolation and explicit evaluation context. *)
+      <Declaration><![CDATA[(* Exercises nested conditions, shadowing, sibling isolation and workflow fallback. *)
 METHOD PRIVATE testConditionScopePrecedence
 VAR_INPUT
 	assertions : REFERENCE TO TOF_Testing.Assertions;
@@ -834,25 +835,21 @@ _ScopeContext.BindPlcVariable(name := 'SiblingOnly', plcVariable := _ScopeSiblin
 
 _ScopeLeaf.Configure(monitoredVariableName := 'Limit', referenceValue := workflowLimit);
 assertions.ThatBool(
-	actual := _ScopeLeaf.Evaluate(activity := _ScopeForeignContext),
-	message := "Attached condition must select Workflow Limit 10 even with an explicit foreign Limit 30"
+	actual := _ScopeLeaf.Evaluate(),
+	message := "Attached condition must select Workflow Limit 10 without interference from an unrelated activity"
 ).IsTrue();
 
-_ScopeFree.Configure(monitoredVariableName := 'Limit', referenceValue := childLimit);
-assertions.ThatBool(
-	actual := _ScopeFree.Evaluate(activity := _ScopeForeignContext),
-	message := "Detached condition must use the supplied activity's Limit 30"
-).IsTrue();
 _ScopeFree.Configure(monitoredVariableName := 'Limit', referenceValue := workflowLimit);
+found := _ScopeFree.TryGetVariable(name := 'Limit', variable => operand);
 assertions.ThatBool(
-	actual := _ScopeFree.Evaluate(activity := 0),
-	message := "Detached condition without a supplied activity sees its associated Workflow"
+	actual := found AND_THEN operand.AsDInt() = 10 AND_THEN _ScopeFree.Evaluate(),
+	message := "Detached condition must resolve its associated Workflow Limit 10"
 ).IsTrue();
 
 _ScopeContextParent.CreateLocalVariable(name := 'Limit', initialValue := parentLimit);
 _ScopeLeaf.Configure(monitoredVariableName := 'Limit', referenceValue := parentLimit);
 assertions.ThatBool(
-	actual := _ScopeLeaf.Evaluate(activity := _ScopeAttached),
+	actual := _ScopeLeaf.Evaluate(),
 	message := "Nested condition must see parent Limit 20 when the child has no Limit"
 ).IsTrue();
 
@@ -861,8 +858,8 @@ _ScopeLeaf.Configure(monitoredVariableName := 'Limit', referenceValue := childLi
 found := _ScopeLeaf.TryGetVariable(name := 'Limit', variable => operand);
 assertions.ThatBool(
 	actual := found AND_THEN operand.AsDInt() = 30 AND_THEN NOT operand.IsMemoryOwner
-		AND_THEN _ScopeLeaf.Evaluate(activity := _ScopeAttached)
-		AND_THEN NOT _ScopeGroup.Evaluate(activity := _ScopeAttached),
+		AND_THEN _ScopeLeaf.Evaluate()
+		AND_THEN NOT _ScopeGroup.Evaluate(),
 	message := "Composite and Not must share the nested condition's borrowed child Limit 30"
 ).IsTrue();
 
@@ -876,15 +873,16 @@ assertions.ThatBool(actual := NOT found, message := "A nested condition cannot s
 found := _ScopeLeaf.TryGetVariable(name := 'Missing', variable => operand);
 assertions.ThatBool(actual := NOT found, message := "An absent name must return FALSE").IsTrue();
 
-_ScopeForeignContext.BindPlcVariable(name := 'Right', plcVariable := _ScopeContextValue);
+_ScopePair.ParentActivity := _ScopeAttached;
+_ScopeAttached.BindPlcVariable(name := 'Right', plcVariable := _ScopeContextValue);
 _ScopePair.ConfigureWithVariable(
 	firstVariableName := 'Limit',
 	comparisonOperator := TOF_Workflow.COMPARISON_OPERATOR.EQUAL,
 	secondVariableName := 'Right'
 );
 assertions.ThatBool(
-	actual := _ScopePair.Evaluate(activity := _ScopeForeignContext),
-	message := "Both comparison operands must use the selected activity hierarchy"
+	actual := _ScopePair.Evaluate(),
+	message := "Both comparison operands must use the enclosing activity hierarchy"
 ).IsTrue();
 
 _WaitScopeValue := parentLimit;
@@ -925,7 +923,7 @@ checkCustomConditionLookup(assertions := assertions);]]></ST>
       </Implementation>
     </Method>
     <Method Name="checkConditionPlcBindings" Id="{15cc0662-47c4-48b4-8062-2d5511339ff0}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(* Checks that condition PLC bindings shadow activity names without granting ownership. *)
+      <Declaration><![CDATA[(* Checks that conditions do not host variables and resolve live PLC bindings from their enclosing activity. *)
 METHOD PRIVATE checkConditionPlcBindings
 VAR_INPUT
 	assertions : REFERENCE TO TOF_Testing.Assertions;
@@ -945,35 +943,24 @@ assertions.ThatBool(
 	actual := NOT __QUERYINTERFACE(leaf, declarations) AND_THEN NOT __QUERYINTERFACE(parent, declarations),
 	message := "Leaf and composite conditions must not expose owned declarations"
 ).IsTrue();
-
-_ScopeGroup.BindPlcVariable(name := 'Limit', plcVariable := _ScopeWorkflowValue);
-_ScopeLeaf.Configure(monitoredVariableName := 'Limit', referenceValue := _ScopeWorkflowValue);
-found := leaf.TryGetVariable(name := 'Limit', variable => operand);
 assertions.ThatBool(
-	actual := found AND_THEN operand.Address = ADR(_ScopeWorkflowValue)
-		AND_THEN leaf.Evaluate(activity := _ScopeForeignContext),
-	message := "A nested condition must check parent PLC bindings before the activity hierarchy"
+	actual := NOT __QUERYINTERFACE(leaf, binder) AND_THEN NOT __QUERYINTERFACE(parent, binder),
+	message := "Leaf and composite conditions must not expose external variable binders"
 ).IsTrue();
 
-found := __QUERYINTERFACE(leaf, binder);
-assertions.ThatBool(actual := found, message := "A condition must expose its external PLC binder").IsTrue();
-
-IF NOT found THEN
-	RETURN;
-END_IF
-
-binder.BindPlcVariable(name := 'Limit', plcVariable := _ScopeSiblingValue);
-_ScopeLeaf.Configure(monitoredVariableName := 'Limit', referenceValue := _ScopeSiblingValue);
-found := leaf.TryGetVariable(name := 'Limit', variable => operand);
+_ScopeSiblingValue := 40;
+_ScopeAttached.BindPlcVariable(name := 'LiveSignal', plcVariable := _ScopeSiblingValue);
+_ScopeLeaf.Configure(monitoredVariableName := 'LiveSignal', referenceValue := _ScopeSiblingValue);
+found := leaf.TryGetVariable(name := 'LiveSignal', variable => operand);
 assertions.ThatBool(
 	actual := found AND_THEN operand.Address = ADR(_ScopeSiblingValue) AND_THEN NOT operand.IsMemoryOwner
-		AND_THEN leaf.Evaluate(activity := 0),
-	message := "The local borrowed PLC binding must win over the parent condition binding"
+		AND_THEN leaf.Evaluate(),
+	message := "A nested condition must resolve borrowed PLC bindings from its enclosing activity"
 ).IsTrue();
 
 _ScopeSiblingValue := 41;
 assertions.ThatBool(
-	actual := NOT leaf.Evaluate(activity := 0),
+	actual := NOT leaf.Evaluate(),
 	message := "Evaluating again must observe the live PLC memory"
 ).IsTrue();]]></ST>
       </Implementation>
@@ -1003,7 +990,7 @@ _ScopeLegacyActivity.ConfigureParentFault(throwOnGetParent := TRUE);
 found := _ScopeComparison.TryGetVariable(name := 'Limit', variable => resolved);
 assertions.ThatBool(
 	actual := found AND_THEN resolved.AsDInt() = 10
-		AND_THEN _ScopeComparison.Evaluate(activity := _ScopeLegacyActivity),
+		AND_THEN _ScopeComparison.Evaluate(),
 	message := "Both condition paths must delegate to the custom activity without reading its Parent"
 ).IsTrue();
 
@@ -1134,7 +1121,7 @@ assertions.ThatBool(
 caught := FALSE;
 
 __TRY
-	_ConditionGroup.Evaluate(activity := 0);
+	_ConditionGroup.Evaluate();
 __CATCH(exceptionCode)
 	exception := TOF_Core.ExceptionManager.GetLastException(
 		exceptionCode := exceptionCode,
@@ -1148,7 +1135,7 @@ __ENDTRY
 assertions.ThatBool(actual := caught, message := "Evaluation must reject a reached unconfigured child").IsTrue();
 _ConditionDraft.Configure(condition := _ConditionDraftOperand);
 assertions.ThatBool(
-	actual := _ConditionDraft.Configured AND_THEN NOT _ConditionGroup.Evaluate(activity := 0),
+	actual := _ConditionDraft.Configured AND_THEN NOT _ConditionGroup.Evaluate(),
 	message := "Configure the child and evaluate the AND with NOT TRUE"
 ).IsTrue();]]></ST>
       </Implementation>
@@ -2079,7 +2066,7 @@ _EmbeddedLifecycleWorkflow.RequestStart();
 _EmbeddedLifecycleWorkflow.Execute();
 assertions.ThatBool(
 	actual := instance^.State.Running AND_THEN instance^.RunningSubstate.Stopping
-		AND_THEN instance^.OriginalStopReason.WorkDone,
+		AND_THEN instance^.StopReason.WorkDone,
 	message := "Work must enter STOPPING before the late cancel"
 ).IsTrue();
 
@@ -2087,7 +2074,7 @@ _EmbeddedLifecycleWorkflow.RequestCancel(reason := "Late cancellation after comp
 _EmbeddedLifecycleWorkflow.Execute();
 assertions.ThatBool(
 	actual := _EmbeddedLifecycle.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED
-		AND_THEN instance^.FinalStopReason.WorkDone,
+		AND_THEN instance^.Succeeded,
 	message := "Late Cancel must let the activity complete with the task's work result"
 ).IsTrue();
 _EmbeddedLifecycleWorkflow.RequestReset();
@@ -2120,7 +2107,7 @@ assertions.ThatBool(
 _EmbeddedLifecycleWorkflow.Execute();
 assertions.ThatBool(
 	actual := _EmbeddedLifecycle.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_CANCELLED
-		AND_THEN instance^.FinalStopReason.ExternalCancel,
+		AND_THEN instance^.StopReason.ExternalCancel AND_THEN NOT instance^.HasError,
 	message := "Successful embedded cancellation must reach PASSIVE_CANCELLED"
 ).IsTrue();
 _EmbeddedLifecycleWorkflow.RequestReset();
@@ -2134,8 +2121,8 @@ _EmbeddedLifecycleWorkflow.Execute();
 _EmbeddedLifecycleWorkflow.Execute();
 assertions.ThatBool(
 	actual := _EmbeddedLifecycle.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED
-		AND_THEN instance^.OriginalStopReason.ExternalCancel AND_THEN instance^.FinalStopReason.Failure,
-	message := "A terminal stopping error must fail the activity and preserve the original task cancellation"
+		AND_THEN instance^.StopReason.ExternalCancel AND_THEN instance^.HasError,
+	message := "A terminal stopping error must fail the activity while preserving StopReason and Error"
 ).IsTrue();
 
 instance^.RefuseReset := TRUE;
@@ -2170,17 +2157,17 @@ VAR
 	topMessage : TOF_Core.ERROR_MESSAGE;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[_ReleaseTask.resetAfterStop := TRUE;
-_ReleaseTask.requiredStopCalls := 3;
+        <ST><![CDATA[_SelfResetTask.resetAfterStop := TRUE;
+_SelfResetTask.requiredStopCalls := 3;
 IF cancelRun THEN
-	_ReleaseTask.processingResult := TOF_Tasks.TASK_PROCESSING_STATE.BUSY;
+	_SelfResetTask.processingResult := TOF_Tasks.TASK_PROCESSING_STATE.BUSY;
 	expectedCancelCount := 1;
 ELSE
-	_ReleaseTask.processingResult := TOF_Tasks.TASK_PROCESSING_STATE.DONE;
+	_SelfResetTask.processingResult := TOF_Tasks.TASK_PROCESSING_STATE.DONE;
 END_IF
 
-TOF_Workflow.Workflows.BindExternalTask(activity := _ReleaseActivity, task := _ReleaseTask, key := 'selfReset');
-TOF_Workflow.Workflows.BindExternalTask(activity := _ReleaseContender, task := _ReleaseTask, key := 'sameTask');
+TOF_Workflow.Workflows.BindExternalTask(activity := _ReleaseActivity, task := _SelfResetTask, key := 'selfReset');
+TOF_Workflow.Workflows.BindExternalTask(activity := _ReleaseContender, task := _SelfResetTask, key := 'sameTask');
 _ReleaseWorkflow.SetRootActivity(rootActivity := _ReleaseActivity);
 _ReleaseContenderWorkflow.SetRootActivity(rootActivity := _ReleaseContender);
 _ReleaseWorkflow.RequestStart();
@@ -2188,7 +2175,7 @@ _ReleaseWorkflow.Execute();
 
 IF cancelRun THEN
 	assertions.ThatBool(
-		actual := _ReleaseTask.State.Running AND_THEN _ReleaseTask.processingCount > 0,
+		actual := _SelfResetTask.State.Running AND_THEN _SelfResetTask.processingCount > 0,
 		message := "Cancellation must start with an active borrowed task"
 	).IsTrue();
 	_ReleaseWorkflow.RequestCancel(reason := "Child will reset itself");
@@ -2199,9 +2186,9 @@ assertions.ThatBool(
 	message := "The activity must finish after the task self-resets"
 ).IsTrue();
 assertions.ThatBool(
-	actual := _ReleaseTask.State.Ready AND_THEN _ReleaseTask.resetCount = 1
-		AND_THEN _ReleaseTask.cancelCount = expectedCancelCount,
-	message := "The test must reach the task's OnAfterStop Reset through the selected path"
+	actual := _SelfResetTask.State.Ready AND_THEN _SelfResetTask.resetCount = 1
+		AND_THEN _SelfResetTask.cancelCount = expectedCancelCount,
+	message := "The test must reach the task's self-reset through the selected path"
 ).IsTrue();
 
 topMessage := _ReleaseActivity.FailError.TopMessage;
@@ -2214,35 +2201,35 @@ assertions.ThatBool(
 	message := "The activity must diagnose the lost result as a failure"
 ).IsTrue();
 
-_ReleaseTask.resetAfterStop := FALSE;
-_ReleaseTask.requiredStopCalls := 1;
-_ReleaseTask.processingResult := TOF_Tasks.TASK_PROCESSING_STATE.BUSY;
+_SelfResetTask.resetAfterStop := FALSE;
+_SelfResetTask.requiredStopCalls := 1;
+_SelfResetTask.processingResult := TOF_Tasks.TASK_PROCESSING_STATE.BUSY;
 _ReleaseContenderWorkflow.RequestStart();
 _ReleaseContenderWorkflow.Execute();
 assertions.ThatBool(
 	actual := _ReleaseContender.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING
-		AND_THEN _ReleaseTask.State.Running AND_THEN _ReleaseTask.startCount = 2,
+		AND_THEN _SelfResetTask.State.Running AND_THEN _SelfResetTask.startCount = 2,
 	message := "A different activity must start the same task before the failed activity resets"
 ).IsTrue();
 
-processingCount := _ReleaseTask.processingCount;
+processingCount := _SelfResetTask.processingCount;
 _ReleaseWorkflow.Execute();
 _ReleaseWorkflow.RequestCancel(reason := "The old run has ended");
 _ReleaseWorkflow.RequestReset();
 _ReleaseWorkflow.Execute();
 assertions.ThatBool(
 	actual := _ReleaseActivity.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY
-		AND_THEN _ReleaseTask.State.Running AND_THEN _ReleaseTask.resetCount = 1
-		AND_THEN _ReleaseTask.cancelCount = expectedCancelCount
-		AND_THEN _ReleaseTask.processingCount = processingCount,
+		AND_THEN _SelfResetTask.State.Running AND_THEN _SelfResetTask.resetCount = 1
+		AND_THEN _SelfResetTask.cancelCount = expectedCancelCount
+		AND_THEN _SelfResetTask.processingCount = processingCount,
 	message := "The former borrower must not drive, cancel or reset the new run"
 ).IsTrue();
 
-_ReleaseTask.processingResult := TOF_Tasks.TASK_PROCESSING_STATE.DONE;
+_SelfResetTask.processingResult := TOF_Tasks.TASK_PROCESSING_STATE.DONE;
 assertions.ThatBool(
 	actual := driveWorkflowToPassive(wf := _ReleaseContenderWorkflow, maxSteps := 8)
 		AND_THEN _ReleaseContender.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED
-		AND_THEN _ReleaseTask.FinalStopReason.WorkDone,
+		AND_THEN _SelfResetTask.Succeeded,
 	message := "The second activity must finish its run normally"
 ).IsTrue();]]></ST>
       </Implementation>
@@ -2358,12 +2345,12 @@ assertions.ThatBool(
 ).IsTrue();
 topMessage := _ReleaseWorkflow.FailError.TopMessage;
 assertions.ThatBool(
-	actual := _ReleaseTask.OriginalStopReason.ExternalCancel AND_THEN _ReleaseTask.FinalStopReason.Failure
+	actual := _ReleaseTask.StopReason.ExternalCancel AND_THEN _ReleaseTask.HasError
 		AND_THEN TOF_Core.WideStrings.Contains(
 			stringToSearchIn := topMessage,
 			stringToFind := "Synthetic close failed"
 		),
-	message := "Workflow must preserve the final diagnostic and the task must retain its cancellation cause"
+	message := "Workflow must preserve the stopping diagnostic and the task must retain its cancellation cause and error"
 ).IsTrue();
 
 _ReleaseContenderWorkflow.RequestStart();
@@ -2742,7 +2729,6 @@ VAR
 	initialCount : UINT := 7;
 	initialFirstLimit : UINT := 3;
 	changed : UINT := 23;
-	limits : ARRAY [0..1] OF __SYSTEM.AnyType;
 	inputBinding : TOF_Core.GENERIC_VALUE;
 	accepted : BOOL;
 	found : BOOL;
@@ -2755,20 +2741,19 @@ _LocalResetA.deferFirstResetStep := TRUE;
 _LocalResetSequence.AddChildActivity(activity := _LocalResetA);
 _LocalResetSequence.AddChildActivity(activity := _LocalResetB);
 
-limits[0] := TOF_Workflow.Workflows.GetBorrowedValueDescriptor(value := initialFirstLimit);
-limits[1] := TOF_Workflow.Workflows.GetBorrowedValueDescriptor(value := initialCount);
-_LocalResetA.CreateLocalArray(name := 'Limits', initialValues := ADR(limits[0]), elementCount := 2);
+_LocalResetA.CreateLocalVariable(name := 'FirstLimit', initialValue := initialFirstLimit);
+_LocalResetA.CreateLocalVariable(name := 'SecondLimit', initialValue := initialCount);
 _LocalResetA.CreateLocalVariable(name := 'Count', initialValue := initialCount);
 _LocalResetA.BindPlcVariable(name := 'Input', plcVariable := _LocalResetInput);
 _LocalResetB.CreateLocalVariable(name := 'Count', initialValue := initialCount);
 _LocalResetWorkflow.CreateLocalVariable(name := 'Count', initialValue := initialCount);
 _LocalResetWorkflow.SetRootActivity(rootActivity := _LocalResetSequence);
 
-_LocalResetCounter := _LocalResetA.GetOwnedVariableElement(name := 'Count', index := 0);
-_LocalResetFirstLimit := _LocalResetA.GetOwnedVariableElement(name := 'Limits', index := 0);
-_LocalResetSecondLimit := _LocalResetA.GetOwnedVariableElement(name := 'Limits', index := 1);
-_LocalResetSiblingCounter := _LocalResetB.GetOwnedVariableElement(name := 'Count', index := 0);
-_LocalResetWorkflowCounter := _LocalResetWorkflow.GetOwnedVariableElement(name := 'Count', index := 0);
+_LocalResetCounter := _LocalResetA.GetOwnedVariableElement(name := 'Count');
+_LocalResetFirstLimit := _LocalResetA.GetOwnedVariableElement(name := 'FirstLimit');
+_LocalResetSecondLimit := _LocalResetA.GetOwnedVariableElement(name := 'SecondLimit');
+_LocalResetSiblingCounter := _LocalResetB.GetOwnedVariableElement(name := 'Count');
+_LocalResetWorkflowCounter := _LocalResetWorkflow.GetOwnedVariableElement(name := 'Count');
 found := _LocalResetA.TryGetVariable(name := 'Input', variable => inputBinding);
 assertions.ThatBool(
 	actual := found AND_THEN inputBinding.Address = ADR(_LocalResetInput),
@@ -3075,7 +3060,7 @@ CreateElement := created^;]]></ST>
     </Method>
     <Method Name="testFactoryDeclarations" Id="{96c2d6be-c9ed-4710-b132-79636718eda7}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
-Builds a mixed factory tree and observes array declaration, mutation, reset and disposal.
+Builds a mixed factory tree and observes scalar declarations, mutation, reset and disposal.
 
 Uses persistent workflow ownership and synthetic values in one task.
 assertions — Valid assertion context borrowed from the active case.
@@ -3090,14 +3075,13 @@ VAR
 	child : TOF_Workflow.IActivity;
 	scope : TOF_Workflow.IOwnedVariableScope;
 	binder : TOF_Workflow.IExternalVariableBinder;
-	initials : ARRAY [3..4] OF __SYSTEM.AnyType;
 	firstValue : BYTE := BYTE#2;
 	secondValue : BYTE := BYTE#5;
 	initialCopy : BYTE;
 	position : DINT;
 	declarationCount : DINT;
 	bindingName : STRING;
-	declaration : TOF_Workflow.VARIABLE_DECLARATION;
+	variable : TOF_Core.GENERIC_VALUE;
 	live : TOF_Core.GENERIC_VALUE;
 	found : BOOL;
 	ready : BOOL;
@@ -3128,39 +3112,36 @@ END_VAR]]></Declaration>
 		sequence.AddChildActivity(activity := child);
 		_FactoryWorkflow.SetRootActivity(rootActivity := sequence);
 		binder.BindPlcVariable(name := 'Input', plcVariable := _DeclarationInput);
-		initials[3] := TOF_Workflow.Workflows.GetBorrowedValueDescriptor(value := firstValue);
-		initials[4] := TOF_Workflow.Workflows.GetBorrowedValueDescriptor(value := secondValue);
-		scope.CreateLocalArray(name := 'Limits', initialValues := ADR(initials[3]), elementCount := 2);
+		scope.CreateLocalVariable(name := 'Level', initialValue := secondValue);
 		scope.CreateLocalVariable(name := 'Flags', initialValue := firstValue);
 		firstValue := BYTE#255;
 		found := FALSE;
 
-		WHILE scope.ReadNextVariableDeclaration(position := position, name => bindingName, declaration => declaration) DO
+		WHILE scope.ReadNextVariableDeclaration(position := position, name => bindingName, variable => variable) DO
 			declarationCount := declarationCount + 1;
 			assertions.ThatBool(
-				actual := declaration.ElementType = __SYSTEM.TYPE_CLASS.TYPE_BYTE AND_THEN declaration.ElementSize = 1,
-				message := "BYTE must preserve its exact IEC type"
+				actual := variable.TypeClass = TOF_Core.GENERIC_TYPE_CLASS.UINT_8 AND_THEN variable.Size = 1,
+				message := "BYTE must map to the one-byte unsigned generic category"
 			).IsTrue();
 
-			IF bindingName = 'Limits' THEN
-				found := declaration.IsArray AND_THEN declaration.ElementCount = 2;
+			IF bindingName = 'Level' THEN
+				found := TRUE;
 			ELSE
 				assertions.ThatBool(
-					actual := bindingName = 'Flags' AND_THEN NOT declaration.IsArray AND_THEN declaration.ElementCount = 1,
-					message := "Only local declarations must be enumerated"
+					actual := bindingName = 'Flags',
+					message := "Only local variables must be enumerated"
 				).IsTrue();
 			END_IF
 		END_WHILE
 
 		assertions.ThatBool(
 			actual := found AND_THEN declarationCount = 2,
-			message := "Enumeration must include the array and scalar"
+			message := "Enumeration must include both scalars"
 		).IsTrue();
-		live := scope.GetOwnedVariableElement(name := 'Limits', index := 1);
+		live := scope.GetOwnedVariableElement(name := 'Level');
 		live.ChangeValueByAny(value := firstValue);
 		scope.CopyInitialElement(
-			name := 'Limits',
-			index := 1,
+			name := 'Level',
 			destination := TOF_Workflow.Workflows.GetBorrowedValueDescriptor(value := initialCopy)
 		);
 		assertions.ThatBool(
@@ -3173,12 +3154,12 @@ END_VAR]]></Declaration>
 		_FactoryWorkflow.Execute();
 		assertions.ThatBool(
 			actual := live.AsByte() = BYTE#5,
-			message := "Workflow reset must restore an owned array in place"
+			message := "Workflow reset must restore an owned variable in place"
 		).IsTrue();
-		live := scope.GetOwnedVariableElement(name := 'Limits', index := 0);
+		live := scope.GetOwnedVariableElement(name := 'Flags');
 		assertions.ThatBool(
 			actual := live.AsByte() = BYTE#2,
-			message := "Source bounds must map to zero-based declaration indices"
+			message := "Reset must restore each owned variable from its own initial value"
 		).IsTrue();
 	END_IF
 __CATCH
@@ -3196,27 +3177,26 @@ assertions.ThatBool(
 ).IsTrue();]]></ST>
       </Implementation>
     </Method>
-    <Method Name="testArrayValidation" Id="{c0b67d55-8aff-4a4a-b740-76f409bc9946}" FolderPath="Service methods\">
+    <Method Name="testDeclarationValidation" Id="{c0b67d55-8aff-4a4a-b740-76f409bc9946}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
-Checks singleton shape and rejects invalid declarations, indices, destinations and unknown factory types.
+Checks a scalar declaration and rejects invalid declarations, element access, destinations and unknown factory types.
 
 Uses persistent workflow ownership and synthetic values in one task.
 assertions — Valid assertion context borrowed from the active case.
 *)
-METHOD PRIVATE testArrayValidation
+METHOD PRIVATE testDeclarationValidation
 VAR_INPUT
 	assertions : REFERENCE TO TOF_Testing.Assertions;
 END_VAR
 VAR
-	single : ARRAY [0..0] OF __SYSTEM.AnyType;
-	mixed : ARRAY [0..1] OF __SYSTEM.AnyType;
 	flag : BYTE := BYTE#1;
 	number : USINT := USINT#42;
+	wide : INT := INT#42;
 	element : TOF_Core.GENERIC_VALUE;
 	node : TOF_Workflow.IWorkflowElement;
 	position : DINT;
 	bindingName : STRING;
-	declaration : TOF_Workflow.VARIABLE_DECLARATION;
+	variable : TOF_Core.GENERIC_VALUE;
 	more : BOOL;
 	caught : BOOL;
 	exceptionCode : __SYSTEM.ExceptionCode;
@@ -3225,19 +3205,16 @@ VAR
 	i : DINT;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[single[0] := TOF_Workflow.Workflows.GetBorrowedValueDescriptor(value := flag);
-_ArrayValidation.CreateLocalArray(name := 'One', initialValues := ADR(single[0]), elementCount := 1);
+        <ST><![CDATA[_ArrayValidation.CreateLocalVariable(name := 'One', initialValue := flag);
 more := _ArrayValidation.ReadNextVariableDeclaration(
 	position := position,
 	name => bindingName,
-	declaration => declaration
+	variable => variable
 );
 assertions.ThatBool(
-	actual := more AND_THEN declaration.IsArray AND_THEN declaration.ElementCount = 1,
-	message := "A one-element array must preserve its shape"
+	actual := more AND_THEN bindingName = 'One' AND_THEN variable.Size = 1,
+	message := "A declared scalar must preserve its storage size"
 ).IsTrue();
-mixed[0] := single[0];
-mixed[1] := TOF_Workflow.Workflows.GetBorrowedValueDescriptor(value := number);
 
 FOR i := 1 TO 7 DO
 	caught := FALSE;
@@ -3245,18 +3222,20 @@ FOR i := 1 TO 7 DO
 	__TRY
 		CASE i OF
 			1:
-				_ArrayValidation.CreateLocalArray(name := 'Bad', initialValues := ADR(mixed[0]), elementCount := 2);
+				_ArrayValidation.CreateLocalVariable(name := '', initialValue := number);
 			2:
-				_ArrayValidation.CreateLocalArray(name := 'Bad', initialValues := 0, elementCount := 0);
+				_ArrayValidation.CreateLocalVariableFromBuffer(name := 'Bad', typeName := 'USINT', initialData := 0);
 			3:
-				element := _ArrayValidation.GetOwnedVariableElement(name := 'One', index := -1);
+				element := _ArrayValidation.GetOwnedVariableElement(name := 'Missing');
 			4:
-				element := _ArrayValidation.GetOwnedVariableElement(name := 'One', index := 1);
+				_ArrayValidation.CopyInitialElement(
+					name := 'Missing',
+					destination := TOF_Workflow.Workflows.GetBorrowedValueDescriptor(value := number)
+				);
 			5:
 				_ArrayValidation.CopyInitialElement(
 					name := 'One',
-					index := 0,
-					destination := TOF_Workflow.Workflows.GetBorrowedValueDescriptor(value := number)
+					destination := TOF_Workflow.Workflows.GetBorrowedValueDescriptor(value := wide)
 				);
 			6:
 				node := TOF_Workflow.Workflows.CreateElement(
@@ -3286,11 +3265,11 @@ END_FOR
 more := _ArrayValidation.ReadNextVariableDeclaration(
 	position := position,
 	name => bindingName,
-	declaration => declaration
+	variable => variable
 );
 assertions.ThatBool(actual := more, message := "Invalid definitions must not add dictionary entries").IsFalse();
 assertions.ThatBool(
-	actual := number = USINT#42,
+	actual := wide = INT#42,
 	message := "Incorrect destination type must leave its bytes unchanged"
 ).IsTrue();
 _ArrayValidation.DisposeDynamicChildren();]]></ST>
@@ -3298,7 +3277,7 @@ _ArrayValidation.DisposeDynamicChildren();]]></ST>
     </Method>
     <Method Name="testWriteConfiguration" Id="{c20c2bfa-8c1e-4a82-a125-8f08bdad54b0}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
-Checks nested workflow serialization and the shape of a singleton array.
+Checks nested workflow serialization and the fields of a scalar declaration.
 
 Checks v1 fields directly in the writer output after modifying the live declaration.
 assertions — Valid assertion context borrowed from the active case.
@@ -3309,7 +3288,6 @@ VAR_INPUT
 END_VAR
 VAR
 	initial : UINT := 5;
-	element : __SYSTEM.AnyType;
 	live : TOF_Core.GENERIC_VALUE;
 	number : POINTER TO UINT;
 	document : Tc3_JsonXml.SJsonValue;
@@ -3322,9 +3300,8 @@ END_VAR]]></Declaration>
 _WriteWorkflow.SetRootActivity(rootActivity := _WriteSequence);
 _WriteDelay.Name := "Delay step";
 _WriteDelay.ExecutionTimeout := T#7S;
-element := TOF_Workflow.Workflows.GetBorrowedValueDescriptor(value := initial);
-_WriteDelay.CreateLocalArray(name := 'Limits', initialValues := ADR(element), elementCount := 1);
-live := _WriteDelay.GetOwnedVariableElement(name := 'Limits', index := 0);
+_WriteDelay.CreateLocalVariable(name := 'Limit', initialValue := initial);
+live := _WriteDelay.GetOwnedVariableElement(name := 'Limit');
 number := live.Address;
 number^ := 9;
 _ConfigWriter.Serialize(source := _WriteWorkflow, document := _ConfigDocument);
@@ -3369,7 +3346,7 @@ assertions.ThatBool(
 declaration := _ConfigParser.GetArrayValueByIdx(v := field, idx := 0);
 field := _ConfigParser.FindMember(v := declaration, member := 'name');
 assertions.ThatBool(
-	actual := field <> 0 AND_THEN _ConfigParser.GetString(v := field) = 'Limits',
+	actual := field <> 0 AND_THEN _ConfigParser.GetString(v := field) = 'Limit',
 	message := "Write the declared variable name"
 ).IsTrue();
 field := _ConfigParser.FindMember(v := declaration, member := 'type');
@@ -3379,10 +3356,9 @@ assertions.ThatBool(
 ).IsTrue();
 field := _ConfigParser.FindMember(v := declaration, member := 'initialValue');
 assertions.ThatBool(
-	actual := field <> 0 AND_THEN _ConfigParser.IsArray(v := field) AND_THEN _ConfigParser.GetArraySize(v := field) = 1,
-	message := "Preserve singleton array shape"
+	actual := field <> 0 AND_THEN NOT _ConfigParser.IsArray(v := field),
+	message := "Write a scalar initial value without an array"
 ).IsTrue();
-field := _ConfigParser.GetArrayValueByIdx(v := field, idx := 0);
 assertions.ThatBool(
 	actual := _ConfigParser.GetUint(v := field) = 5,
 	message := "Serialize the reset image"
@@ -3475,7 +3451,7 @@ END_IF
 
 expectedComparer := _BindingExternal;
 assertions.ThatBool(
-	actual := comparison <> 0 AND_THEN actualComparer = expectedComparer AND_THEN comparison.Evaluate(activity := 0),
+	actual := comparison <> 0 AND_THEN actualComparer = expectedComparer AND_THEN comparison.Evaluate(),
 	message := "The v1 external key must restore the exact resolver comparer and its literal comparison"
 ).IsTrue();
 
@@ -3638,7 +3614,7 @@ assertions.ThatBool(
 _BindingComparer.SetComparer(comparer := _BindingExternal);
 actualComparer := _BindingComparer.Comparer;
 assertions.ThatBool(
-	actual := actualComparer = expectedComparer AND_THEN _BindingComparer.Evaluate(activity := 0),
+	actual := actualComparer = expectedComparer AND_THEN _BindingComparer.Evaluate(),
 	message := "SetComparer must keep the runtime comparer and its configured operands"
 ).IsTrue();
 
@@ -3663,7 +3639,7 @@ assertions.ThatBool(
 _BindingComparer.SetComparer(comparer := 0);
 actualComparer := _BindingComparer.Comparer;
 assertions.ThatBool(
-	actual := actualComparer = 0 AND_THEN _BindingComparer.Evaluate(activity := 0),
+	actual := actualComparer = 0 AND_THEN _BindingComparer.Evaluate(),
 	message := "A zero comparer must select automatic comparison of the existing operands"
 ).IsTrue();
 
@@ -3850,7 +3826,6 @@ VAR
 	firstLimit : UINT := 4;
 	secondLimit : UINT := 8;
 	mutated : UINT := 77;
-	limits : ARRAY [0..1] OF __SYSTEM.AnyType;
 	embeddedTask : POINTER TO WorkflowBindingTask;
 	embeddedComparer : POINTER TO WorkflowBindingTask;
 	ifElse : TOF_Workflow.IIfElseActivity;
@@ -3884,9 +3859,8 @@ END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[_LoadSource.CreateLocalVariable(name := 'LocalStep', initialValue := workflowStep);
 _LoadSource.BindPlcVariable(name := 'External', plcVariable := _LoadExternal);
-limits[0] := TOF_Workflow.Workflows.GetBorrowedValueDescriptor(value := firstLimit);
-limits[1] := TOF_Workflow.Workflows.GetBorrowedValueDescriptor(value := secondLimit);
-_LoadIf.CreateLocalArray(name := 'Limits', initialValues := ADR(limits[0]), elementCount := 2);
+_LoadIf.CreateLocalVariable(name := 'FirstLimit', initialValue := firstLimit);
+_LoadIf.CreateLocalVariable(name := 'SecondLimit', initialValue := secondLimit);
 _LoadIf.CreateLocalVariable(name := 'LocalStep', initialValue := initialStep);
 
 _LoadIf.CreateLocalVariable(name := 'Threshold', initialValue := initialStep);
@@ -3951,9 +3925,8 @@ rootNode := _ConfigParser.FindMember(v := document, member := 'root');
 conditionNode := _ConfigParser.FindMember(v := rootNode, member := 'condition');
 variablesNode := _ConfigParser.FindMember(v := conditionNode, member := 'variables');
 assertions.ThatBool(
-	actual := variablesNode <> 0 AND_THEN _ConfigParser.IsArray(v := variablesNode)
-		AND_THEN _ConfigParser.GetArraySize(v := variablesNode) = 0,
-	message := "V1 serialization must preserve the empty variables array on a condition"
+	actual := variablesNode = 0,
+	message := "V1 serialization must omit the variables field on a condition"
 ).IsTrue();
 _BindLoadVariables := FALSE;
 
@@ -4112,7 +4085,7 @@ IF _Loaded <> 0 THEN
 		message := "Loaded workflow must execute embedded and external tasks and branch assignment"
 	).IsTrue();
 	assertions.ThatBool(
-		actual := loadedCondition <> 0 AND_THEN NOT loadedCondition.Evaluate(activity := 0),
+		actual := loadedCondition <> 0 AND_THEN NOT loadedCondition.Evaluate(),
 		message := "Loaded nested comparison must detect the new mismatch between LocalStep and Threshold"
 	).IsTrue();
 
@@ -4124,12 +4097,12 @@ IF _Loaded <> 0 THEN
 	).IsTrue();
 
 	IF ready THEN
-		localStep := rootScope.GetOwnedVariableElement(name := 'LocalStep', index := 0);
-		limitElement := rootScope.GetOwnedVariableElement(name := 'Limits', index := 1);
-		thresholdElement := rootScope.GetOwnedVariableElement(name := 'Threshold', index := 0);
+		localStep := rootScope.GetOwnedVariableElement(name := 'LocalStep');
+		limitElement := rootScope.GetOwnedVariableElement(name := 'SecondLimit');
+		thresholdElement := rootScope.GetOwnedVariableElement(name := 'Threshold');
 		assertions.ThatBool(
 			actual := localStep.AsUInt() = 11 AND_THEN limitElement.AsUInt() = 8 AND_THEN thresholdElement.AsUInt() = 3,
-			message := "Loaded execution must update target declaration and preserve the activity array and threshold values"
+			message := "Loaded execution must update target declaration and preserve the activity limit and threshold values"
 		).IsTrue();
 
 		limitElement.ChangeValueByAny(value := mutated);
@@ -4164,7 +4137,7 @@ TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();]]></ST>
       </Implementation>
     </Method>
     <Method Name="checkConditionDeclarationsInConfiguration" Id="{120a39d6-dfbd-4457-b997-d4d87ca5bacd}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(* Loads independent v1 input with an activity declaration, then rejects nested condition scalars and arrays. *)
+      <Declaration><![CDATA[(* Loads a condition without variables, then rejects empty, scalar and array legacy fields. *)
 METHOD PRIVATE checkConditionDeclarationsInConfiguration
 VAR_INPUT
 	assertions : REFERENCE TO TOF_Testing.Assertions;
@@ -4178,7 +4151,7 @@ VAR
 	i : DINT;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[FOR i := 0 TO 2 DO
+        <ST><![CDATA[FOR i := 0 TO 3 DO
 	variablesField := '';
 
 	CASE i OF
@@ -4186,6 +4159,8 @@ END_VAR]]></Declaration>
 			variablesField := '"variables":[{"name":"Limit","type":"DINT","initialValue":30}],';
 		2:
 			variablesField := '"variables":[{"name":"Limit","type":"DINT","initialValue":[30]}],';
+		3:
+			variablesField := '"variables":[],';
 	END_CASE
 
 	_ConfigDocument := '';
@@ -4213,7 +4188,7 @@ END_VAR]]></Declaration>
 		);
 		rejected := exception <> 0 AND_THEN __QUERYINTERFACE(exception, configurationError)
 			AND_THEN exception.GetMessage() =
-				"Condition variables must be empty. Migrate declarations to an Activity or Workflow.";
+				"Condition variables are not supported. Move declarations to an Activity or Workflow.";
 	__ENDTRY
 
 	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
@@ -4234,7 +4209,7 @@ END_VAR]]></Declaration>
 	ELSE
 		assertions.ThatBool(
 			actual := rejected AND_THEN _Loaded = 0,
-			message := "A declaration on the nested condition must raise a configuration error"
+			message := "A variables field on the nested condition must raise a configuration error"
 		).IsTrue();
 	END_IF
 
@@ -4299,7 +4274,7 @@ assertions.ThatBool(
 ).IsTrue();
 
 IF scope <> 0 THEN
-	target := scope.GetOwnedVariableElement(name := 'Target', index := 0);
+	target := scope.GetOwnedVariableElement(name := 'Target');
 	assertions.ThatBool(actual := target.AsDInt() = 20, message := "Restore the wait's initial Target of 20").IsTrue();
 	assertions.ThatBool(actual := _Loaded.RequestStart(), message := "Start the reloaded wait").IsTrue();
 	_Loaded.Execute();

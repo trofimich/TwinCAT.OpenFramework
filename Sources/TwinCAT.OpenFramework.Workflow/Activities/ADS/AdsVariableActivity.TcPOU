@@ -7,42 +7,48 @@ SPDX-License-Identifier: MIT
 License: https://opensource.org/license/mit
 *)
 
-(* Shared implementation for the two ADS variable activities. *)
+(* Shared address resolution and request lifecycle for the ADS variable activities. *)
 
 {attribute 'hide'}
 {attribute 'no_explicit_call' := 'do not call this function block directly'}
 FUNCTION_BLOCK ABSTRACT AdsVariableActivity EXTENDS Activity IMPLEMENTS TOF_Core.IConfigurationSerializable
 VAR CONSTANT
-	_MaximumValueSize : UDINT := 4096; // Maximum ADS payload copied in a single scan.
+	_MaximumValueSize : UDINT := 4096; // Maximum ADS payload size supported per request.
 END_VAR
 VAR
+	{attribute 'hide'}
 	_AmsNetId : Tc2_System.T_AmsNetId;
+	{attribute 'hide'}
 	_AmsPort : Tc2_System.T_AmsPort;
+	{attribute 'hide'}
 	_SymbolPath : STRING(255);
+	{attribute 'hide'}
 	_IndexGroup : UDINT;
+	{attribute 'hide'}
 	_IndexOffset : UDINT;
 	{attribute 'hide'}
-	_VariableName : STRING;
 	_AdsTimeout : TIME;
 
-	_GetHandle : Tc2_System.ADSRDWRTEX;
-	_Read : Tc2_System.ADSREADEX;
-	_Write : Tc2_System.ADSWRITE;
+	{attribute 'hide'}
+	_ReadSymbolInfo : Tc2_Utilities.PLC_ReadSymInfoByName;
 
-	_Phase : ADS_VARIABLE_TRANSFER_PHASE;
+	{attribute 'hide'}
+	_Phase : ADS_REQUEST_PHASE;
+	{attribute 'hide'}
 	_CommandPending : BOOL;
-	_TransferFinished : BOOL;
-	_HandleAcquired : BOOL;
-	_Handle : UDINT;
-	_ValueType : TOF_Core.GENERIC_TYPE_CLASS;
-	_ArrayDeclaration : VARIABLE_DECLARATION;
-	_ValueSize : UDINT;
-	_ValueBytes : ARRAY [0.._MaximumValueSize - 1] OF BYTE;
+	{attribute 'hide'}
+	_RequestIndexGroup : UDINT;
+	{attribute 'hide'}
+	_RequestIndexOffset : UDINT;
 
-	_FailurePhase : ADS_VARIABLE_TRANSFER_PHASE;
-	_AdsErrorCode : UDINT;
-	_ReleaseErrorCode : UDINT;
-	_ShortReply : BOOL;
+	{attribute 'hide'}
+	_ExpectedType : TOF_Core.GENERIC_TYPE_CLASS;
+	{attribute 'hide'}
+	_ExpectedWriteSize : UDINT;
+	{attribute 'hide'}
+	_ExpectedReadSize : UDINT;
+	{attribute 'hide'}
+	_ReceivedByteCount : UDINT;
 END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
@@ -50,256 +56,163 @@ END_VAR]]></Declaration>
     <Folder Name="Members to override" Id="{be63aa6d-9af2-426e-b09d-88eae3f0dc0b}" />
     <Folder Name="Overriden members" Id="{abfe2f0f-7f50-43f6-abae-ce3edd505600}" />
     <Folder Name="Service members" Id="{218fcca2-5f5c-41f0-af91-d5b16482c178}" />
-    <Method Name="advanceHandleLookup" Id="{20504add-d14e-4824-b4c4-9fdd74406acb}" FolderPath="Service members\">
-      <Declaration><![CDATA[METHOD PRIVATE advanceHandleLookup]]></Declaration>
+    <Method Name="AreReadWriteVariablesCompatible" Id="{ceba928c-3b24-4240-af0a-865503ce420c}" FolderPath="Service members\">
+      <Declaration><![CDATA[(* Checks that read-write source and target share a type class and, for non-strings, byte size. *)
+METHOD PROTECTED FINAL AreReadWriteVariablesCompatible : BOOL
+VAR_INPUT
+	source : TOF_Core.GENERIC_VALUE;
+	target : TOF_Core.GENERIC_VALUE;
+END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[_GetHandle(
-	NETID := _AmsNetId,
-	PORT := _AmsPort,
-	IDXGRP := Tc2_System.ADSIGRP_SYM_HNDBYNAME,
-	IDXOFFS := 0,
-	WRITELEN := TO_UDINT(Tc2_Standard.LEN(STR := _SymbolPath)) + 1,
-	READLEN := SIZEOF(_Handle),
-	SRCADDR := ADR(_SymbolPath),
-	DESTADDR := ADR(_Handle),
-	WRTRD := NOT _CommandPending,
-	TMOUT := _AdsTimeout
-);
-_CommandPending := _GetHandle.BUSY;
-
-IF _CommandPending THEN
+        <ST><![CDATA[IF source.TypeClass <> target.TypeClass THEN
 	RETURN;
 END_IF
 
-IF _GetHandle.ERR THEN
-	recordAdsError(errorCode := _GetHandle.ERRID);
-ELSIF _GetHandle.COUNT_R <> SIZEOF(_Handle) THEN
-	_ShortReply := TRUE;
-	recordAdsError(errorCode := 0);
-END_IF
-
-_GetHandle(WRTRD := FALSE);
-
-IF _FailurePhase = ADS_VARIABLE_TRANSFER_PHASE.IDLE THEN
-	_HandleAcquired := TRUE;
-	_Phase := ADS_VARIABLE_TRANSFER_PHASE.TRANSFERRING_VALUE;
+IF isStringType(typeClass := source.TypeClass) THEN
+	AreReadWriteVariablesCompatible := TRUE;
 ELSE
-	_Handle := 0;
-	_Phase := ADS_VARIABLE_TRANSFER_PHASE.FINISHED;
+	AreReadWriteVariablesCompatible := source.Size = target.Size;
 END_IF]]></ST>
       </Implementation>
     </Method>
-    <Method Name="advanceTransfer" Id="{c87d7628-023c-445c-9ee6-30183879f217}" FolderPath="Service members\">
-      <Declaration><![CDATA[METHOD PRIVATE advanceTransfer : BOOL
-VAR_INPUT
-	allowValueRequest : BOOL;
-END_VAR]]></Declaration>
+    <Method Name="CaptureVariables" Id="{ed850522-03ba-4fd4-8064-5d7fc18ff2c9}" FolderPath="Members to override\">
+      <Declaration><![CDATA[(*!
+<summary>Finds the workflow variables and prepares the expected payload before the first work step.</summary>
+<description>
+Throws a workflow configuration exception for a missing, unsupported or incompatible workflow variable.
+Writes snapshot their payload here.
+</description>
+*)
+METHOD PROTECTED ABSTRACT CaptureVariables]]></Declaration>
       <Implementation>
-        <ST><![CDATA[CASE _Phase OF
-	ADS_VARIABLE_TRANSFER_PHASE.ACQUIRING_HANDLE:
-		IF allowValueRequest OR_ELSE _CommandPending THEN
-			advanceHandleLookup();
-		ELSE
-			_Phase := ADS_VARIABLE_TRANSFER_PHASE.FINISHED;
-		END_IF
-
-	ADS_VARIABLE_TRANSFER_PHASE.TRANSFERRING_VALUE:
-		IF allowValueRequest OR_ELSE _CommandPending THEN
-			advanceValueRequest();
-		ELSE
-			finishValuePhase();
-		END_IF
-
-	ADS_VARIABLE_TRANSFER_PHASE.RELEASING_HANDLE:
-		IF advanceWrite(
-			indexGroup := Tc2_System.ADSIGRP_SYM_RELEASEHND,
-			indexOffset := 0,
-			data := ADR(_Handle),
-			byteCount := SIZEOF(_Handle)
-		) THEN
-			_HandleAcquired := FALSE;
-			_Handle := 0;
-			_Phase := ADS_VARIABLE_TRANSFER_PHASE.FINISHED;
-		END_IF
-END_CASE
-
-advanceTransfer := _Phase = ADS_VARIABLE_TRANSFER_PHASE.IDLE
-	OR_ELSE _Phase = ADS_VARIABLE_TRANSFER_PHASE.FINISHED;]]></ST>
+        <ST><![CDATA[]]></ST>
       </Implementation>
     </Method>
-    <Method Name="advanceValueRequest" Id="{e7936914-e210-48cf-999e-be878bf38f0f}" FolderPath="Service members\">
-      <Declaration><![CDATA[METHOD PRIVATE advanceValueRequest
+    <Method Name="CaptureWritePayload" Id="{883959ee-0ee2-490d-a6dd-26e108dd5f97}" FolderPath="Service members\">
+      <Declaration><![CDATA[(*!
+<summary>Snapshots a scalar or null-terminated string source into the outgoing write buffer.</summary>
+<description>
+For strings, validates a null terminator inside the source buffer and sends only the string plus terminator.
+</description>
+*)
+METHOD PROTECTED FINAL CaptureWritePayload
+VAR_INPUT
+	source : TOF_Core.GENERIC_VALUE;
+	destination : POINTER TO BYTE;
+END_VAR
 VAR
-	indexGroup : UDINT;
-	indexOffset : UDINT;
+	payloadSize : UDINT;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF _HandleAcquired THEN
-	indexGroup := Tc2_System.ADSIGRP_SYM_VALBYHND;
-	indexOffset := _Handle;
-ELSE
-	indexGroup := _IndexGroup;
-	indexOffset := _IndexOffset;
-END_IF
-
-IF ReadsAdsValue THEN
-	_Read(
-		NETID := _AmsNetId,
-		PORT := _AmsPort,
-		IDXGRP := indexGroup,
-		IDXOFFS := indexOffset,
-		LEN := _ValueSize,
-		DESTADDR := ADR(_ValueBytes),
-		READ := NOT _CommandPending,
-		TMOUT := _AdsTimeout
-	);
-	_CommandPending := _Read.BUSY;
-
-	IF _CommandPending THEN
+        <ST><![CDATA[IF isStringType(typeClass := source.TypeClass) THEN
+	IF NOT tryMeasureStringBytes(
+		data := source.Address,
+		byteCapacity := TO_UDINT(source.Size),
+		isWide := source.TypeClass = TOF_Core.GENERIC_TYPE_CLASS.STRING_16,
+		stringBytes => payloadSize
+	) THEN
+		WorkflowExceptions.ThrowWorkflowConfiguration(
+			sourceNamespaceName := NamespaceName,
+			sourceClassName := ClassName,
+			sourcePOUName := __POUNAME(),
+			sourcePosition := __POSITION(),
+			message := "ADS source string is not null-terminated within its buffer"
+		);
 		RETURN;
 	END_IF
-
-	IF _Read.ERR THEN
-		recordAdsError(errorCode := _Read.ERRID);
-	ELSIF _Read.COUNT_R <> _ValueSize THEN
-		_ShortReply := TRUE;
-		recordAdsError(errorCode := 0);
-	END_IF
-
-	_Read(READ := FALSE);
-ELSIF NOT advanceWrite(
-	indexGroup := indexGroup,
-	indexOffset := indexOffset,
-	data := ADR(_ValueBytes),
-	byteCount := _ValueSize
-) THEN
-	RETURN;
-END_IF
-
-_TransferFinished := TRUE;
-finishValuePhase();]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="advanceWrite" Id="{e4200b3c-9796-4c71-9da6-41e03e922df4}" FolderPath="Service members\">
-      <Declaration><![CDATA[METHOD PRIVATE advanceWrite : BOOL
-VAR_INPUT
-	indexGroup : UDINT;
-	indexOffset : UDINT;
-	data : PVOID;
-	byteCount : UDINT;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[_Write(
-	NETID := _AmsNetId,
-	PORT := _AmsPort,
-	IDXGRP := indexGroup,
-	IDXOFFS := indexOffset,
-	LEN := byteCount,
-	SRCADDR := data,
-	WRITE := NOT _CommandPending,
-	TMOUT := _AdsTimeout
-);
-_CommandPending := _Write.BUSY;
-
-IF _CommandPending THEN
-	RETURN;
-END_IF
-
-IF _Write.ERR THEN
-	recordAdsError(errorCode := _Write.ERRID);
-END_IF
-
-_Write(WRITE := FALSE);
-advanceWrite := TRUE;]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="checkTransferFailure" Id="{eb1a1712-3be0-41ac-89eb-3212709ea1ea}" FolderPath="Service members\">
-      <Declaration><![CDATA[METHOD PRIVATE checkTransferFailure
-VAR
-	message : TOF_Core.ERROR_MESSAGE;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[IF _FailurePhase = ADS_VARIABLE_TRANSFER_PHASE.IDLE THEN
-	RETURN;
-END_IF
-
-IF _ShortReply THEN
-	message := TOF_Core.WideStrings.Concat255("Invalid ADS reply length during ", TO_WSTRING(_FailurePhase));
 ELSE
-	message := TOF_Core.WideStrings.Concat255(
-		"ADS error ", TO_WSTRING(_AdsErrorCode), " during ", TO_WSTRING(_FailurePhase)
-	);
+	payloadSize := TO_UDINT(source.Size);
 END_IF
 
-IF _FailurePhase <> ADS_VARIABLE_TRANSFER_PHASE.RELEASING_HANDLE AND_THEN _ReleaseErrorCode <> 0 THEN
-	message := TOF_Core.WideStrings.Concat255(message, ". Handle release error ", TO_WSTRING(_ReleaseErrorCode));
-END_IF
-
-TOF_Core.Exceptions.ThrowStandard(
-	sourceNamespaceName := NamespaceName,
-	sourceClassName := ClassName,
-	sourcePOUName := __POUNAME(),
-	sourcePosition := __POSITION(),
-	message := message,
-	errorCode := _AdsErrorCode
-);]]></ST>
+_ExpectedType := source.TypeClass;
+_ExpectedWriteSize := payloadSize;
+Tc2_System.MEMCPY(destAddr := destination, srcAddr := source.Address, n := payloadSize);]]></ST>
       </Implementation>
     </Method>
-    <Method Name="ConfigureTransfer" Id="{db56b89b-36ce-428a-95e6-766ebceb1f52}" FolderPath="Service members\">
-      <Declaration><![CDATA[(*!
-<summary>Validates and stores one complete transfer configuration.</summary>
-*)
-METHOD PROTECTED FINAL ConfigureTransfer
+    <Method Name="ConfigureIndexAddress" Id="{45eee56d-e478-43a5-bd96-229195df01bf}" FolderPath="Service members\">
+      <Declaration><![CDATA[(* Validates and stores a numeric ADS index group/offset address configuration. *)
+METHOD PROTECTED FINAL ConfigureIndexAddress
 VAR_INPUT
 	amsNetId : Tc2_System.T_AmsNetId;
 	amsPort : Tc2_System.T_AmsPort;
-	useSymbolPath : BOOL;
-	symbolPath : STRING(255) := '';
-	indexGroup : UDINT := 0;
-	indexOffset : UDINT := 0;
-	variableName : STRING;
+	indexGroup : UDINT;
+	indexOffset : UDINT;
 	adsTimeout : TIME;
-END_VAR
-VAR
-	ownerWorkflow : IWorkflow;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[ownerWorkflow := Workflow;
+        <ST><![CDATA[validateAndStoreAddress(
+	amsNetId := amsNetId,
+	amsPort := amsPort,
+	useSymbolPath := FALSE,
+	symbolPath := '',
+	indexGroup := indexGroup,
+	indexOffset := indexOffset,
+	adsTimeout := adsTimeout
+);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="ConfigureSymbolAddress" Id="{8a226653-f0b0-40c7-84c1-17db7ff59308}" FolderPath="Service members\">
+      <Declaration><![CDATA[(* Validates and stores a symbolic ADS address configuration. *)
+METHOD PROTECTED FINAL ConfigureSymbolAddress
+VAR_INPUT
+	amsNetId : Tc2_System.T_AmsNetId;
+	amsPort : Tc2_System.T_AmsPort;
+	symbolPath : STRING(255);
+	adsTimeout : TIME;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[validateAndStoreAddress(
+	amsNetId := amsNetId,
+	amsPort := amsPort,
+	useSymbolPath := TRUE,
+	symbolPath := symbolPath,
+	indexGroup := 0,
+	indexOffset := 0,
+	adsTimeout := adsTimeout
+);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="CopyToWorkflowVariable" Id="{7d801de4-59c6-44a4-a565-ae625f9a9181}" FolderPath="Service members\">
+      <Declaration><![CDATA[(*!
+<summary>Copies the validated reply payload into a named workflow variable.</summary>
+<description>
+Throws a workflow configuration exception if the workflow variable changed its type or capacity during execution.
+String targets are zero-padded past their null terminator so no stale bytes remain.
+</description>
+*)
+METHOD PROTECTED FINAL CopyToWorkflowVariable
+VAR_INPUT
+	name : STRING;
+	data : PVOID;
+END_VAR
+VAR
+	destination : TOF_Core.GENERIC_VALUE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[destination := GetWorkflowVariable(name := name);
 
-IF State <> WORKFLOW_ELEMENT_STATE.PASSIVE_READY OR_ELSE (ownerWorkflow <> 0 AND_THEN ownerWorkflow.Busy) THEN
+IF destination.TypeClass <> _ExpectedType OR_ELSE destination.Size <> _ExpectedReadSize THEN
 	WorkflowExceptions.ThrowWorkflowConfiguration(
 		sourceNamespaceName := NamespaceName,
 		sourceClassName := ClassName,
 		sourcePOUName := __POUNAME(),
 		sourcePosition := __POSITION(),
-		message := "Cannot configure an ADS activity outside PASSIVE_READY or while the workflow is busy"
+		message := "The ADS read destination changed representation during execution"
 	);
+	RETURN;
 END_IF
 
-IF amsPort = 0 OR_ELSE variableName = '' OR_ELSE adsTimeout <= TOF_Core.Times.MIN_VALUE
-	OR_ELSE (useSymbolPath AND_THEN symbolPath = '')
-THEN
-	WorkflowExceptions.ThrowWorkflowConfiguration(
-		sourceNamespaceName := NamespaceName,
-		sourceClassName := ClassName,
-		sourcePOUName := __POUNAME(),
-		sourcePosition := __POSITION(),
-		message := "ADS configuration requires a port, a variable name, a positive timeout and any selected symbol path"
-	);
-END_IF
-
-_AmsNetId := amsNetId;
-_AmsPort := amsPort;
-_SymbolPath := symbolPath;
-_IndexGroup := indexGroup;
-_IndexOffset := indexOffset;
-_VariableName := variableName;
-_AdsTimeout := adsTimeout;]]></ST>
+IF isStringType(typeClass := _ExpectedType) THEN
+	Tc2_System.MEMSET(destAddr := destination.Address, fillByte := 0, n := _ExpectedReadSize);
+	Tc2_System.MEMCPY(destAddr := destination.Address, srcAddr := data, n := _ReceivedByteCount);
+ELSE
+	Tc2_System.MEMCPY(destAddr := destination.Address, srcAddr := data, n := _ExpectedReadSize);
+END_IF]]></ST>
       </Implementation>
     </Method>
     <Method Name="Deserialize" Id="{3621ac81-1db5-4bc8-8313-678ea73bb84a}">
       <Declaration><![CDATA[(*!
-<summary>Restores the configuration and registers the required local operand.</summary>
+<summary>Restores the configuration and registers the required workflow variables.</summary>
 <description>
 Borrows the reader, document node and context for this call. Discard the partial instance if the call fails.
 </description>
@@ -321,7 +234,6 @@ VAR
 	symbolPath : STRING(255);
 	indexGroup : UDINT;
 	indexOffset : UDINT;
-	variableName : STRING;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[workflowContext := WorkflowConfiguration.ResolveDeserializationContext(context := context);
@@ -345,10 +257,6 @@ reader.ReadValue(
 	data := ADR(adsTimeout),
 	size := SIZEOF(adsTimeout)
 );
-variableName := WorkflowConfiguration.ReadString(
-	reader := reader,
-	node := reader.GetField(node := node, name := SEL(ReadsAdsValue, 'source', 'target'))
-);
 
 symbolNode := reader.FindField(node := node, name := 'symbolPath');
 groupNode := reader.FindField(node := node, name := 'indexGroup');
@@ -371,6 +279,12 @@ IF symbolNode.Handle <> 0 THEN
 		valueType := TOF_Core.CONFIGURATION_VALUE_TYPE.TYPE_STRING,
 		data := ADR(symbolPath),
 		size := SIZEOF(symbolPath)
+	);
+	ConfigureSymbolAddress(
+		amsNetId := amsNetId,
+		amsPort := amsPort,
+		symbolPath := symbolPath,
+		adsTimeout := adsTimeout
 	);
 ELSE
 	IF groupNode.Handle = 0 OR_ELSE offsetNode.Handle = 0 THEN
@@ -396,89 +310,136 @@ ELSE
 		data := ADR(indexOffset),
 		size := SIZEOF(indexOffset)
 	);
+	ConfigureIndexAddress(
+		amsNetId := amsNetId,
+		amsPort := amsPort,
+		indexGroup := indexGroup,
+		indexOffset := indexOffset,
+		adsTimeout := adsTimeout
+	);
 END_IF
 
-ConfigureTransfer(
-	amsNetId := amsNetId,
-	amsPort := amsPort,
-	useSymbolPath := symbolNode.Handle <> 0,
-	symbolPath := symbolPath,
-	indexGroup := indexGroup,
-	indexOffset := indexOffset,
-	variableName := variableName,
-	adsTimeout := adsTimeout
-);
-workflowContext.RegisterVariableRequirement(scope := THIS^, name := variableName);]]></ST>
+ReadWorkflowVariableNames(reader := reader, node := node, workflowContext := workflowContext);]]></ST>
       </Implementation>
     </Method>
-    <Method Name="findArrayDeclaration" Id="{ecda3e33-6c74-4367-b498-a96df2f2ea08}" FolderPath="Service members\">
-      <Declaration><![CDATA[(* Gets the shape of the already resolved payload without bypassing binding precedence. *)
-METHOD PRIVATE findArrayDeclaration : BOOL
+    <Property Name="DiscardsReplyOnCancel" Id="{d8ce4519-d1b3-4add-a1d8-d463d6c3d0a3}" FolderPath="Members to override\">
+      <Declaration><![CDATA[(*!
+<summary>Indicates whether a completed data request is discarded if cancelled while in flight.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY PROTECTED DiscardsReplyOnCancel : BOOL]]></Declaration>
+      <Get Name="Get" Id="{52ed1fbe-91e0-4080-a95c-6d6cc1668128}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="ExpectedReadSize" Id="{cccb6044-4883-43bc-aaeb-57a765a3dd79}" FolderPath="Service members\">
+      <Declaration><![CDATA[(* Byte capacity requested for an incoming read reply. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY PROTECTED FINAL ExpectedReadSize : UDINT]]></Declaration>
+      <Get Name="Get" Id="{4b173a4c-8f94-41d6-939d-496231e2b507}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[ExpectedReadSize := _ExpectedReadSize;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="ExpectedWriteSize" Id="{dbeed6af-be3c-45dc-b511-b18027a58d5e}" FolderPath="Service members\">
+      <Declaration><![CDATA[(* Exact byte count of the snapshotted outgoing write payload. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY PROTECTED FINAL ExpectedWriteSize : UDINT]]></Declaration>
+      <Get Name="Get" Id="{61be2360-9d90-4a2c-b601-da5776ae1639}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[ExpectedWriteSize := _ExpectedWriteSize;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="RequestPhase" Id="{c3f6e83e-6196-4ed7-a8b3-ec3ade807bb8}" FolderPath="Service members\">
+      <Declaration><![CDATA[(* Current ADS request phase; exposed for subclasses and diagnostic probes. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY PROTECTED FINAL RequestPhase : ADS_REQUEST_PHASE]]></Declaration>
+      <Get Name="Get" Id="{3d914008-84a0-4e55-8591-227fbcaded0b}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[RequestPhase := _Phase;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="GetWorkflowVariable" Id="{aab8b637-1c57-400d-ac92-bbef3b2f24f6}" FolderPath="Service members\">
+      <Declaration><![CDATA[(*!
+<summary>Finds a named workflow variable and checks that it is a supported variable up to 4096 bytes.</summary>
+<description>
+Throws a workflow exception when the variable is missing, unsupported or larger than the request buffer.
+</description>
+*)
+METHOD PROTECTED FINAL GetWorkflowVariable : TOF_Core.GENERIC_VALUE
 VAR_INPUT
-	variable : TOF_Core.GENERIC_VALUE;
-END_VAR
-VAR_OUTPUT
-	declaration : VARIABLE_DECLARATION;
+	name : STRING;
 END_VAR
 VAR
-	element : IWorkflowElement;
-	ownerWorkflow : IWorkflow;
-	localLookup : IWorkflowLocalDeclarationLookup;
+	variable : TOF_Core.GENERIC_VALUE;
+	errorMessage : TOF_Core.ERROR_MESSAGE;
+	isSupported : BOOL;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[element := THIS^;
-
-WHILE element <> 0 AND_THEN NOT TOF_Core.DynamicMemoryManager.HasAllocationFailed DO
-	IF __QUERYINTERFACE(element, localLookup) AND_THEN localLookup.TryGetOwnedArrayDeclaration(
-		name := _VariableName,
-		address := variable.Address,
-		byteSize := variable.Size,
-		declaration => declaration
-	) THEN
-		findArrayDeclaration := TRUE;
-		RETURN;
-	END_IF
-
-	IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-		RETURN;
-	END_IF
-
-	element := element.Parent;
-END_WHILE
-
-IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
+        <ST><![CDATA[IF NOT TryGetVariable(name := name, variable => variable) THEN
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+	errorMessage := TOF_Core.WideStrings.Concat255("ADS workflow variable not found: ", TO_WSTRING(name));
+	WorkflowExceptions.ThrowWorkflowVariableNotFound(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := errorMessage
+	);
 	RETURN;
 END_IF
 
-ownerWorkflow := Workflow;
+IF variable.Address <> TOF_Core.Memory.NULL_ADDRESS AND_THEN variable.Size <= _MaximumValueSize THEN
+	isSupported := isSupportedVariableType(typeClass := variable.TypeClass, byteSize := variable.Size);
+END_IF
 
-IF ownerWorkflow <> 0 AND_THEN __QUERYINTERFACE(ownerWorkflow, localLookup) THEN
-	findArrayDeclaration := localLookup.TryGetOwnedArrayDeclaration(
-		name := _VariableName,
-		address := variable.Address,
-		byteSize := variable.Size,
-		declaration => declaration
+IF NOT isSupported THEN
+	WorkflowExceptions.ThrowWorkflowConfiguration(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "ADS requires a supported scalar, STRING or WSTRING variable up to 4096 bytes"
 	);
-END_IF]]></ST>
+	RETURN;
+END_IF
+
+GetWorkflowVariable := variable;]]></ST>
       </Implementation>
     </Method>
-    <Method Name="finishValuePhase" Id="{b77a29d7-cda7-462f-b702-1673cbbfd132}" FolderPath="Service members\">
-      <Declaration><![CDATA[METHOD PRIVATE finishValuePhase]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[IF _HandleAcquired THEN
-	_Phase := ADS_VARIABLE_TRANSFER_PHASE.RELEASING_HANDLE;
-ELSE
-	_Phase := ADS_VARIABLE_TRANSFER_PHASE.FINISHED;
-END_IF]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="isSupportedElementType" Id="{0dbb9c88-853d-4dba-b780-8dee925f7275}" FolderPath="Service members\">
-      <Declaration><![CDATA[METHOD PRIVATE isSupportedElementType : BOOL
+    <Method Name="isStringType" Id="{0dc29b66-bf78-4396-8669-9d0a96b7fc6f}" FolderPath="Service members\">
+      <Declaration><![CDATA[METHOD PRIVATE isStringType : BOOL
 VAR_INPUT
-	elementType : TOF_Core.GENERIC_TYPE_CLASS;
+	typeClass : TOF_Core.GENERIC_TYPE_CLASS;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[CASE elementType OF
+        <ST><![CDATA[isStringType := typeClass = TOF_Core.GENERIC_TYPE_CLASS.STRING_8
+	OR_ELSE typeClass = TOF_Core.GENERIC_TYPE_CLASS.STRING_16;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="isSupportedVariableType" Id="{0dbb9c88-853d-4dba-b780-8dee925f7275}" FolderPath="Service members\">
+      <Declaration><![CDATA[METHOD PRIVATE isSupportedVariableType : BOOL
+VAR_INPUT
+	typeClass : TOF_Core.GENERIC_TYPE_CLASS;
+	byteSize : ULINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[CASE typeClass OF
+	TOF_Core.GENERIC_TYPE_CLASS.STRING_8:
+		isSupportedVariableType := byteSize >= 1;
+
+	TOF_Core.GENERIC_TYPE_CLASS.STRING_16:
+		isSupportedVariableType := byteSize >= 2 AND_THEN (byteSize MOD 2) = 0;
+
 	TOF_Core.GENERIC_TYPE_CLASS.BOOLEAN,
 	TOF_Core.GENERIC_TYPE_CLASS.INT_8,
 	TOF_Core.GENERIC_TYPE_CLASS.INT_16,
@@ -498,7 +459,7 @@ END_VAR]]></Declaration>
 	TOF_Core.GENERIC_TYPE_CLASS.DATE_AND_TIME_64,
 	TOF_Core.GENERIC_TYPE_CLASS.TIME_OF_DAY_32,
 	TOF_Core.GENERIC_TYPE_CLASS.TIME_OF_DAY_64:
-		isSupportedElementType := TRUE;
+		isSupportedVariableType := byteSize > 0;
 END_CASE]]></ST>
       </Implementation>
     </Method>
@@ -506,28 +467,33 @@ END_CASE]]></ST>
       <Declaration><![CDATA[METHOD PROTECTED FINAL OnFailing : ACTIVITY_FAILING_STATE
 VAR_INPUT
 	startFailing : BOOL;
-END_VAR
-VAR
-	errorMessage : TOF_Core.ERROR_MESSAGE;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[OnFailing := ACTIVITY_FAILING_STATE.WORK_FAILED;
 
-IF _Phase = ADS_VARIABLE_TRANSFER_PHASE.IDLE OR_ELSE _Phase = ADS_VARIABLE_TRANSFER_PHASE.FINISHED THEN
-	RETURN;
-END_IF
+CASE _Phase OF
+	ADS_REQUEST_PHASE.READING_SYMBOL_INFO:
+		IF NOT stepReadSymbolInfo(reportError := FALSE) THEN
+			OnFailing := ACTIVITY_FAILING_STATE.WORK_IN_PROGRESS;
+			RETURN;
+		END_IF
 
-IF NOT advanceTransfer(allowValueRequest := FALSE) THEN
-	OnFailing := ACTIVITY_FAILING_STATE.WORK_IN_PROGRESS;
-ELSIF _ReleaseErrorCode <> 0 THEN
-	errorMessage := TOF_Core.WideStrings.Concat255("ADS handle release error ", TO_WSTRING(_ReleaseErrorCode)); 
-	TOF_Core.LogManager.TryLogMessage(
-		message := errorMessage,
-		category := TOF_Core.LOG_CATEGORY.ERROR,
-		topic1 := "Workflow",
-		topic2 := "ADS"
-	);
-END_IF]]></ST>
+		_Phase := ADS_REQUEST_PHASE.IDLE;
+
+	ADS_REQUEST_PHASE.EXCHANGING_DATA:
+		// Never launch a new data request while failing after symbol lookup.
+		IF NOT _CommandPending THEN
+			_Phase := ADS_REQUEST_PHASE.IDLE;
+			RETURN;
+		END_IF
+
+		IF NOT stepDataExchange(reportError := FALSE) THEN
+			OnFailing := ACTIVITY_FAILING_STATE.WORK_IN_PROGRESS;
+			RETURN;
+		END_IF
+
+		_Phase := ADS_REQUEST_PHASE.IDLE;
+END_CASE]]></ST>
       </Implementation>
     </Method>
     <Method Name="OnResetting" Id="{a198bf86-e8b3-4087-93a6-e4613243d554}" FolderPath="Overriden members\">
@@ -536,13 +502,12 @@ VAR_INPUT
 	startResetting : BOOL;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[_Phase := ADS_VARIABLE_TRANSFER_PHASE.IDLE;
-_FailurePhase := ADS_VARIABLE_TRANSFER_PHASE.IDLE;
-_AdsErrorCode := 0;
-_ReleaseErrorCode := 0;
-_ShortReply := FALSE;
-_TransferFinished := FALSE;
-_ValueSize := 0;
+        <ST><![CDATA[_Phase := ADS_REQUEST_PHASE.IDLE;
+_CommandPending := FALSE;
+_ExpectedType := TOF_Core.GENERIC_TYPE_CLASS.UNSPECIFIED;
+_ExpectedWriteSize := 0;
+_ExpectedReadSize := 0;
+_ReceivedByteCount := 0;
 OnResetting := ACTIVITY_RESETTING_STATE.WORK_RESET;]]></ST>
       </Implementation>
     </Method>
@@ -557,29 +522,48 @@ VAR_OUTPUT
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF startRunning THEN
-	prepareValue();
+	IF _AmsPort = 0 THEN
+		WorkflowExceptions.ThrowWorkflowConfiguration(
+			sourceNamespaceName := NamespaceName,
+			sourceClassName := ClassName,
+			sourcePOUName := __POUNAME(),
+			sourcePosition := __POSITION(),
+			message := "ADS activity is not configured"
+		);
+		RETURN;
+	END_IF
+
+	CaptureVariables();
 END_IF
 
-IF _Phase = ADS_VARIABLE_TRANSFER_PHASE.IDLE THEN
+IF _Phase = ADS_REQUEST_PHASE.IDLE THEN
 	IF _SymbolPath <> '' THEN
-		_Phase := ADS_VARIABLE_TRANSFER_PHASE.ACQUIRING_HANDLE;
+		_Phase := ADS_REQUEST_PHASE.READING_SYMBOL_INFO;
 	ELSE
-		_Phase := ADS_VARIABLE_TRANSFER_PHASE.TRANSFERRING_VALUE;
+		_RequestIndexGroup := _IndexGroup;
+		_RequestIndexOffset := _IndexOffset;
+		_Phase := ADS_REQUEST_PHASE.EXCHANGING_DATA;
 	END_IF
 END_IF
 
-IF NOT advanceTransfer(allowValueRequest := TRUE) THEN
-	OnRunning := ACTIVITY_RUNNING_STATE.WORK_IN_PROGRESS;
-	RETURN;
-END_IF
+CASE _Phase OF
+	ADS_REQUEST_PHASE.READING_SYMBOL_INFO:
+		IF stepReadSymbolInfo(reportError := TRUE) THEN
+			_Phase := ADS_REQUEST_PHASE.EXCHANGING_DATA;
+		END_IF
 
-checkTransferFailure();
+		OnRunning := ACTIVITY_RUNNING_STATE.WORK_IN_PROGRESS;
 
-IF ReadsAdsValue THEN
-	publishRead();
-END_IF
+	ADS_REQUEST_PHASE.EXCHANGING_DATA:
+		IF NOT stepDataExchange(reportError := TRUE) THEN
+			OnRunning := ACTIVITY_RUNNING_STATE.WORK_IN_PROGRESS;
+			RETURN;
+		END_IF
 
-OnRunning := ACTIVITY_RUNNING_STATE.WORK_COMPLETED;]]></ST>
+		_Phase := ADS_REQUEST_PHASE.IDLE;
+		PublishResult();
+		OnRunning := ACTIVITY_RUNNING_STATE.WORK_COMPLETED;
+END_CASE]]></ST>
       </Implementation>
     </Method>
     <Method Name="OnStopping" Id="{262f5d40-2100-411c-b681-7210c2e344d7}" FolderPath="Overriden members\">
@@ -592,178 +576,118 @@ VAR_OUTPUT
 	haltReason : WSTRING(255);
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF NOT advanceTransfer(allowValueRequest := FALSE) THEN
-	OnStopping := ACTIVITY_STOPPING_STATE.WORK_IN_PROGRESS;
-	RETURN;
-END_IF
+        <ST><![CDATA[CASE _Phase OF
+	ADS_REQUEST_PHASE.IDLE:
+		OnStopping := ACTIVITY_STOPPING_STATE.WORK_STOPPED;
 
-checkTransferFailure();
+	ADS_REQUEST_PHASE.READING_SYMBOL_INFO:
+		IF NOT stepReadSymbolInfo(reportError := TRUE) THEN
+			OnStopping := ACTIVITY_STOPPING_STATE.WORK_IN_PROGRESS;
+			RETURN;
+		END_IF
 
-// A completed write is observable remotely, even if a stop request arrived while it was pending.
-IF _TransferFinished AND_THEN NOT (ReadsAdsValue AND_THEN State = WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING) THEN
-	IF ReadsAdsValue THEN
-		publishRead();
-	END_IF
+		_Phase := ADS_REQUEST_PHASE.IDLE;
+		OnStopping := ACTIVITY_STOPPING_STATE.WORK_STOPPED;
 
-	OnStopping := ACTIVITY_STOPPING_STATE.WORK_COMPLETED;
-ELSE
-	_Phase := ADS_VARIABLE_TRANSFER_PHASE.IDLE;
-	OnStopping := ACTIVITY_STOPPING_STATE.WORK_STOPPED;
-END_IF]]></ST>
+	ADS_REQUEST_PHASE.EXCHANGING_DATA:
+		// Never launch a new data request while stopping or suspending after symbol lookup.
+		IF NOT _CommandPending THEN
+			_Phase := ADS_REQUEST_PHASE.IDLE;
+			OnStopping := ACTIVITY_STOPPING_STATE.WORK_STOPPED;
+			RETURN;
+		END_IF
+
+		IF NOT stepDataExchange(reportError := TRUE) THEN
+			OnStopping := ACTIVITY_STOPPING_STATE.WORK_IN_PROGRESS;
+			RETURN;
+		END_IF
+
+		_Phase := ADS_REQUEST_PHASE.IDLE;
+
+		// A cancelled read or read-write discards its reply; a confirmed write always completes.
+		IF State = WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING AND_THEN DiscardsReplyOnCancel THEN
+			OnStopping := ACTIVITY_STOPPING_STATE.WORK_STOPPED;
+		ELSE
+			PublishResult();
+			OnStopping := ACTIVITY_STOPPING_STATE.WORK_COMPLETED;
+		END_IF
+END_CASE]]></ST>
       </Implementation>
     </Method>
-    <Method Name="prepareValue" Id="{a718bb3a-ed8b-4624-92cd-b9fb0cc53375}" FolderPath="Service members\">
-      <Declaration><![CDATA[METHOD PRIVATE prepareValue
-VAR
-	variable : TOF_Core.GENERIC_VALUE;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[IF _AmsPort = 0 THEN
-	WorkflowExceptions.ThrowWorkflowConfiguration(
-		sourceNamespaceName := NamespaceName,
-		sourceClassName := ClassName,
-		sourcePOUName := __POUNAME(),
-		sourcePosition := __POSITION(),
-		message := "ADS activity is not configured"
-	);
-	RETURN;
-END_IF
-
-IF NOT resolveVariable(variable => variable, arrayDeclaration => _ArrayDeclaration) THEN
-	RETURN;
-END_IF
-
-_ValueType := variable.TypeClass;
-_ValueSize := TO_UDINT(variable.Size);
-
-IF NOT ReadsAdsValue THEN
-	Tc2_System.MEMCPY(destAddr := ADR(_ValueBytes), srcAddr := variable.Address, n := _ValueSize);
-END_IF]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="publishRead" Id="{fd2bab64-c757-4075-9648-5a5a7aaf1d4e}" FolderPath="Service members\">
-      <Declaration><![CDATA[METHOD PRIVATE publishRead
-VAR
-	destination : TOF_Core.GENERIC_VALUE;
-	arrayDeclaration : VARIABLE_DECLARATION;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[IF NOT resolveVariable(variable => destination, arrayDeclaration => arrayDeclaration) THEN
-	RETURN;
-END_IF
-
-IF destination.TypeClass <> _ValueType
-	OR_ELSE destination.Size <> _ValueSize
-	OR_ELSE arrayDeclaration.IsArray <> _ArrayDeclaration.IsArray
-	OR_ELSE (arrayDeclaration.IsArray AND_THEN (
-		arrayDeclaration.ElementType <> _ArrayDeclaration.ElementType
-		OR_ELSE arrayDeclaration.ElementSize <> _ArrayDeclaration.ElementSize
-		OR_ELSE arrayDeclaration.ElementCount <> _ArrayDeclaration.ElementCount
-	))
-THEN
-	WorkflowExceptions.ThrowWorkflowConfiguration(
-		sourceNamespaceName := NamespaceName,
-		sourceClassName := ClassName,
-		sourcePOUName := __POUNAME(),
-		sourcePosition := __POSITION(),
-		message := "The ADS read destination changed representation during execution"
-	);
-	RETURN;
-END_IF
-
-Tc2_System.MEMCPY(destAddr := destination.Address, srcAddr := ADR(_ValueBytes), n := _ValueSize);]]></ST>
-      </Implementation>
-    </Method>
-    <Property Name="ReadsAdsValue" Id="{44d1aba7-930c-43dd-905e-9f866f24e467}" FolderPath="Members to override\">
+    <Method Name="PublishResult" Id="{c7d9779d-c5ac-4c13-b8ad-e75822f0e8f6}" FolderPath="Members to override\">
       <Declaration><![CDATA[(*!
-<summary>Determines whether the operation reads into its local operand.</summary>
+<summary>Publishes the validated reply payload into the target workflow variable, if any.</summary>
 *)
-PROPERTY PROTECTED ABSTRACT ReadsAdsValue : BOOL]]></Declaration>
-      <Get Name="Get" Id="{d3da947f-d2f8-410a-b886-2bb4acc868b4}">
-        <Declaration><![CDATA[]]></Declaration>
-        <Implementation>
-          <ST><![CDATA[]]></ST>
-        </Implementation>
-      </Get>
-    </Property>
-    <Method Name="recordAdsError" Id="{027d6b33-a93c-4ecd-81c3-6eed803c6b77}" FolderPath="Service members\">
-      <Declaration><![CDATA[METHOD PRIVATE recordAdsError
-VAR_INPUT
-	errorCode : UDINT;
-END_VAR]]></Declaration>
+METHOD PROTECTED PublishResult]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF _Phase = ADS_VARIABLE_TRANSFER_PHASE.RELEASING_HANDLE THEN
-	_ReleaseErrorCode := errorCode;
-END_IF
-
-IF _FailurePhase = ADS_VARIABLE_TRANSFER_PHASE.IDLE THEN
-	_FailurePhase := _Phase;
-	_AdsErrorCode := errorCode;
-END_IF]]></ST>
+        <ST><![CDATA[]]></ST>
       </Implementation>
     </Method>
-    <Method Name="resolveVariable" Id="{aab8b637-1c57-400d-ac92-bbef3b2f24f6}" FolderPath="Service members\">
-      <Declaration><![CDATA[METHOD PRIVATE resolveVariable : BOOL
-VAR_OUTPUT
-	variable : TOF_Core.GENERIC_VALUE;
-	arrayDeclaration : VARIABLE_DECLARATION;
+    <Method Name="ReadRequiredVariableName" Id="{316995bf-ed7f-4d5d-90c4-c1b6e0a6346d}" FolderPath="Service members\">
+      <Declaration><![CDATA[(* Reads a nonempty workflow variable name from configuration and registers its scope requirement. *)
+METHOD PROTECTED FINAL ReadRequiredVariableName : STRING
+VAR_INPUT
+	reader : TOF_Core.IConfigurationReader;
+	node : TOF_Core.CONFIGURATION_NODE;
+	fieldName : STRING;
+	workflowContext : IWorkflowDeserializationContext;
 END_VAR
 VAR
-	errorMessage : TOF_Core.ERROR_MESSAGE;
-	elementType : TOF_Core.GENERIC_TYPE_CLASS;
+	variableName : STRING;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF NOT TryGetVariable(name := _VariableName, variable => variable) THEN
-	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
-	errorMessage := TOF_Core.WideStrings.Concat255("ADS workflow variable not found: ", TO_WSTRING(_VariableName));
-	WorkflowExceptions.ThrowWorkflowVariableNotFound(
-		sourceNamespaceName := NamespaceName,
-		sourceClassName := ClassName,
-		sourcePOUName := __POUNAME(),
-		sourcePosition := __POSITION(),
-		message := errorMessage
-	);	
-	RETURN;
-END_IF
-
-arrayDeclaration.IsArray := FALSE;
-
-IF variable.Address <> TOF_Core.Memory.NULL_ADDRESS
-	AND_THEN variable.Size > 0
-	AND_THEN variable.Size <= SIZEOF(_ValueBytes)
-THEN
-	elementType := variable.TypeClass;
-
-	IF elementType = TOF_Core.GENERIC_TYPE_CLASS.USER_DEFINED
-		AND_THEN findArrayDeclaration(variable := variable, declaration => arrayDeclaration)
-		AND_THEN arrayDeclaration.ElementSize > 0
-		AND_THEN arrayDeclaration.ElementCount > 0
-		AND_THEN variable.Size = TO_ULINT(arrayDeclaration.ElementSize) * TO_ULINT(arrayDeclaration.ElementCount)
-	THEN
-		elementType := TOF_Core.GenericTypeClassConvertor.GetGenericTypeClassBySystemTypeClass(
-			typeClass := arrayDeclaration.ElementType,
-			dataSize := TO_DINT(arrayDeclaration.ElementSize)
-		);
-	END_IF
-
-	resolveVariable := isSupportedElementType(elementType := elementType);
-END_IF
-
-IF NOT resolveVariable THEN
-	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
-	WorkflowExceptions.ThrowWorkflowConfiguration(
-		sourceNamespaceName := NamespaceName,
-		sourceClassName := ClassName,
-		sourcePOUName := __POUNAME(),
-		sourcePosition := __POSITION(),
-		message := "ADS requires a fixed-size scalar or an owned array of supported elements up to 4096 bytes"
-	);
-END_IF]]></ST>
+        <ST><![CDATA[variableName := WorkflowConfiguration.ReadString(
+	reader := reader,
+	node := reader.GetField(node := node, name := fieldName)
+);
+ValidateWorkflowVariableName(name := variableName);
+workflowContext.RegisterVariableRequirement(scope := THIS^, name := variableName);
+ReadRequiredVariableName := variableName;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="ReadWorkflowVariableNames" Id="{5a1df928-e317-4039-8dbe-a59ae5e96b57}" FolderPath="Members to override\">
+      <Declaration><![CDATA[(*!
+<summary>Reads the workflow variable names of a stored configuration and registers their requirements.</summary>
+<description>
+Called from Deserialize after the address has been configured. Throws for an empty workflow variable name.
+</description>
+*)
+METHOD PROTECTED ABSTRACT ReadWorkflowVariableNames
+VAR_INPUT
+	reader : TOF_Core.IConfigurationReader;
+	node : TOF_Core.CONFIGURATION_NODE;
+	workflowContext : IWorkflowDeserializationContext;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="SendRequest" Id="{e4200b3c-9796-4c71-9da6-41e03e922df4}" FolderPath="Members to override\">
+      <Declaration><![CDATA[(*!
+<summary>Advances one ADS data request and reports completion and any failure.</summary>
+<description>
+Pass startRequest := TRUE on the first call for a request and FALSE while waiting for completion.
+Returns FALSE while pending. A finished call returns TRUE after resetting the underlying ADS block trigger.
+</description>
+*)
+METHOD PROTECTED ABSTRACT SendRequest : BOOL
+VAR_INPUT
+	indexGroup : UDINT;
+	indexOffset : UDINT;
+	startRequest : BOOL;
+END_VAR
+VAR_OUTPUT
+	failed : BOOL;
+	errorCode : UDINT;
+	errorDetail : WSTRING(127);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[]]></ST>
       </Implementation>
     </Method>
     <Method Name="Serialize" Id="{16986ea2-62d3-408b-8cb2-ec5f5227d7ec}">
       <Declaration><![CDATA[(*!
-<summary>Writes the configured local operand and one ADS addressing form.</summary>
+<summary>Writes the workflow variables and one ADS addressing form.</summary>
 <description>
 Borrows the writer for this call. A failure invalidates the current output document.
 </description>
@@ -785,12 +709,7 @@ END_VAR]]></Declaration>
 END_IF
 
 WorkflowConfiguration.WriteNodeHeader(writer := writer, source := THIS^, displayName := Name, scope := THIS^);
-writer.WriteValue(
-	name := SEL(ReadsAdsValue, 'source', 'target'),
-	valueType := TOF_Core.CONFIGURATION_VALUE_TYPE.TYPE_STRING,
-	data := ADR(_VariableName),
-	size := SIZEOF(_VariableName)
-);
+WriteWorkflowVariableNames(writer := writer);
 writer.WriteValue(
 	name := 'amsNetId',
 	valueType := TOF_Core.CONFIGURATION_VALUE_TYPE.TYPE_STRING,
@@ -833,18 +752,297 @@ ELSE
 END_IF]]></ST>
       </Implementation>
     </Method>
-    <Property Name="VariableName" Id="{abcafdc8-6b17-403e-a531-5a30ae9d979d}" FolderPath="Service members\">
+    <Method Name="SetExpectedReadVariable" Id="{b69f84e9-2c6f-4cd3-a9dc-f011be03de86}" FolderPath="Service members\">
+      <Declaration><![CDATA[(* Stores the expected type class and target capacity for an incoming ADS read. *)
+METHOD PROTECTED FINAL SetExpectedReadVariable
+VAR_INPUT
+	variable : TOF_Core.GENERIC_VALUE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_ExpectedType := variable.TypeClass;
+_ExpectedReadSize := TO_UDINT(variable.Size);
+_ReceivedByteCount := 0;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="stepDataExchange" Id="{c87d7628-023c-445c-9ee6-30183879f217}" FolderPath="Service members\">
+      <Declaration><![CDATA[METHOD PRIVATE stepDataExchange : BOOL
+VAR_INPUT
+	reportError : BOOL;
+END_VAR
+VAR
+	done : BOOL;
+	failed : BOOL;
+	errorCode : UDINT;
+	errorDetail : WSTRING(127);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[done := SendRequest(
+	indexGroup := _RequestIndexGroup,
+	indexOffset := _RequestIndexOffset,
+	startRequest := NOT _CommandPending,
+	failed => failed,
+	errorCode => errorCode,
+	errorDetail => errorDetail
+);
+_CommandPending := NOT done;
+
+IF NOT done THEN
+	RETURN;
+END_IF
+
+IF failed AND_THEN reportError THEN
+	_Phase := ADS_REQUEST_PHASE.IDLE;
+	throwAdsError(
+		failedPhase := ADS_REQUEST_PHASE.EXCHANGING_DATA,
+		errorCode := errorCode,
+		errorDetail := errorDetail
+	);
+END_IF
+
+stepDataExchange := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="stepReadSymbolInfo" Id="{20504add-d14e-4824-b4c4-9fdd74406acb}" FolderPath="Service members\">
+      <Declaration><![CDATA[METHOD PRIVATE stepReadSymbolInfo : BOOL
+VAR_INPUT
+	reportError : BOOL;
+END_VAR
+VAR
+	failed : BOOL;
+	errorCode : UDINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_ReadSymbolInfo(
+	NETID := _AmsNetId,
+	PORT := _AmsPort,
+	SYMNAME := _SymbolPath,
+	START := NOT _CommandPending,
+	TMOUT := _AdsTimeout
+);
+_CommandPending := _ReadSymbolInfo.BUSY;
+
+IF _CommandPending THEN
+	RETURN;
+END_IF
+
+failed := _ReadSymbolInfo.ERR;
+errorCode := _ReadSymbolInfo.ERRID;
+_RequestIndexGroup := _ReadSymbolInfo.SYMINFO.idxGroup;
+_RequestIndexOffset := _ReadSymbolInfo.SYMINFO.idxOffset;
+_ReadSymbolInfo(START := FALSE);
+
+IF failed AND_THEN reportError THEN
+	_Phase := ADS_REQUEST_PHASE.IDLE;
+	throwAdsError(
+		failedPhase := ADS_REQUEST_PHASE.READING_SYMBOL_INFO,
+		errorCode := errorCode,
+		errorDetail := ""
+	);
+END_IF
+
+stepReadSymbolInfo := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="throwAdsError" Id="{eb1a1712-3be0-41ac-89eb-3212709ea1ea}" FolderPath="Service members\">
+      <Declaration><![CDATA[METHOD PRIVATE throwAdsError
+VAR_INPUT
+	failedPhase : ADS_REQUEST_PHASE;
+	errorCode : UDINT;
+	errorDetail : WSTRING(127);
+END_VAR
+VAR
+	message : TOF_Core.ERROR_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF errorDetail <> "" THEN
+	message := TOF_Core.WideStrings.Concat255(errorDetail, TO_WSTRING(failedPhase));
+ELSE
+	message := TOF_Core.WideStrings.Concat255(
+		"ADS error ", TO_WSTRING(errorCode), " during ", TO_WSTRING(failedPhase)
+	);
+END_IF
+
+TOF_Core.Exceptions.ThrowStandard(
+	sourceNamespaceName := NamespaceName,
+	sourceClassName := ClassName,
+	sourcePOUName := __POUNAME(),
+	sourcePosition := __POSITION(),
+	message := message,
+	errorCode := errorCode
+);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="tryMeasureStringBytes" Id="{23c788f6-bf25-4480-8a86-c98cba98ac64}" FolderPath="Service members\">
+      <Declaration><![CDATA[(* Finds the byte count up to and including the null terminator within byteCapacity. *)
+METHOD PRIVATE tryMeasureStringBytes : BOOL
+VAR_INPUT
+	data : POINTER TO BYTE;
+	byteCapacity : UDINT;
+	isWide : BOOL;
+END_VAR
+VAR_OUTPUT
+	stringBytes : UDINT;
+END_VAR
+VAR
+	offset : UDINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF byteCapacity = 0 OR_ELSE data = 0 THEN
+	RETURN;
+END_IF
+
+IF isWide THEN
+	IF byteCapacity < 2 OR_ELSE (byteCapacity MOD 2) <> 0 THEN
+		RETURN;
+	END_IF
+
+	FOR offset := 0 TO byteCapacity - 2 BY 2 DO
+		IF data[offset] = 0 AND_THEN data[offset + 1] = 0 THEN
+			stringBytes := offset + 2;
+			tryMeasureStringBytes := TRUE;
+			RETURN;
+		END_IF
+	END_FOR
+ELSE
+	FOR offset := 0 TO byteCapacity - 1 DO
+		IF data[offset] = 0 THEN
+			stringBytes := offset + 1;
+			tryMeasureStringBytes := TRUE;
+			RETURN;
+		END_IF
+	END_FOR
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="validateAndStoreAddress" Id="{db56b89b-36ce-428a-95e6-766ebceb1f52}" FolderPath="Service members\">
+      <Declaration><![CDATA[METHOD PRIVATE validateAndStoreAddress
+VAR_INPUT
+	amsNetId : Tc2_System.T_AmsNetId;
+	amsPort : Tc2_System.T_AmsPort;
+	useSymbolPath : BOOL;
+	symbolPath : STRING(255);
+	indexGroup : UDINT;
+	indexOffset : UDINT;
+	adsTimeout : TIME;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF State <> WORKFLOW_ELEMENT_STATE.PASSIVE_READY OR_ELSE (Workflow <> 0 AND_THEN Workflow.Busy) THEN
+	WorkflowExceptions.ThrowWorkflowConfiguration(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "Cannot configure an ADS activity outside PASSIVE_READY or while the workflow is busy"
+	);
+	RETURN;
+END_IF
+
+IF amsPort = 0 OR_ELSE adsTimeout <= TOF_Core.Times.MIN_VALUE OR_ELSE (useSymbolPath AND_THEN symbolPath = '') THEN
+	WorkflowExceptions.ThrowWorkflowConfiguration(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "ADS configuration requires a port, a positive timeout and any selected symbol path"
+	);
+	RETURN;
+END_IF
+
+_AmsNetId := amsNetId;
+_AmsPort := amsPort;
+_SymbolPath := symbolPath;
+_IndexGroup := indexGroup;
+_IndexOffset := indexOffset;
+_AdsTimeout := adsTimeout;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="ValidateReadReply" Id="{06ff5eed-a8ee-4776-a706-4d4bd323b074}" FolderPath="Service members\">
+      <Declaration><![CDATA[(* Validates the received byte count and, for strings, ensures a null terminator fits inside it. *)
+METHOD PROTECTED FINAL ValidateReadReply : BOOL
+VAR_INPUT
+	data : POINTER TO BYTE;
+	receivedSize : UDINT;
+END_VAR
+VAR_OUTPUT
+	errorDetail : WSTRING(127);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF isStringType(typeClass := _ExpectedType) THEN
+	IF receivedSize = 0 OR_ELSE receivedSize > _ExpectedReadSize THEN
+		errorDetail := "Invalid ADS string reply length during ";
+		RETURN;
+	END_IF
+
+	IF NOT tryMeasureStringBytes(
+		data := data,
+		byteCapacity := receivedSize,
+		isWide := _ExpectedType = TOF_Core.GENERIC_TYPE_CLASS.STRING_16,
+		stringBytes => _ReceivedByteCount
+	) THEN
+		errorDetail := "ADS string reply has no terminator within the target buffer during ";
+		RETURN;
+	END_IF
+ELSE
+	IF receivedSize <> _ExpectedReadSize THEN
+		errorDetail := "Invalid ADS reply length during ";
+		RETURN;
+	END_IF
+
+	_ReceivedByteCount := _ExpectedReadSize;
+END_IF
+
+ValidateReadReply := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="ValidateWorkflowVariableName" Id="{ea93d995-757c-46c6-8ee0-cb3c6d442d25}" FolderPath="Service members\">
+      <Declaration><![CDATA[(* Rejects an empty workflow variable name before any configuration state changes. *)
+METHOD PROTECTED FINAL ValidateWorkflowVariableName
+VAR_INPUT
+	name : STRING;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF name = '' THEN
+	WorkflowExceptions.ThrowWorkflowConfiguration(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "ADS configuration requires a nonempty workflow variable name"
+	);
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="WriteVariableName" Id="{58821565-4c12-4761-9600-72a7234b4c5d}" FolderPath="Service members\">
+      <Declaration><![CDATA[(* Writes a STRING workflow variable name field to the configuration document. *)
+METHOD PROTECTED FINAL WriteVariableName
+VAR_INPUT
+	writer : TOF_Core.IConfigurationWriter;
+	fieldName : STRING;
+	variableName : STRING;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[writer.WriteValue(
+	name := fieldName,
+	valueType := TOF_Core.CONFIGURATION_VALUE_TYPE.TYPE_STRING,
+	data := ADR(variableName),
+	size := SIZEOF(variableName)
+);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="WriteWorkflowVariableNames" Id="{e9d9c73e-6f0b-4c7b-9d90-d052c3a58e27}" FolderPath="Members to override\">
       <Declaration><![CDATA[(*!
-<summary>Returns the local operand name from the current configuration.</summary>
+<summary>Writes the workflow variable names of this activity.</summary>
+<description>
+Called from Serialize after the node header. The field names are kept as in JSON v1.
+</description>
 *)
-{attribute 'monitoring' := 'call'}
-PROPERTY PROTECTED FINAL VariableName : STRING]]></Declaration>
-      <Get Name="Get" Id="{f83b89f3-89d6-46be-87e2-6ee9ac87c6b6}">
-        <Declaration><![CDATA[]]></Declaration>
-        <Implementation>
-          <ST><![CDATA[VariableName := _VariableName;]]></ST>
-        </Implementation>
-      </Get>
-    </Property>
+METHOD PROTECTED ABSTRACT WriteWorkflowVariableNames
+VAR_INPUT
+	writer : TOF_Core.IConfigurationWriter;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[]]></ST>
+      </Implementation>
+    </Method>
   </POU>
 </TcPlcObject>

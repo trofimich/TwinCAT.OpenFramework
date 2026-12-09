@@ -7,7 +7,7 @@ SPDX-License-Identifier: MIT
 License: https://opensource.org/license/mit
 *)
 
-(* Exercises live ADS against the test PLC's own dedicated symbol. *)
+(* Exercises live ADS against the test PLC's own dedicated symbols. *)
 
 {attribute 'no_assign'}
 {attribute 'no_explicit_call' := 'do not call this function block directly'}
@@ -17,15 +17,15 @@ VAR_STAT
 	_ClassName : STRING := __POUNAME();
 END_VAR
 VAR CONSTANT
-	_ArraySymbolPath : STRING(255) := 'AdsVariableTestGlobals.ArrayValue';
-	_ArrayElementCount : DINT := 3;
-	_OversizedElementCount : DINT := 1025;
 	_SymbolPath : STRING(255) := 'AdsVariableTestGlobals.Value';
+	_ShortTextPath : STRING(255) := 'AdsVariableTestGlobals.ShortText';
+	_LongTextPath : STRING(255) := 'AdsVariableTestGlobals.LongText';
+	_WideTextPath : STRING(255) := 'AdsVariableTestGlobals.WideText';
 	_MissingPath : STRING(255) := 'AdsVariableTestGlobals.Missing';
 	_AdsSymbolNotFound : UDINT := 1808; // ADSERR_DEVICE_SYMBOLNOTFOUND.
 	_AdsTimeout : TIME := T#1S;
 	_TestBudget : ULINT := 200000000; // 20 seconds in F_GetTaskTime units of 100 ns.
-	_CleanupBudget : ULINT := 40000000; // 4 seconds for a pending request and handle release.
+	_CleanupBudget : ULINT := 40000000; // 4 seconds for a pending request.
 	_InitialRemoteValue : DINT := 314;
 	_InitialLocalValue : DINT := -88;
 	_FirstValue : DINT := 1234;
@@ -33,28 +33,33 @@ VAR CONSTANT
 	_SecondValue : DINT := -5678;
 END_VAR
 VAR
-	_UseArrays : BOOL;
 	_Workflow : TOF_Workflow.Workflow;
 	_Read : TOF_Workflow.ReadAdsVariableActivity(workflow := _Workflow);
 	_Write : TOF_Workflow.WriteAdsVariableActivity(workflow := _Workflow);
-	_InitialArray : ARRAY [0.._ArrayElementCount - 1] OF DINT;
-	_OriginalRemoteArray : ARRAY [0.._ArrayElementCount - 1] OF DINT;
-	_OversizedData : ARRAY [0.._OversizedElementCount - 1] OF DINT;
-	_OversizedArrayObserved : BOOL;
 	_PendingReadObserved : BOOL;
 	_Lookup : Tc2_Utilities.PLC_ReadSymInfoByName;
 	_Active : TOF_Workflow.IActivity;
 	_Phase : ADS_VARIABLE_TEST_PHASE;
 	_Deadline : ULINT;
 	_OriginalRemoteValue : DINT;
+	_OriginalShortText : STRING(20);
+	_OriginalLongText : STRING(80);
+	_OriginalWideText : WSTRING(40);
 	_Target : DINT;
 	_Source : DINT;
+	_ShortSource : STRING(20);
+	_ShortTarget : STRING(20);
+	_LongSource : STRING(80);
+	_LongTarget : STRING(80);
+	_WideSource : WSTRING(20);
+	_WideTarget : WSTRING(20);
 	_Port : Tc2_System.T_AmsPort;
 	_IndexGroup : UDINT;
 	_IndexOffset : UDINT;
 	_LookupPending : BOOL;
 	_VariablesBound : BOOL;
 	_SuspendedWrite : BOOL;
+	_OversizedReadRejected : BOOL;
 	_MissingSymbolObserved : BOOL;
 END_VAR]]></Declaration>
     <Implementation>
@@ -65,8 +70,7 @@ END_VAR]]></Declaration>
       <Declaration><![CDATA[METHOD PRIVATE checkResult : BOOL
 VAR
 	expectedState : TOF_Workflow.WORKFLOW_ELEMENT_STATE;
-	continueScenario : BOOL;
-	oversizedFirstElement : TOF_Core.GENERIC_VALUE;
+	zeroTail : BOOL;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[expectedState := TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED;
@@ -98,25 +102,63 @@ CASE _Phase OF
 			actual := _PendingReadObserved AND_THEN targetMatches(value := _SecondValue),
 			message := "Symbol read must copy the numeric write result"
 		).IsTrue();
+		_Phase := ADS_VARIABLE_TEST_PHASE.WRITE_SHORT_TO_LONG_STRING;
+
+	ADS_VARIABLE_TEST_PHASE.WRITE_SHORT_TO_LONG_STRING:
+		Assert.ThatBool(
+			actual := AdsVariableTestGlobals.LongText = 'Hello',
+			message := "Writing a shorter STRING into a longer remote STRING must update the remote text"
+		).IsTrue();
+		_Phase := ADS_VARIABLE_TEST_PHASE.READ_SHORT_TO_LONG_STRING;
+
+	ADS_VARIABLE_TEST_PHASE.READ_SHORT_TO_LONG_STRING:
+		// SA0175: Inspect raw tail bytes beyond the string terminator to verify zero-padding.
+		{analysis -175}
+		zeroTail := hasZeroTail(target := _LongTarget, startByte := 3);
+		{analysis +175}
+		Assert.ThatBool(
+			actual := _LongTarget = 'Hi' AND_THEN zeroTail,
+			message := "Reading a shorter STRING into a longer target must copy the text and zero-pad the tail"
+		).IsTrue();
+		_Phase := ADS_VARIABLE_TEST_PHASE.WRITE_LONG_TEXT_TO_SHORT_STRING;
+
+	ADS_VARIABLE_TEST_PHASE.WRITE_LONG_TEXT_TO_SHORT_STRING:
+		Assert.ThatBool(
+			actual := AdsVariableTestGlobals.ShortText = 'OK',
+			message := "Writing short text from a larger STRING variable into a shorter remote STRING must succeed"
+		).IsTrue();
+		_Phase := ADS_VARIABLE_TEST_PHASE.WRITE_WIDE_STRING;
+
+	ADS_VARIABLE_TEST_PHASE.WRITE_WIDE_STRING:
+		Assert.ThatBool(
+			actual := AdsVariableTestGlobals.WideText = "WideHi",
+			message := "Writing a WSTRING variable must update the remote WSTRING"
+		).IsTrue();
+		_Phase := ADS_VARIABLE_TEST_PHASE.READ_WIDE_STRING;
+
+	ADS_VARIABLE_TEST_PHASE.READ_WIDE_STRING:
+		Assert.ThatBool(
+			actual := _WideTarget = "WideReply"
+				AND_THEN hasZeroTail(target := _WideTarget, startByte := 20),
+			message := "Reading a WSTRING variable must copy the wide text and zero-pad the tail"
+		).IsTrue();
+		_Phase := ADS_VARIABLE_TEST_PHASE.REJECT_OVERSIZED_STRING;
+
+	ADS_VARIABLE_TEST_PHASE.REJECT_OVERSIZED_STRING:
+		expectedState := TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED;
+		Assert.ThatBool(
+			actual := _OversizedReadRejected AND_THEN _ShortTarget = 'KeepShort',
+			message := "Reading an oversized remote STRING must fail without modifying the target"
+		).IsTrue();
 		_Phase := ADS_VARIABLE_TEST_PHASE.CANCEL_WRITE;
 
 	ADS_VARIABLE_TEST_PHASE.CANCEL_WRITE:
 		expectedState := TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_CANCELLED;
 		Assert.ThatBool(
 			actual := remoteMatches(value := _InitialRemoteValue),
-			message := "Cancelled lookup must not send a value write"
-		).IsTrue();
-		_Phase := SEL(_UseArrays, ADS_VARIABLE_TEST_PHASE.MISSING_SYMBOL, ADS_VARIABLE_TEST_PHASE.OVERSIZED_ARRAY);
-
-	ADS_VARIABLE_TEST_PHASE.OVERSIZED_ARRAY:
-		expectedState := TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED;
-		oversizedFirstElement := _Read.GetOwnedVariableElement(name := 'Oversized', index := 0);
-		Assert.ThatBool(
-			actual := _OversizedArrayObserved AND_THEN oversizedFirstElement.AsDInt() = 0,
-			message := "A 4100-byte destination must fail before publishing data"
+			message := "Cancelled symbol info read must not send a value write"
 		).IsTrue();
 		_Phase := ADS_VARIABLE_TEST_PHASE.MISSING_SYMBOL;
-		continueScenario := TRUE;
 
 	ADS_VARIABLE_TEST_PHASE.MISSING_SYMBOL:
 		expectedState := TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED;
@@ -124,6 +166,7 @@ CASE _Phase OF
 			actual := _MissingSymbolObserved AND_THEN targetMatches(value := _InitialLocalValue),
 			message := "Missing symbol must report ADS 1808 and preserve the local destination"
 		).IsTrue();
+		_Phase := ADS_VARIABLE_TEST_PHASE.COMPLETE;
 END_CASE
 
 Assert.ThatBool(actual := _Active.State = expectedState, message := "ADS activity terminal state").IsTrue();
@@ -132,8 +175,7 @@ IF NOT resetActivity() THEN
 	RETURN;
 END_IF
 
-// Missing-symbol handling is terminal and leaves the phase unchanged.
-checkResult := continueScenario OR_ELSE expectedState <> TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED;]]></ST>
+checkResult := _Phase <> ADS_VARIABLE_TEST_PHASE.COMPLETE;]]></ST>
       </Implementation>
     </Method>
     <Property Name="ClassName" Id="{592b32ce-bdfa-48a0-957b-f00fa76ffbf8}">
@@ -152,7 +194,6 @@ VAR
 	exceptionCode : __SYSTEM.ExceptionCode;
 	exception : TOF_Core.IException;
 	adsException : TOF_Core.IGeneralException;
-	configurationError : TOF_Workflow.IWorkflowConfigurationException;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[__TRY
@@ -172,11 +213,11 @@ __CATCH(exceptionCode)
 		AND_THEN adsException.ErrorCode = _AdsSymbolNotFound
 	THEN
 		_MissingSymbolObserved := TRUE;
-	ELSIF _Phase = ADS_VARIABLE_TEST_PHASE.OVERSIZED_ARRAY
+	ELSIF _Phase = ADS_VARIABLE_TEST_PHASE.REJECT_OVERSIZED_STRING
 		AND_THEN exception <> 0
-		AND_THEN __QUERYINTERFACE(exception, configurationError)
+		AND_THEN __QUERYINTERFACE(exception, adsException)
 	THEN
-		_OversizedArrayObserved := TRUE;
+		_OversizedReadRejected := TRUE;
 	ELSE
 		RecordFailure(message := "Unexpected exception while advancing the ADS activity");
 	END_IF
@@ -211,7 +252,7 @@ IF _Phase = ADS_VARIABLE_TEST_PHASE.DRAINING THEN
 		IF _LookupPending AND_THEN now < _Deadline THEN
 			ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.BUSY;
 		ELSIF _LookupPending THEN
-			RecordFailure(message := "ADS metadata lookup failed to settle within the cleanup deadline");
+			RecordFailure(message := "ADS symbol info read failed to settle within the cleanup deadline");
 		END_IF
 
 		RETURN;
@@ -254,7 +295,7 @@ IF _Phase = ADS_VARIABLE_TEST_PHASE.LOOKUP_INDEX THEN
 	_Lookup(
 		NETID := '',
 		PORT := _Port,
-		SYMNAME := SEL(_UseArrays, _SymbolPath, _ArraySymbolPath),
+		SYMNAME := _SymbolPath,
 		START := NOT _LookupPending,
 		TMOUT := _AdsTimeout
 	);
@@ -271,7 +312,7 @@ IF _Phase = ADS_VARIABLE_TEST_PHASE.LOOKUP_INDEX THEN
 	_Lookup(START := FALSE);
 
 	IF NOT lookupReady THEN
-		RecordFailure(message := "Independent symbol lookup must supply the numeric ADS address");
+		RecordFailure(message := "Independent symbol info read must supply the numeric ADS address");
 		RETURN;
 	END_IF
 
@@ -283,7 +324,7 @@ IF _Active = 0 THEN
 		RETURN;
 	END_IF
 
-	// Advance one scan before mutating the source or requesting stop during symbol lookup.
+	// Advance one scan before mutating the source or requesting stop during symbol info read.
 	executeActivity();
 
 	IF _Phase = ADS_VARIABLE_TEST_PHASE.WRITE_SYMBOL THEN
@@ -313,7 +354,7 @@ IF _Phase = ADS_VARIABLE_TEST_PHASE.WRITE_SYMBOL AND_THEN _SuspendedWrite THEN
 	Assert.ThatBool(
 		actual := _Active.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_SUSPENDED
 			AND_THEN remoteMatches(value := _InitialRemoteValue),
-		message := "Suspension during lookup must settle without writing"
+		message := "Suspension during symbol info read must settle without writing"
 	).IsTrue();
 
 	IF _Active.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_SUSPENDED THEN
@@ -328,21 +369,36 @@ IF checkResult() THEN
 END_IF]]></ST>
       </Implementation>
     </Method>
-    <Method Name="FB_init" Id="{a672e959-e66d-4dfd-a4e2-e58370a935d7}">
-      <Declaration><![CDATA[METHOD FB_init : BOOL
+    <Method Name="hasZeroTail" Id="{5c131654-ce64-4397-b4f7-fb9732c04daf}">
+      <Declaration><![CDATA[METHOD PRIVATE hasZeroTail : BOOL
 VAR_INPUT
-	bInitRetains: BOOL; // TRUE: the retain variables are initialized (reset warm / reset cold)
-	bInCopyCode: BOOL; // TRUE: the instance will be copied to the copy code afterward (online change)
-	name : WSTRING;
-	parent : TOF_Testing.ITestElement;
-	useArrays : BOOL;
+	target : ANY;
+	startByte : UDINT;
+END_VAR
+VAR
+	bytes : POINTER TO BYTE;
+	totalBytes : UDINT;
+	offset : UDINT;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF NOT bInCopyCode THEN
-	_UseArrays := useArrays;
+        <ST><![CDATA[IF target.pValue = 0 OR_ELSE target.diSize <= 0 THEN
+	RETURN;
 END_IF
 
-FB_init := TRUE;]]></ST>
+bytes := target.pValue;
+totalBytes := TO_UDINT(target.diSize);
+
+IF startByte >= totalBytes THEN
+	RETURN;
+END_IF
+
+FOR offset := startByte TO totalBytes - 1 DO
+	IF bytes[offset] <> 0 THEN
+		RETURN;
+	END_IF
+END_FOR
+
+hasZeroTail := TRUE;]]></ST>
       </Implementation>
     </Method>
     <Property Name="NamespaceName" Id="{e19c609a-19a7-4982-9043-abaaa7a1d039}">
@@ -367,56 +423,41 @@ PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
 	resetActivity();
 END_IF
 
-IF _UseArrays THEN
-	AdsVariableTestGlobals.ArrayValue := _OriginalRemoteArray;
-ELSE
-	AdsVariableTestGlobals.Value := _OriginalRemoteValue;
-END_IF]]></ST>
+AdsVariableTestGlobals.Value := _OriginalRemoteValue;
+AdsVariableTestGlobals.ShortText := _OriginalShortText;
+AdsVariableTestGlobals.LongText := _OriginalLongText;
+AdsVariableTestGlobals.WideText := _OriginalWideText;]]></ST>
       </Implementation>
     </Method>
     <Method Name="OnBeforeTest" Id="{d2cd59c0-504e-4d0f-b0ac-487ad0041d7b}" FolderPath="Overriden methods\">
-      <Declaration><![CDATA[METHOD PROTECTED OnBeforeTest
-VAR
-	initialElements : ARRAY [0.._ArrayElementCount - 1] OF __SYSTEM.AnyType;
-	i : DINT;
-END_VAR]]></Declaration>
+      <Declaration><![CDATA[METHOD PROTECTED OnBeforeTest]]></Declaration>
       <Implementation>
         <ST><![CDATA[_Timeout := T#0S; // The scenario owns its deadlines so it can drain before completion.
 _OriginalRemoteValue := AdsVariableTestGlobals.Value;
-_OriginalRemoteArray := AdsVariableTestGlobals.ArrayValue;
-_OversizedArrayObserved := FALSE;
+_OriginalShortText := AdsVariableTestGlobals.ShortText;
+_OriginalLongText := AdsVariableTestGlobals.LongText;
+_OriginalWideText := AdsVariableTestGlobals.WideText;
 _PendingReadObserved := FALSE;
 _Phase := ADS_VARIABLE_TEST_PHASE.LOOKUP_INDEX;
 _Active := 0;
 _SuspendedWrite := FALSE;
+_OversizedReadRejected := FALSE;
 _MissingSymbolObserved := FALSE;
 _Deadline := Tc2_System.F_GetTaskTime() + _TestBudget;
 _Port := TO_UINT(TwinCAT_SystemInfoVarList._AppInfo.AdsPort);
 
 IF NOT _VariablesBound THEN
-	IF _UseArrays THEN
-		FOR i := 0 TO _ArrayElementCount - 1 DO
-			initialElements[i] := TOF_Workflow.Workflows.GetBorrowedValueDescriptor(value := _InitialArray[i]);
-		END_FOR
-
-		_Workflow.CreateLocalArray(
-			name := 'Target', initialValues := ADR(initialElements[0]), elementCount := _ArrayElementCount
-		);
-		_Write.CreateLocalArray(
-			name := 'Source', initialValues := ADR(initialElements[0]), elementCount := _ArrayElementCount
-		);
-		_Read.CreateLocalVariableFromBuffer(
-			name := 'Oversized', typeName := 'DINT',
-			initialData := ADR(_OversizedData), elementCount := _OversizedElementCount
-		);
-		_VariablesBound := TRUE;
-	ELSE
-		_VariablesBound := _Read.BindPlcVariable(name := 'Target', plcVariable := _Target)
-			AND_THEN _Write.BindPlcVariable(name := 'Source', plcVariable := _Source);
-	END_IF
+	_VariablesBound := _Read.BindPlcVariable(name := 'Target', plcVariable := _Target)
+		AND_THEN _Write.BindPlcVariable(name := 'Source', plcVariable := _Source)
+		AND_THEN _Write.BindPlcVariable(name := 'ShortSource', plcVariable := _ShortSource)
+		AND_THEN _Read.BindPlcVariable(name := 'ShortTarget', plcVariable := _ShortTarget)
+		AND_THEN _Write.BindPlcVariable(name := 'LongSource', plcVariable := _LongSource)
+		AND_THEN _Read.BindPlcVariable(name := 'LongTarget', plcVariable := _LongTarget)
+		AND_THEN _Write.BindPlcVariable(name := 'WideSource', plcVariable := _WideSource)
+		AND_THEN _Read.BindPlcVariable(name := 'WideTarget', plcVariable := _WideTarget);
 END_IF
 
-Assert.ThatBool(actual := _VariablesBound, message := "Bind both loopback operands").IsTrue();]]></ST>
+Assert.ThatBool(actual := _VariablesBound, message := "Bind all loopback workflow variables").IsTrue();]]></ST>
       </Implementation>
     </Method>
     <Method Name="remoteMatches" Id="{1bf72b87-4e99-421c-a591-d13a6b62a510}">
@@ -425,13 +466,7 @@ VAR_INPUT
 	value : DINT;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF _UseArrays THEN
-	remoteMatches := AdsVariableTestGlobals.ArrayValue[0] = value
-		AND_THEN AdsVariableTestGlobals.ArrayValue[1] = value + 1
-		AND_THEN AdsVariableTestGlobals.ArrayValue[2] = value + 2;
-ELSE
-	remoteMatches := AdsVariableTestGlobals.Value = value;
-END_IF]]></ST>
+        <ST><![CDATA[remoteMatches := AdsVariableTestGlobals.Value = value;]]></ST>
       </Implementation>
     </Method>
     <Method Name="resetActivity" Id="{e982d34f-069f-471b-8ec3-93ef116b877a}">
@@ -450,12 +485,7 @@ _Active := 0;]]></ST>
       <Declaration><![CDATA[METHOD PRIVATE resetTarget]]></Declaration>
       <Implementation>
         <ST><![CDATA[_PendingReadObserved := FALSE;
-
-IF _UseArrays THEN
-	setArray(scope := _Workflow, name := 'Target', value := _InitialLocalValue);
-ELSE
-	_Target := _InitialLocalValue;
-END_IF]]></ST>
+_Target := _InitialLocalValue;]]></ST>
       </Implementation>
     </Method>
     <Property Name="SelfSize" Id="{ac6d40fc-b234-4f2e-bed8-c5ab08c06b9b}">
@@ -468,39 +498,13 @@ PROPERTY SelfSize : ULINT]]></Declaration>
         </Implementation>
       </Get>
     </Property>
-    <Method Name="setArray" Id="{adab3fe8-254d-4da5-ba26-288e42639769}">
-      <Declaration><![CDATA[METHOD PRIVATE setArray
-VAR_INPUT
-	scope : TOF_Workflow.IOwnedVariableScope;
-	name : STRING;
-	value : DINT;
-END_VAR
-VAR
-	i : DINT;
-	elementValue : DINT;
-	element : TOF_Core.GENERIC_VALUE;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[FOR i := 0 TO _ArrayElementCount - 1 DO
-	element := scope.GetOwnedVariableElement(name := name, index := i);
-	elementValue := value + i;
-	element.ChangeValueByAny(value := elementValue);
-END_FOR]]></ST>
-      </Implementation>
-    </Method>
     <Method Name="setRemote" Id="{d56079e0-72b6-49f2-a629-ebefd5317131}">
       <Declaration><![CDATA[METHOD PRIVATE setRemote
 VAR_INPUT
 	value : DINT;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF _UseArrays THEN
-	AdsVariableTestGlobals.ArrayValue[0] := value;
-	AdsVariableTestGlobals.ArrayValue[1] := value + 1;
-	AdsVariableTestGlobals.ArrayValue[2] := value + 2;
-ELSE
-	AdsVariableTestGlobals.Value := value;
-END_IF]]></ST>
+        <ST><![CDATA[AdsVariableTestGlobals.Value := value;]]></ST>
       </Implementation>
     </Method>
     <Method Name="setSource" Id="{b394878a-dd60-46fb-9db6-82f1578ef029}">
@@ -509,11 +513,7 @@ VAR_INPUT
 	value : DINT;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF _UseArrays THEN
-	setArray(scope := _Write, name := 'Source', value := value);
-ELSE
-	_Source := value;
-END_IF]]></ST>
+        <ST><![CDATA[_Source := value;]]></ST>
       </Implementation>
     </Method>
     <Method Name="startActivity" Id="{97068180-1dbd-42cb-8254-62621754e960}">
@@ -524,7 +524,7 @@ END_IF]]></ST>
 		setRemote(value := _InitialRemoteValue);
 		setSource(value := _FirstValue);
 		_Write.ConfigureBySymbolPath(
-			amsNetId := '', amsPort := _Port, symbolPath := SEL(_UseArrays, _SymbolPath, _ArraySymbolPath),
+			amsNetId := '', amsPort := _Port, symbolPath := _SymbolPath,
 			sourceVariableName := 'Source', adsTimeout := _AdsTimeout
 		);
 		_Active := _Write;
@@ -536,13 +536,6 @@ END_IF]]></ST>
 			sourceVariableName := 'Source', adsTimeout := _AdsTimeout
 		);
 		_Active := _Write;
-
-	ADS_VARIABLE_TEST_PHASE.OVERSIZED_ARRAY:
-		_Read.ConfigureBySymbolPath(
-			amsNetId := '', amsPort := _Port, symbolPath := _ArraySymbolPath,
-			targetVariableName := 'Oversized', adsTimeout := _AdsTimeout
-		);
-		_Active := _Read;
 
 	ADS_VARIABLE_TEST_PHASE.READ_INDEX:
 		resetTarget();
@@ -556,12 +549,62 @@ END_IF]]></ST>
 		resetTarget();
 		_Read.ConfigureBySymbolPath(
 			amsNetId := '', amsPort := _Port,
-			symbolPath := SEL(
-				_Phase = ADS_VARIABLE_TEST_PHASE.MISSING_SYMBOL,
-				SEL(_UseArrays, _SymbolPath, _ArraySymbolPath),
-				_MissingPath
-			),
+			symbolPath := SEL(_Phase = ADS_VARIABLE_TEST_PHASE.MISSING_SYMBOL, _SymbolPath, _MissingPath),
 			targetVariableName := 'Target', adsTimeout := _AdsTimeout
+		);
+		_Active := _Read;
+
+	ADS_VARIABLE_TEST_PHASE.WRITE_SHORT_TO_LONG_STRING:
+		AdsVariableTestGlobals.LongText := 'OldLongValueThatShouldNotShow';
+		_ShortSource := 'Hello';
+		_Write.ConfigureBySymbolPath(
+			amsNetId := '', amsPort := _Port, symbolPath := _LongTextPath,
+			sourceVariableName := 'ShortSource', adsTimeout := _AdsTimeout
+		);
+		_Active := _Write;
+
+	ADS_VARIABLE_TEST_PHASE.READ_SHORT_TO_LONG_STRING:
+		AdsVariableTestGlobals.ShortText := 'Hi';
+		_LongTarget := 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+		_Read.ConfigureBySymbolPath(
+			amsNetId := '', amsPort := _Port, symbolPath := _ShortTextPath,
+			targetVariableName := 'LongTarget', adsTimeout := _AdsTimeout
+		);
+		_Active := _Read;
+
+	ADS_VARIABLE_TEST_PHASE.WRITE_LONG_TEXT_TO_SHORT_STRING:
+		AdsVariableTestGlobals.ShortText := 'InitialShortText';
+		_LongSource := 'OK';
+		_Write.ConfigureBySymbolPath(
+			amsNetId := '', amsPort := _Port, symbolPath := _ShortTextPath,
+			sourceVariableName := 'LongSource', adsTimeout := _AdsTimeout
+		);
+		_Active := _Write;
+
+	ADS_VARIABLE_TEST_PHASE.WRITE_WIDE_STRING:
+		AdsVariableTestGlobals.WideText := "OldWide";
+		_WideSource := "WideHi";
+		_Write.ConfigureBySymbolPath(
+			amsNetId := '', amsPort := _Port, symbolPath := _WideTextPath,
+			sourceVariableName := 'WideSource', adsTimeout := _AdsTimeout
+		);
+		_Active := _Write;
+
+	ADS_VARIABLE_TEST_PHASE.READ_WIDE_STRING:
+		AdsVariableTestGlobals.WideText := "WideReply";
+		_WideTarget := "PreFilledWideTarget";
+		_Read.ConfigureBySymbolPath(
+			amsNetId := '', amsPort := _Port, symbolPath := _WideTextPath,
+			targetVariableName := 'WideTarget', adsTimeout := _AdsTimeout
+		);
+		_Active := _Read;
+
+	ADS_VARIABLE_TEST_PHASE.REJECT_OVERSIZED_STRING:
+		AdsVariableTestGlobals.LongText := '012345678901234567890123456789';
+		_ShortTarget := 'KeepShort';
+		_Read.ConfigureBySymbolPath(
+			amsNetId := '', amsPort := _Port, symbolPath := _LongTextPath,
+			targetVariableName := 'ShortTarget', adsTimeout := _AdsTimeout
 		);
 		_Active := _Read;
 END_CASE
@@ -574,26 +617,9 @@ Assert.ThatBool(actual := startActivity, message := "Configured ADS activity mus
       <Declaration><![CDATA[METHOD PRIVATE targetMatches : BOOL
 VAR_INPUT
 	value : DINT;
-END_VAR
-VAR
-	i : DINT;
-	element : TOF_Core.GENERIC_VALUE;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF NOT _UseArrays THEN
-	targetMatches := _Target = value;
-	RETURN;
-END_IF
-
-FOR i := 0 TO _ArrayElementCount - 1 DO
-	element := _Workflow.GetOwnedVariableElement(name := 'Target', index := i);
-
-	IF element.AsDInt() <> value + i THEN
-		RETURN;
-	END_IF
-END_FOR
-
-targetMatches := TRUE;]]></ST>
+        <ST><![CDATA[targetMatches := _Target = value;]]></ST>
       </Implementation>
     </Method>
   </POU>

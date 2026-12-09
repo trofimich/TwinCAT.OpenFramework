@@ -1,0 +1,682 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1" ProductVersion="3.1.4026.21">
+  <POU Name="AdsReadWriteTransferTest" Id="{42af1ca6-b18f-437a-8ab2-6140b802df82}" SpecialFunc="None">
+    <Declaration><![CDATA[(*
+SPDX-FileCopyrightText: © 2026 Oleksandr Tiutyk <trofimich@gmail.com>
+SPDX-License-Identifier: MIT
+License: https://opensource.org/license/mit
+*)
+
+(* Exercises ReadWriteAdsVariableActivity against an in-PLC ADSRDWRTIND/ADSRDWRTRES responder and PLC symbols. *)
+
+{attribute 'no_assign'}
+{attribute 'no_explicit_call' := 'do not call this function block directly'}
+FUNCTION_BLOCK AdsReadWriteTransferTest EXTENDS TOF_Testing.MultiCycleTest
+VAR_STAT
+	{attribute 'hide'}
+	_ClassName : STRING := __POUNAME();
+END_VAR
+VAR CONSTANT
+	_SymbolPath : STRING(255) := 'AdsVariableTestGlobals.Value';
+	_MissingPath : STRING(255) := 'AdsVariableTestGlobals.Missing';
+	_ReadWriteIndexGroup : UDINT := 16#80000001;
+	_ValueIndexOffset : UDINT := 1;
+	_TextIndexOffset : UDINT := 2;
+	_DelayedValueIndexOffset : UDINT := 3;
+	_AdsServiceNotSupported : UDINT := 1793; // ADSERR_DEVICE_SRVNOTSUPP.
+	_AdsInvalidParameter : UDINT := 1798; // ADSERR_DEVICE_INVALIDPARM.
+	_AdsSymbolNotFound : UDINT := 1808; // ADSERR_DEVICE_SYMBOLNOTFOUND.
+	_AdsTimeout : TIME := T#1S;
+	_TestBudget : ULINT := 200000000; // 20 seconds in F_GetTaskTime units of 100 ns.
+	_CleanupBudget : ULINT := 40000000; // 4 seconds for a pending request and cancellation.
+	_InitialRemoteValue : DINT := 314;
+	_InitialTargetValue : DINT := -88;
+	_FirstValue : DINT := 1234;
+	_SecondValue : DINT := -5678;
+	_ChangedSource : DINT := 4321;
+	_ReplyDelta : DINT := 100;
+	_ReplyText : STRING(80) := 'RwReply';
+END_VAR
+VAR
+	_Workflow : TOF_Workflow.Workflow;
+	_Activity : TOF_Workflow.ReadWriteAdsVariableActivity(workflow := _Workflow);
+	_Active : TOF_Workflow.IActivity;
+	_Indication : Tc2_System.ADSRDWRTIND;
+	_Response : Tc2_System.ADSRDWRTRES;
+	_ClearIndicationNext : BOOL;
+	_ResponsePending : BOOL;
+	_ResponseDelayRemaining : USINT;
+	_ResponseNetId : Tc2_System.T_AmsNetId;
+	_ResponsePort : Tc2_System.T_AmsPort;
+	_ResponseInvokeId : UDINT;
+	_ResponseResult : UDINT;
+	_ResponseLength : UDINT;
+	_ResponseDataAddr : PVOID;
+	_ResponseValue : DINT;
+	_ResponseText : STRING(80);
+	_Source : DINT;
+	_Target : DINT;
+	_Mismatch : BOOL;
+	_ShortSource : STRING(20);
+	_LongTarget : STRING(80);
+	_VariablesBound : BOOL;
+	_Port : Tc2_System.T_AmsPort;
+	_Phase : ADS_READ_WRITE_TEST_PHASE;
+	_Deadline : ULINT;
+	_OriginalRemoteValue : DINT;
+	_OriginalLongText : STRING(80);
+	_UnsupportedSymbolObserved : BOOL;
+	_MissingSymbolObserved : BOOL;
+	_TypeMismatchObserved : BOOL;
+END_VAR]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[]]></ST>
+    </Implementation>
+    <Folder Name="Overriden methods" Id="{64e44550-6994-42e8-be3e-ff319fcd9ebf}" />
+    <Folder Name="Service methods" Id="{5386d836-7cc1-4c42-bd02-3d3823faf548}" />
+    <Method Name="checkResult" Id="{94ab470e-3e8c-4bac-b2dc-904e85c24459}" FolderPath="Service methods\">
+      <Declaration><![CDATA[METHOD PRIVATE checkResult : BOOL
+VAR
+	expectedState : TOF_Workflow.WORKFLOW_ELEMENT_STATE;
+	zeroTail : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[expectedState := TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED;
+
+CASE _Phase OF
+	ADS_READ_WRITE_TEST_PHASE.INDEX_ROUND_TRIP:
+		Assert.ThatBool(
+			actual := remoteMatches(value := _SecondValue),
+			message := "Index read-write must send the source value to the numeric address"
+		).IsTrue();
+		Assert.ThatBool(
+			actual := _Target = _SecondValue + _ReplyDelta,
+			message := "The index reply must update the target with the server response"
+		).IsTrue();
+		_Phase := ADS_READ_WRITE_TEST_PHASE.SOURCE_SNAPSHOT;
+
+	ADS_READ_WRITE_TEST_PHASE.SOURCE_SNAPSHOT:
+		Assert.ThatBool(
+			actual := remoteMatches(value := _FirstValue),
+			message := "A source changed after the start must not replace the captured snapshot"
+		).IsTrue();
+		Assert.ThatBool(
+			actual := _Target = _FirstValue + _ReplyDelta,
+			message := "The target must receive the reply for the captured snapshot"
+		).IsTrue();
+		_Phase := ADS_READ_WRITE_TEST_PHASE.STRING_ROUND_TRIP;
+
+	ADS_READ_WRITE_TEST_PHASE.STRING_ROUND_TRIP:
+		Assert.ThatBool(
+			actual := AdsVariableTestGlobals.LongText = 'RwHi',
+			message := "String read-write must send the null-terminated source text"
+		).IsTrue();
+		// SA0175: Inspect raw tail bytes beyond the string terminator to verify zero-padding.
+		{analysis -175}
+		zeroTail := hasZeroTail(target := _LongTarget, startByte := 8);
+		{analysis +175}
+		Assert.ThatBool(
+			actual := _LongTarget = _ReplyText AND_THEN zeroTail,
+			message := "String read-write must store the reply in a differently sized target and zero-pad the tail"
+		).IsTrue();
+		_Phase := ADS_READ_WRITE_TEST_PHASE.CANCEL_DURING_EXCHANGE;
+
+	ADS_READ_WRITE_TEST_PHASE.CANCEL_DURING_EXCHANGE:
+		expectedState := TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_CANCELLED;
+		Assert.ThatBool(
+			actual := remoteMatches(value := _FirstValue) AND_THEN _Target = _InitialTargetValue,
+			message := "Cancellation during ADS read-write exchange must discard the reply and keep the target"
+		).IsTrue();
+		_Phase := ADS_READ_WRITE_TEST_PHASE.CANCEL_DURING_LOOKUP;
+
+	ADS_READ_WRITE_TEST_PHASE.CANCEL_DURING_LOOKUP:
+		expectedState := TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_CANCELLED;
+		Assert.ThatBool(
+			actual := remoteMatches(value := _InitialRemoteValue) AND_THEN _Target = _InitialTargetValue,
+			message := "Cancellation during symbol info read must send nothing and keep the target"
+		).IsTrue();
+		_Phase := ADS_READ_WRITE_TEST_PHASE.SYMBOL_DATA_UNSUPPORTED;
+
+	ADS_READ_WRITE_TEST_PHASE.SYMBOL_DATA_UNSUPPORTED:
+		expectedState := TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED;
+		Assert.ThatBool(
+			actual := _UnsupportedSymbolObserved AND_THEN remoteMatches(value := _InitialRemoteValue)
+				AND_THEN _Target = _InitialTargetValue,
+			message := "A plain PLC data symbol must report ADS 1793 and preserve the target"
+		).IsTrue();
+		_Phase := ADS_READ_WRITE_TEST_PHASE.MISSING_SYMBOL;
+
+	ADS_READ_WRITE_TEST_PHASE.MISSING_SYMBOL:
+		expectedState := TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED;
+		Assert.ThatBool(
+			actual := _MissingSymbolObserved AND_THEN remoteMatches(value := _InitialRemoteValue)
+				AND_THEN _Target = _InitialTargetValue,
+			message := "A missing symbol must report ADS 1808 and leave the remote value and the target unchanged"
+		).IsTrue();
+		_Phase := ADS_READ_WRITE_TEST_PHASE.TYPE_MISMATCH;
+
+	ADS_READ_WRITE_TEST_PHASE.TYPE_MISMATCH:
+		expectedState := TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED;
+		Assert.ThatBool(
+			actual := _TypeMismatchObserved AND_THEN remoteMatches(value := _InitialRemoteValue) AND_THEN NOT _Mismatch,
+			message := "A source and target of incompatible types must be rejected before any ADS request"
+		).IsTrue();
+		_Phase := ADS_READ_WRITE_TEST_PHASE.COMPLETE;
+END_CASE
+
+Assert.ThatBool(
+	actual := _Active.State = expectedState,
+	message := "ADS read-write activity terminal state"
+).IsTrue();
+
+IF NOT resetActivity() THEN
+	RETURN;
+END_IF
+
+checkResult := _Phase <> ADS_READ_WRITE_TEST_PHASE.COMPLETE;]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="ClassName" Id="{c3526487-5450-4e5f-84f5-7a33d2482e26}">
+      <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
+PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{b54883c9-a7ad-4105-b2bb-4b9710ac2529}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[ClassName REF= _ClassName;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="executeActivity" Id="{c502c89e-72d1-4778-9937-314fcb69c8ce}" FolderPath="Service methods\">
+      <Declaration><![CDATA[METHOD PRIVATE executeActivity
+VAR
+	exceptionCode : __SYSTEM.ExceptionCode;
+	exception : TOF_Core.IException;
+	adsException : TOF_Core.IGeneralException;
+	configurationError : TOF_Workflow.IWorkflowConfigurationException;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[__TRY
+	_Active.Execute();
+__CATCH(exceptionCode)
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+	exception := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+
+	IF _Phase = ADS_READ_WRITE_TEST_PHASE.SYMBOL_DATA_UNSUPPORTED
+		AND_THEN exception <> 0
+		AND_THEN __QUERYINTERFACE(exception, adsException)
+		AND_THEN adsException.ErrorCode = _AdsServiceNotSupported
+	THEN
+		_UnsupportedSymbolObserved := TRUE;
+	ELSIF _Phase = ADS_READ_WRITE_TEST_PHASE.MISSING_SYMBOL
+		AND_THEN exception <> 0
+		AND_THEN __QUERYINTERFACE(exception, adsException)
+		AND_THEN adsException.ErrorCode = _AdsSymbolNotFound
+	THEN
+		_MissingSymbolObserved := TRUE;
+	ELSIF _Phase = ADS_READ_WRITE_TEST_PHASE.TYPE_MISMATCH
+		AND_THEN exception <> 0
+		AND_THEN __QUERYINTERFACE(exception, configurationError)
+	THEN
+		_TypeMismatchObserved := TRUE;
+	ELSE
+		RecordFailure(message := "Unexpected exception while advancing the ADS read-write activity");
+	END_IF
+__ENDTRY]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="ExecuteTest" Id="{2a719c09-f925-4d7b-b6e4-f6eff5eaa385}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[METHOD PROTECTED ExecuteTest : TOF_Testing.TEST_CYCLE_RESULT
+VAR
+	now : ULINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.DONE;
+now := Tc2_System.F_GetTaskTime();
+serviceResponder();
+
+IF _Phase = ADS_READ_WRITE_TEST_PHASE.DRAINING THEN
+	IF _Active <> 0 AND_THEN _Active.Busy THEN
+		executeActivity();
+
+		IF (_Active.Busy OR_ELSE _ResponsePending) AND_THEN now < _Deadline THEN
+			ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.BUSY;
+		ELSIF _Active.Busy THEN
+			RecordFailure(message := "ADS read-write activity failed to settle within the cleanup deadline");
+		END_IF
+	ELSIF _ResponsePending AND_THEN now < _Deadline THEN
+		ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.BUSY;
+	END_IF
+
+	RETURN;
+END_IF
+
+IF now >= _Deadline THEN
+	RecordFailure(message := "ADS read-write loopback exceeded its independent deadline");
+
+	IF _Active <> 0 AND_THEN _Active.Busy AND_THEN _Active.CancellingAllowed THEN
+		_Active.RequestCancel(reason := "ADS read-write test deadline");
+	END_IF
+
+	IF _ResponsePending OR_ELSE (_Active <> 0 AND_THEN _Active.Busy) THEN
+		_Phase := ADS_READ_WRITE_TEST_PHASE.DRAINING;
+		_Deadline := now + _CleanupBudget;
+		ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.BUSY;
+	END_IF
+
+	RETURN;
+END_IF
+
+IF NOT _VariablesBound THEN
+	RETURN;
+END_IF
+
+IF _Active = 0 THEN
+	IF NOT startPhase() THEN
+		RETURN;
+	END_IF
+
+	// The first working scan captures the source snapshot and starts symbol lookup or data exchange.
+	executeActivity();
+
+	IF _Phase = ADS_READ_WRITE_TEST_PHASE.SOURCE_SNAPSHOT THEN
+		setSource(value := _ChangedSource);
+	ELSIF _Phase = ADS_READ_WRITE_TEST_PHASE.CANCEL_DURING_EXCHANGE
+		OR_ELSE _Phase = ADS_READ_WRITE_TEST_PHASE.CANCEL_DURING_LOOKUP
+	THEN
+		Assert.ThatBool(
+			actual := _Active.Busy,
+			message := "The read-write activity must still be pending before cancellation"
+		).IsTrue();
+		Assert.ThatBool(
+			actual := _Active.RequestCancel(reason := "Cancel the pending ADS read-write activity"),
+			message := "Read-write activity must accept cancellation while pending"
+		).IsTrue();
+	END_IF
+
+	ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.BUSY;
+	RETURN;
+END_IF
+
+executeActivity();
+
+IF _Active.Busy THEN
+	IF _Phase <> ADS_READ_WRITE_TEST_PHASE.STRING_ROUND_TRIP THEN
+		Assert.ThatBool(
+			actual := _Target = _InitialTargetValue,
+			message := "The target must keep its previous value until a complete reply"
+		).IsTrue();
+	END_IF
+
+	ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.BUSY;
+	RETURN;
+END_IF
+
+IF checkResult() THEN
+	ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.BUSY;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="hasZeroTail" Id="{c465ae5a-59a5-4b8b-b741-5fa23480a2de}" FolderPath="Service methods\">
+      <Declaration><![CDATA[METHOD PRIVATE hasZeroTail : BOOL
+VAR_INPUT
+	target : ANY;
+	startByte : UDINT;
+END_VAR
+VAR
+	bytes : POINTER TO BYTE;
+	totalBytes : UDINT;
+	offset : UDINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF target.pValue = 0 OR_ELSE target.diSize <= 0 THEN
+	RETURN;
+END_IF
+
+bytes := target.pValue;
+totalBytes := TO_UDINT(target.diSize);
+
+IF startByte >= totalBytes THEN
+	RETURN;
+END_IF
+
+FOR offset := startByte TO totalBytes - 1 DO
+	IF bytes[offset] <> 0 THEN
+		RETURN;
+	END_IF
+END_FOR
+
+hasZeroTail := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="NamespaceName" Id="{11838c67-ea5b-475f-9a51-7bfc620a3080}">
+      <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
+PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{0f71364f-ceb3-4216-947a-a1a6cf8bbeef}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[NamespaceName REF= CurrentNamespace.Name;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="OnAfterTest" Id="{da3ee722-7371-4ac4-b6c6-6eb852d73201}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[METHOD PROTECTED OnAfterTest]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _ResponsePending THEN
+	_ResponseDelayRemaining := 0;
+	serviceResponder();
+END_IF
+
+IF _ClearIndicationNext THEN
+	_Indication(CLEAR := FALSE);
+	_ClearIndicationNext := FALSE;
+END_IF
+
+IF _Active <> 0 THEN
+	IF _Active.Busy THEN
+		RecordFailure(message := "ADS read-write activity still active. Reinitialize it before a repeat run.");
+		RETURN;
+	END_IF
+
+	resetActivity();
+END_IF
+
+AdsVariableTestGlobals.Value := _OriginalRemoteValue;
+AdsVariableTestGlobals.LongText := _OriginalLongText;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="OnBeforeTest" Id="{c53c4a56-d9e5-4ff8-b884-baf63021f87e}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[METHOD PROTECTED OnBeforeTest]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Timeout := T#0S; // The scenario owns its deadlines so it can drain before completion.
+_OriginalRemoteValue := AdsVariableTestGlobals.Value;
+_OriginalLongText := AdsVariableTestGlobals.LongText;
+_Phase := ADS_READ_WRITE_TEST_PHASE.INDEX_ROUND_TRIP;
+_Active := 0;
+_ResponsePending := FALSE;
+_ResponseDelayRemaining := 0;
+_ClearIndicationNext := FALSE;
+_Indication(CLEAR := TRUE);
+_Indication(CLEAR := FALSE);
+_UnsupportedSymbolObserved := FALSE;
+_MissingSymbolObserved := FALSE;
+_TypeMismatchObserved := FALSE;
+_Deadline := Tc2_System.F_GetTaskTime() + _TestBudget;
+_Port := TO_UINT(TwinCAT_SystemInfoVarList._AppInfo.AdsPort);
+
+IF NOT _VariablesBound THEN
+	_VariablesBound := _Activity.BindPlcVariable(name := 'Outgoing', plcVariable := _Source)
+		AND_THEN _Activity.BindPlcVariable(name := 'Incoming', plcVariable := _Target)
+		AND_THEN _Activity.BindPlcVariable(name := 'Mismatch', plcVariable := _Mismatch)
+		AND_THEN _Activity.BindPlcVariable(name := 'ShortOutgoing', plcVariable := _ShortSource)
+		AND_THEN _Activity.BindPlcVariable(name := 'LongIncoming', plcVariable := _LongTarget);
+END_IF
+
+Assert.ThatBool(actual := _VariablesBound, message := "Bind the read-write workflow variables").IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="prepareValueResponse" Id="{9f1d0b2f-2a3d-4b5a-9b48-34f461a5b9d1}" FolderPath="Service methods\">
+      <Declaration><![CDATA[METHOD PRIVATE prepareValueResponse
+VAR_INPUT
+	delayCycles : USINT;
+END_VAR
+VAR
+	writtenValue : DINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _Indication.DATAADDR = 0
+	OR_ELSE _Indication.WRTLENGTH <> SIZEOF(writtenValue)
+	OR_ELSE _Indication.RDLENGTH <> SIZEOF(_ResponseValue)
+THEN
+	_ResponseResult := _AdsInvalidParameter;
+	_ResponseLength := 0;
+	_ResponseDataAddr := 0;
+	RETURN;
+END_IF
+
+Tc2_System.MEMCPY(destAddr := ADR(writtenValue), srcAddr := _Indication.DATAADDR, n := SIZEOF(writtenValue));
+AdsVariableTestGlobals.Value := writtenValue;
+_ResponseValue := writtenValue + _ReplyDelta;
+_ResponseResult := 0;
+_ResponseLength := SIZEOF(_ResponseValue);
+_ResponseDataAddr := ADR(_ResponseValue);
+_ResponseDelayRemaining := delayCycles;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="prepareTextResponse" Id="{7f62c721-38c3-4b88-88f2-18eb24a25e4f}" FolderPath="Service methods\">
+      <Declaration><![CDATA[METHOD PRIVATE prepareTextResponse
+VAR
+	replyLength : UDINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[replyLength := TO_UDINT(Tc2_Standard.LEN(STR := _ReplyText)) + 1;
+
+IF _Indication.DATAADDR = 0
+	OR_ELSE _Indication.WRTLENGTH = 0
+	OR_ELSE _Indication.WRTLENGTH > SIZEOF(AdsVariableTestGlobals.LongText)
+	OR_ELSE _Indication.RDLENGTH < replyLength
+THEN
+	_ResponseResult := _AdsInvalidParameter;
+	_ResponseLength := 0;
+	_ResponseDataAddr := 0;
+	RETURN;
+END_IF
+
+// SA0175: Copy raw null-terminated ADS payloads to and from STRING buffers.
+{analysis -175}
+Tc2_System.MEMSET(
+	destAddr := ADR(AdsVariableTestGlobals.LongText),
+	fillByte := 0,
+	n := SIZEOF(AdsVariableTestGlobals.LongText)
+);
+Tc2_System.MEMCPY(
+	destAddr := ADR(AdsVariableTestGlobals.LongText),
+	srcAddr := _Indication.DATAADDR,
+	n := _Indication.WRTLENGTH
+);
+_ResponseText := _ReplyText;
+_ResponseDataAddr := ADR(_ResponseText);
+{analysis +175}
+
+_ResponseResult := 0;
+_ResponseLength := replyLength;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="remoteMatches" Id="{26eb0bb5-cd1b-4c74-a77e-68b45746a748}" FolderPath="Service methods\">
+      <Declaration><![CDATA[METHOD PRIVATE remoteMatches : BOOL
+VAR_INPUT
+	value : DINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[remoteMatches := AdsVariableTestGlobals.Value = value;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="resetActivity" Id="{6cbb24a7-0835-47d0-96ef-16fb1fb7a482}" FolderPath="Service methods\">
+      <Declaration><![CDATA[METHOD PRIVATE resetActivity : BOOL]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _Active.RequestReset() THEN
+	executeActivity();
+END_IF
+
+resetActivity := _Active.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY;
+Assert.ThatBool(actual := resetActivity, message := "Reset a settled ADS read-write activity").IsTrue();
+_Active := 0;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="serviceResponder" Id="{a21c7e44-275e-4e4b-b65a-d0718d36f457}" FolderPath="Service methods\">
+      <Declaration><![CDATA[METHOD PRIVATE serviceResponder]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _ClearIndicationNext THEN
+	_Indication(CLEAR := FALSE);
+	_ClearIndicationNext := FALSE;
+END_IF
+
+IF _ResponsePending THEN
+	IF _ResponseDelayRemaining > 0 THEN
+		_ResponseDelayRemaining := _ResponseDelayRemaining - 1;
+		RETURN;
+	END_IF
+
+	_Response(
+		NETID := _ResponseNetId,
+		PORT := _ResponsePort,
+		INVOKEID := _ResponseInvokeId,
+		RESULT := _ResponseResult,
+		LEN := _ResponseLength,
+		DATAADDR := _ResponseDataAddr,
+		RESPOND := TRUE
+	);
+	_Response(RESPOND := FALSE);
+	_ResponsePending := FALSE;
+	RETURN;
+END_IF
+
+_Indication(CLEAR := FALSE);
+
+IF NOT _Indication.VALID THEN
+	RETURN;
+END_IF
+
+_ResponseNetId := _Indication.NETID;
+_ResponsePort := _Indication.PORT;
+_ResponseInvokeId := _Indication.INVOKEID;
+_ResponseDelayRemaining := 0;
+
+IF _Indication.IDXGRP = _ReadWriteIndexGroup THEN
+	CASE _Indication.IDXOFFS OF
+		_ValueIndexOffset:
+			prepareValueResponse(delayCycles := 0);
+
+		_TextIndexOffset:
+			prepareTextResponse();
+
+		_DelayedValueIndexOffset:
+			prepareValueResponse(delayCycles := 1);
+
+		ELSE
+			_ResponseResult := _AdsServiceNotSupported;
+			_ResponseLength := 0;
+			_ResponseDataAddr := 0;
+	END_CASE
+ELSE
+	_ResponseResult := _AdsServiceNotSupported;
+	_ResponseLength := 0;
+	_ResponseDataAddr := 0;
+END_IF
+
+_Indication(CLEAR := TRUE);
+_ClearIndicationNext := TRUE;
+_ResponsePending := TRUE;
+
+IF _ResponseDelayRemaining = 0 THEN
+	_Response(
+		NETID := _ResponseNetId,
+		PORT := _ResponsePort,
+		INVOKEID := _ResponseInvokeId,
+		RESULT := _ResponseResult,
+		LEN := _ResponseLength,
+		DATAADDR := _ResponseDataAddr,
+		RESPOND := TRUE
+	);
+	_Response(RESPOND := FALSE);
+	_ResponsePending := FALSE;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="setRemote" Id="{fedd0221-3323-4fc2-a39e-e69a387302f2}" FolderPath="Service methods\">
+      <Declaration><![CDATA[METHOD PRIVATE setRemote
+VAR_INPUT
+	value : DINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[AdsVariableTestGlobals.Value := value;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="setSource" Id="{cfe93ad5-5e96-4bb7-aa80-f137bff5d3c1}" FolderPath="Service methods\">
+      <Declaration><![CDATA[METHOD PRIVATE setSource
+VAR_INPUT
+	value : DINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Source := value;]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="SelfSize" Id="{5cabf753-eee9-4cc7-92c1-3c29e582c33b}">
+      <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
+PROPERTY SelfSize : ULINT]]></Declaration>
+      <Get Name="Get" Id="{892f47b0-5161-494d-83ad-c1a2ba1b69c4}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[SelfSize := XSIZEOF(THIS^);]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="startPhase" Id="{4d24a2ae-fe45-4a44-a1eb-daba942c6970}" FolderPath="Service methods\">
+      <Declaration><![CDATA[METHOD PRIVATE startPhase : BOOL]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Target := _InitialTargetValue;
+setRemote(value := _InitialRemoteValue);
+setSource(value := _FirstValue);
+
+CASE _Phase OF
+	ADS_READ_WRITE_TEST_PHASE.INDEX_ROUND_TRIP:
+		setSource(value := _SecondValue);
+		_Activity.ConfigureByIndex(
+			amsNetId := '', amsPort := _Port, indexGroup := _ReadWriteIndexGroup, indexOffset := _ValueIndexOffset,
+			sourceVariableName := 'Outgoing', targetVariableName := 'Incoming', adsTimeout := _AdsTimeout
+		);
+
+	ADS_READ_WRITE_TEST_PHASE.SOURCE_SNAPSHOT:
+		_Activity.ConfigureByIndex(
+			amsNetId := '', amsPort := _Port, indexGroup := _ReadWriteIndexGroup, indexOffset := _ValueIndexOffset,
+			sourceVariableName := 'Outgoing', targetVariableName := 'Incoming', adsTimeout := _AdsTimeout
+		);
+
+	ADS_READ_WRITE_TEST_PHASE.STRING_ROUND_TRIP:
+		AdsVariableTestGlobals.LongText := 'PreviousLongText';
+		_ShortSource := 'RwHi';
+		_LongTarget := 'OldIncomingStringThatMustBeCleared';
+		_Activity.ConfigureByIndex(
+			amsNetId := '', amsPort := _Port, indexGroup := _ReadWriteIndexGroup, indexOffset := _TextIndexOffset,
+			sourceVariableName := 'ShortOutgoing', targetVariableName := 'LongIncoming', adsTimeout := _AdsTimeout
+		);
+
+	ADS_READ_WRITE_TEST_PHASE.CANCEL_DURING_EXCHANGE:
+		_Activity.ConfigureByIndex(
+			amsNetId := '', amsPort := _Port, indexGroup := _ReadWriteIndexGroup,
+			indexOffset := _DelayedValueIndexOffset,
+			sourceVariableName := 'Outgoing', targetVariableName := 'Incoming', adsTimeout := _AdsTimeout
+		);
+
+	ADS_READ_WRITE_TEST_PHASE.CANCEL_DURING_LOOKUP,
+	ADS_READ_WRITE_TEST_PHASE.SYMBOL_DATA_UNSUPPORTED:
+		_Activity.ConfigureBySymbolPath(
+			amsNetId := '', amsPort := _Port, symbolPath := _SymbolPath,
+			sourceVariableName := 'Outgoing', targetVariableName := 'Incoming', adsTimeout := _AdsTimeout
+		);
+
+	ADS_READ_WRITE_TEST_PHASE.MISSING_SYMBOL:
+		setSource(value := _SecondValue);
+		_Activity.ConfigureBySymbolPath(
+			amsNetId := '', amsPort := _Port, symbolPath := _MissingPath,
+			sourceVariableName := 'Outgoing', targetVariableName := 'Incoming', adsTimeout := _AdsTimeout
+		);
+
+	ADS_READ_WRITE_TEST_PHASE.TYPE_MISMATCH:
+		_Activity.ConfigureByIndex(
+			amsNetId := '', amsPort := _Port, indexGroup := _ReadWriteIndexGroup, indexOffset := _ValueIndexOffset,
+			sourceVariableName := 'Outgoing', targetVariableName := 'Mismatch', adsTimeout := _AdsTimeout
+		);
+END_CASE
+
+_Active := _Activity;
+startPhase := _Active.RequestStart();
+Assert.ThatBool(actual := startPhase, message := "Configured read-write activity must accept Start").IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+  </POU>
+</TcPlcObject>

@@ -21,8 +21,9 @@ reserves eight entry slots in the instance. Zero selects dynamic storage.
 Every stop reason advances the current child's cleanup before releasing the parent and leaves waiting tasks
 unstarted. The base <c>Task</c> records a processing exception and enters <c>STOPPING</c>.
 <c>OnStopping</c> requests child cancellation and waits for completion without a timeout. A child failure
-first observed during stopping supplies the final failure and diagnostic. The parent's original stop reason
-and message remain unchanged. A failure already copied by <c>OnRunning</c> is the original processing result.
+first observed during stopping is propagated via <c>RecordChildError</c> and recorded in <c>Error</c> while
+preserving the parent's initiating <c>StopReason</c> and message. A failure already copied by <c>OnRunning</c>
+sets the queue's <c>StopReason</c> to <c>FAILURE</c> and its <c>Error</c>.
 <note type="information">
 Resetting a stopped queue drops its references. The children remain alive in their existing states.
 Their owner prepares them before re-enqueueing. Use <c>ClearWaitingTasks</c> to empty a queue in <c>READY</c>.
@@ -50,6 +51,7 @@ VAR
 	{attribute 'hide'} 
 	_CurrentTask : ITask;
 
+	{attribute 'hide'}
 	_ChildFailureReportedDuringProcessing : BOOL;
 	
 	{attribute 'hide'} 
@@ -140,6 +142,32 @@ taskAsGeneric := TOF_Core.GenericValueFactory.FromParts(
 _SubTasks.AppendGeneric(value := taskAsGeneric);]]></ST>
       </Implementation>
     </Method>
+    <Method Name="getProcessingStateByStopReason" Id="{06de607a-74c8-472c-b89c-cebbcdbaee2d}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Maps a completed child task's stop reason to a processing result.
+
+WORK_DONE maps to DONE, INTERNAL_ABORT and EXTERNAL_CANCEL to ABORTED, and FAILURE to ERROR. Does not
+modify queue or child state; an unrecognized value leaves the default BUSY result.
+
+taskStopReason — Completed child task result to translate.
+*)
+METHOD PRIVATE getProcessingStateByStopReason : TASK_PROCESSING_STATE
+VAR_INPUT
+	taskStopReason : TASK_STOP_REASON;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[CASE taskStopReason OF
+	TASK_STOP_REASON.WORK_DONE:
+		getProcessingStateByStopReason := TASK_PROCESSING_STATE.DONE;
+
+	TASK_STOP_REASON.INTERNAL_ABORT, TASK_STOP_REASON.EXTERNAL_CANCEL:
+		getProcessingStateByStopReason := TASK_PROCESSING_STATE.ABORTED;
+
+	TASK_STOP_REASON.FAILURE:
+		getProcessingStateByStopReason := TASK_PROCESSING_STATE.ERROR;
+END_CASE]]></ST>
+      </Implementation>
+    </Method>
     <Method Name="getTaskByIndex" Id="{cd04d130-57fe-4818-a5b7-e32f1a5e2b67}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
 Resolves one stored entry to its task interface.
@@ -171,22 +199,6 @@ IF NOT __QUERYINTERFACE(taskInterface, getTaskByIndex) THEN
 END_IF]]></ST>
       </Implementation>
     </Method>
-    <Method Name="OnCancelRequest" Id="{86d21a87-30df-4ecc-9666-f132ccbf24fc}" FolderPath="Overriden methods\">
-      <Declaration><![CDATA[(*!
-<summary>Forwards an accepted queue cancellation to its running child.</summary>
-<description>
-Called once by the task's Cancel path. Does not wait or inspect the child's refusal message; a child already
-stopping can refuse another cancellation request. OnStopping advances completion. Preserve forwarding when
-overriding this hook.
-</description>
-*)
-METHOD PROTECTED OnCancelRequest]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[IF _CurrentTask <> 0 AND_THEN _CurrentTask.State.Running THEN
-	_CurrentTask.Cancel();
-END_IF]]></ST>
-      </Implementation>
-    </Method>
     <Method Name="OnReset" Id="{77d5a316-a3d7-4b72-abf0-f45fddad039f}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(*!
 <summary>Clears a stopped queue for reuse.</summary>
@@ -209,18 +221,15 @@ _ChildFailureReportedDuringProcessing := FALSE;]]></ST>
 <description>
 An existing current child receives one Execute. Otherwise the first waiting child is selected and started;
 newly started work is advanced by a later call. Start refusal or an unexpected READY current yields ERROR. A
-successful stopped child is removed; other results are mapped from FinalStopReason and its message. An empty
-queue yields DONE only when StopWhenNoPendingTasks is TRUE. Removing the last successful child leaves BUSY
-until the next call. A copied child failure becomes the original processing failure. Exceptions propagate
-to the base Task failure handler. OnStopping waits for child cleanup before parent termination.
+succeeded stopped child is removed; failed children are propagated via RecordChildError and other results are
+mapped from StopReason and its message. An empty queue yields DONE only when StopWhenNoPendingTasks is TRUE.
+Removing the last successful child leaves BUSY until the next call. A copied child failure becomes the
+processing failure in StopReason and Error. Exceptions propagate to the base Task failure handler. OnStopping
+waits for child cleanup before parent termination.
 </description>
-<param name="processingState">Queue progress; defaults to BUSY while waiting or advancing a child.</param>
 <param name="stopReasonMessage">Receives child refusal or unsuccessful completion diagnostics.</param>
 *)
-METHOD PROTECTED OnRunning
-VAR_OUTPUT
-	processingState : TASK_PROCESSING_STATE;
-END_VAR
+METHOD PROTECTED OnRunning : TASK_PROCESSING_STATE
 VAR_IN_OUT
 	stopReasonMessage : TOF_Core.ERROR_MESSAGE;
 END_VAR]]></Declaration>
@@ -231,26 +240,31 @@ ELSIF _SubTasks.Length > TOF_Core.SignedInt32.ZERO THEN
 	_CurrentTask := getTaskByIndex(index := 0);
 
 	IF NOT _CurrentTask.Start(refuseReason => stopReasonMessage) THEN
-		processingState := TASK_PROCESSING_STATE.ERROR;
+		OnRunning := TASK_PROCESSING_STATE.ERROR;
 		RETURN;
 	END_IF
 ELSIF _StopWhenNoPendingTasks THEN
-	processingState := TASK_PROCESSING_STATE.DONE;
+	OnRunning := TASK_PROCESSING_STATE.DONE;
 END_IF
 
 IF _CurrentTask <> 0 THEN
 	CASE _CurrentTask.State.Value OF
 		TASK_STATE.READY:
-			processingState := TASK_PROCESSING_STATE.ERROR;
+			OnRunning := TASK_PROCESSING_STATE.ERROR;
 			stopReasonMessage := "Current task returned to READY before completion";
 
 		TASK_STATE.STOPPED:
-			IF _CurrentTask.FinalStopReason.WorkDone THEN
+			IF _CurrentTask.Succeeded THEN
 				removeCurrentTask();
+			ELSIF _CurrentTask.HasError THEN
+				RecordChildError(childError := _CurrentTask.Error, sourcePOUName := __POUNAME());
+				stopReasonMessage := _CurrentTask.Error.TopMessage;
+				OnRunning := TASK_PROCESSING_STATE.ERROR;
+				_ChildFailureReportedDuringProcessing := TRUE;
 			ELSE
-				processingState := GetProcessingStateByStopReason(taskStopReason := _CurrentTask.FinalStopReason.Value);
-				stopReasonMessage := _CurrentTask.FinalStopReason.Message;
-				_ChildFailureReportedDuringProcessing := processingState = TASK_PROCESSING_STATE.ERROR;
+				OnRunning := getProcessingStateByStopReason(taskStopReason := _CurrentTask.StopReason.Value);
+				stopReasonMessage := _CurrentTask.StopReason.Message;
+				_ChildFailureReportedDuringProcessing := OnRunning = TASK_PROCESSING_STATE.ERROR;
 			END_IF
 	END_CASE
 END_IF]]></ST>
@@ -260,15 +274,16 @@ END_IF]]></ST>
       <Declaration><![CDATA[(*!
 <summary>Cancels and advances the current child before the parent finishes stopping.</summary>
 <description>
-Called by the common STOPPING phase after any result or exception. Never starts waiting children. Requests
-Cancel while the child is RUNNING, then advances it once. A Cancel exception is contained so Execute still
-gets a chance to progress; the result remains BUSY for that call. Execute exceptions reach the base stopping
-handler, which retains the original result and retries. Refusal of Cancel does not imply completion.
-After the child finishes, returns ERROR with its final failure diagnostic if OnRunning did not already copy it.
-Both DONE and ERROR mean the active child no longer needs service. Descendants must finish their own
+Called by the common STOPPING phase after any result or exception (call Execute after Cancel when immediate
+child cancellation in the same scan is needed). Never starts waiting children. Requests Cancel while the child
+is RUNNING, then advances it once. A Cancel exception is contained so Execute still gets a chance to progress;
+the result remains BUSY for that call. Uncaught Execute exceptions reach the base stopping handler, which
+records Error and transitions immediately to STOPPED without automatic retry. Refusal of Cancel does not imply
+completion. After the child finishes, propagates any child Error not already reported in OnRunning and returns
+ERROR. Both DONE and ERROR mean the active child no longer needs service. Descendants must finish their own
 required cleanup before propagating a terminal result. No child is removed or reset here.
 </description>
-<param name="stopReasonMessage">Receives the child's final failure diagnostic on ERROR.</param>
+<param name="stopReasonMessage">Receives the child's failure diagnostic on ERROR.</param>
 *)
 METHOD PROTECTED OnStopping : TASK_STOPPING_RESULT
 VAR_IN_OUT
@@ -296,9 +311,17 @@ END_IF
 IF NOT _ChildFailureReportedDuringProcessing
 	AND_THEN _CurrentTask <> 0
 	AND_THEN _CurrentTask.State.Stopped
-	AND_THEN _CurrentTask.FinalStopReason.Failure
+	AND_THEN (_CurrentTask.HasError OR_ELSE _CurrentTask.StopReason.Failure)
 THEN
-	stopReasonMessage := _CurrentTask.FinalStopReason.Message;
+	IF _CurrentTask.HasError THEN
+		RecordChildError(childError := _CurrentTask.Error, sourcePOUName := __POUNAME());
+		stopReasonMessage := _CurrentTask.Error.TopMessage;
+	END_IF
+
+	IF stopReasonMessage = TOF_Core.WideStrings.Empty THEN
+		stopReasonMessage := _CurrentTask.StopReason.Message;
+	END_IF
+
 	OnStopping := TASK_STOPPING_RESULT.ERROR;
 ELSE
 	OnStopping := TASK_STOPPING_RESULT.DONE;

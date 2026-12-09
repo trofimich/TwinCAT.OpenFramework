@@ -1,0 +1,186 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="ErrorMutationTest" Id="{10aa415e-d1c9-4451-a5f3-c39a5efb14b0}" SpecialFunc="None">
+    <Declaration><![CDATA[(*
+SPDX-FileCopyrightText: © 2026 Oleksandr Tiutyk <trofimich@gmail.com>
+SPDX-License-Identifier: MIT
+License: https://opensource.org/license/mit
+*)
+
+(*
+Checks public ERROR snapshot mutations: Fill, SetTimestamps, SetTop, SetSource, SetSeverity, SetMessage, and Clear.
+
+Uses local ERROR instances and deterministic timestamps with no hardware or dynamic allocations.
+*)
+
+{attribute 'no_assign'}
+{attribute 'no_explicit_call' := 'do not call this function block directly'}
+FUNCTION_BLOCK ErrorMutationTest EXTENDS TOF_Testing.SingleCycleTest
+VAR_STAT
+	{attribute 'hide'}
+	_ClassName : STRING := __POUNAME();
+END_VAR]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[]]></ST>
+    </Implementation>
+    <Folder Name="Overriden methods" Id="{aff6bbc7-9235-47cc-a422-6b1dd8dddb9b}" />
+    <Method Name="ExecuteTest" Id="{cb389452-4132-4c38-b181-6c241ceb461a}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[// Verifies atomic Fill, SetTimestamps, SetTop preservation of Root* and Severity, and Clear restoration.
+METHOD PROTECTED ExecuteTest
+VAR CONSTANT
+	INITIAL_LOCAL : LDATE_AND_TIME := LDT#2026-12-09-10:00:00;
+	INITIAL_UTC : LDATE_AND_TIME := LDT#2026-12-09-09:00:00;
+	UPDATED_LOCAL : LDATE_AND_TIME := LDT#2026-12-09-11:15:30;
+	UPDATED_UTC : LDATE_AND_TIME := LDT#2026-12-09-10:15:30;
+	TOP_LOCAL : LDATE_AND_TIME := LDT#2026-12-09-12:30:45;
+	TOP_UTC : LDATE_AND_TIME := LDT#2026-12-09-11:30:45;
+END_VAR
+VAR
+	snapshot : TOF_Core.ERROR;
+	builtError : TOF_Core.ERROR;
+	initialTopMessage : TOF_Core.ERROR_MESSAGE := "Initial outer failure";
+	initialRootMessage : TOF_Core.ERROR_MESSAGE := "Initial root cause";
+	longTopMessage : TOF_Core.ERROR_MESSAGE;
+	builtMessage : TOF_Core.ERROR_MESSAGE := "Built failure";
+	messageWords : POINTER TO WORD;
+	i : UDINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[// Build a 300-character message to confirm SetTop handles ERROR_MESSAGE beyond 255 characters.
+messageWords := ADR(longTopMessage);
+
+FOR i := 0 TO 299 DO
+	messageWords[i] := WORD#16#0041;
+END_FOR
+
+messageWords[300] := 0;
+
+snapshot.Fill(
+	severity := TOF_Core.ERROR_SEVERITY.CRITICAL,
+	topSource := 'Outer.Source',
+	rootSource := 'Root.Source',
+	topMessage := initialTopMessage,
+	rootMessage := initialRootMessage,
+	localTimestamp := INITIAL_LOCAL,
+	utcTimestamp := INITIAL_UTC
+);
+
+Assert.ThatBool(actual := snapshot.HasError, message := "Fill must populate HasError").IsTrue();
+Assert.ThatBool(
+	actual := snapshot.Severity = TOF_Core.ERROR_SEVERITY.CRITICAL,
+	message := "Fill must store Severity"
+).IsTrue();
+Assert.ThatString(actual := snapshot.TopSource, message := "Fill must store TopSource").ToBe(expected := 'Outer.Source');
+Assert.ThatString(actual := snapshot.RootSource, message := "Fill must store RootSource").ToBe(expected := 'Root.Source');
+Assert.ThatWideString(actual := snapshot.TopMessage, message := "Fill must store TopMessage")
+	.ToBe(expected := "Initial outer failure");
+Assert.ThatWideString(actual := snapshot.RootMessage, message := "Fill must store RootMessage")
+	.ToBe(expected := "Initial root cause");
+Assert.ThatLongDateTime(actual := snapshot.LocalTimestamp, message := "Fill must store LocalTimestamp")
+	.ToBe(expected := INITIAL_LOCAL);
+Assert.ThatLongDateTime(actual := snapshot.UtcTimestamp, message := "Fill must store UtcTimestamp")
+	.ToBe(expected := INITIAL_UTC);
+
+snapshot.SetTimestamps(localTimestamp := UPDATED_LOCAL, utcTimestamp := UPDATED_UTC);
+
+Assert.ThatLongDateTime(actual := snapshot.LocalTimestamp, message := "SetTimestamps must update LocalTimestamp")
+	.ToBe(expected := UPDATED_LOCAL);
+Assert.ThatLongDateTime(actual := snapshot.UtcTimestamp, message := "SetTimestamps must update UtcTimestamp")
+	.ToBe(expected := UPDATED_UTC);
+Assert.ThatBool(
+	actual := snapshot.Severity = TOF_Core.ERROR_SEVERITY.CRITICAL
+		AND_THEN snapshot.TopSource = 'Outer.Source'
+		AND_THEN snapshot.RootSource = 'Root.Source'
+		AND_THEN snapshot.TopMessage = "Initial outer failure"
+		AND_THEN snapshot.RootMessage = "Initial root cause",
+	message := "SetTimestamps must preserve Severity, sources, and messages"
+).IsTrue();
+
+snapshot.SetTop(
+	topSource := 'Secondary.Source',
+	topMessage := longTopMessage,
+	localTimestamp := TOP_LOCAL,
+	utcTimestamp := TOP_UTC
+);
+
+Assert.ThatString(actual := snapshot.TopSource, message := "SetTop must update TopSource")
+	.ToBe(expected := 'Secondary.Source');
+Assert.ThatBool(actual := snapshot.TopMessage = longTopMessage, message := "SetTop must preserve full 300-char TopMessage")
+	.IsTrue();
+Assert.ThatLongDateTime(actual := snapshot.LocalTimestamp, message := "SetTop must update LocalTimestamp")
+	.ToBe(expected := TOP_LOCAL);
+Assert.ThatLongDateTime(actual := snapshot.UtcTimestamp, message := "SetTop must update UtcTimestamp")
+	.ToBe(expected := TOP_UTC);
+Assert.ThatBool(
+	actual := snapshot.Severity = TOF_Core.ERROR_SEVERITY.CRITICAL
+		AND_THEN snapshot.RootSource = 'Root.Source'
+		AND_THEN snapshot.RootMessage = "Initial root cause",
+	message := "SetTop must preserve Severity, RootSource, and RootMessage"
+).IsTrue();
+
+builtError.SetSource(sourceNamespaceName := 'TestNs', sourceClassName := 'TestClass', sourcePOUName := 'TestPOU');
+builtError.SetSeverity(severity := TOF_Core.ERROR_SEVERITY.CRITICAL);
+builtError.SetMessage(message := builtMessage);
+builtError.SetTimestamps(localTimestamp := INITIAL_LOCAL, utcTimestamp := INITIAL_UTC);
+
+Assert.ThatBool(
+	actual := builtError.HasError
+		AND_THEN builtError.Severity = TOF_Core.ERROR_SEVERITY.CRITICAL
+		AND_THEN builtError.TopSource = 'TestNs.TestClass.TestPOU'
+		AND_THEN builtError.RootSource = 'TestNs.TestClass.TestPOU'
+		AND_THEN builtError.TopMessage = "Built failure"
+		AND_THEN builtError.RootMessage = "Built failure"
+		AND_THEN builtError.LocalTimestamp = INITIAL_LOCAL
+		AND_THEN builtError.UtcTimestamp = INITIAL_UTC,
+	message := "Set* methods must compose a complete ERROR snapshot"
+).IsTrue();
+
+builtError.Clear();
+Assert.ThatBool(
+	actual := builtError.Empty
+		AND_THEN NOT builtError.HasError
+		AND_THEN builtError.Severity = TOF_Core.ERROR_SEVERITY.ERROR
+		AND_THEN builtError.TopSource = ''
+		AND_THEN builtError.RootSource = ''
+		AND_THEN builtError.RootMessage = ""
+		AND_THEN builtError.LocalTimestamp = TOF_Core.LongDateAndTimes.EPOCH
+		AND_THEN builtError.UtcTimestamp = TOF_Core.LongDateAndTimes.EPOCH,
+	message := "Clear must reset all ERROR fields and timestamps to defaults"
+).IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="ClassName" Id="{e0e2f0b0-2648-43f3-8c55-8b0fc4048ae5}">
+      <Declaration><![CDATA[// Borrows the concrete class name. Callers must not modify it.
+{attribute 'monitoring' := 'call'}
+PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{8b0138f1-f8a4-4b46-b73f-028f98fcfcb3}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[ClassName REF= _ClassName;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="NamespaceName" Id="{ee7fa99a-e018-486a-b4bc-b7749cd8070d}">
+      <Declaration><![CDATA[// Borrows the compiler-initialized namespace name. Callers must not modify it.
+{attribute 'monitoring' := 'call'}
+PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{4eb1ee10-e5e9-4d4b-af03-855ed4a3a763}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[NamespaceName REF= CurrentNamespace.Name;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="SelfSize" Id="{c9e95d3a-b94a-48d9-9348-719fa10f65fd}">
+      <Declaration><![CDATA[// Reports the concrete instance size in bytes.
+{attribute 'monitoring' := 'call'}
+PROPERTY SelfSize : ULINT]]></Declaration>
+      <Get Name="Get" Id="{e19735a6-f79b-4872-b6f4-3c83cee1c093}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[SelfSize := XSIZEOF(THIS^);]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+  </POU>
+</TcPlcObject>

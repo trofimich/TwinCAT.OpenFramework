@@ -79,7 +79,7 @@ keep the logic in the owning PLC task or automation component.
 
 Built-in elements in `TOF_Workflow` include the following.
 
-* **Activities**: `SequenceActivity`, `WhileActivity`, `ForActivity`, `BreakActivity`, `ContinueActivity`, `IfElseActivity`, `WaitAndPickActivity`, `ParallelActivity`, `TryCatchActivity` + `CatchActivity`, `DelayActivity`, `WaitConditionActivity`, `AssignVariableActivity`, `ReadAdsVariableActivity`, `WriteAdsVariableActivity`, `InvokeTaskActivity`.
+* **Activities**: `SequenceActivity`, `WhileActivity`, `ForActivity`, `BreakActivity`, `ContinueActivity`, `IfElseActivity`, `WaitAndPickActivity`, `ParallelActivity`, `TryCatchActivity` + `CatchActivity`, `DelayActivity`, `WaitConditionActivity`, `AssignVariableActivity`, `ReadAdsVariableActivity`, `WriteAdsVariableActivity`, `ReadWriteAdsVariableActivity`, `InvokeTaskActivity`.
 * **Conditions**: `TrueCondition`, `NotCondition`, `CompositeCondition`, `VariableEqualsValueCondition`, `CompareVariableCondition`.
 
 To wait for a variable to reach a specific value, configure a `VariableEqualsValueCondition`
@@ -277,7 +277,7 @@ _Sequence.CreateLocalVariable(name := 'RetryCount', initialValue := initialRetry
 
 The sequence stores the current value and a separate copy of the starting value.
 Use `TryGetVariable` to borrow the live value. Each activity restores its own scalars
-and arrays in place just before its successful transition from `ACTIVE_RESETTING`
+in place just before its successful transition from `ACTIVE_RESETTING`
 to `PASSIVE_READY`. A composite advances its children's resets through their own
 lifecycle. A local reset of one child leaves the counters on its siblings, enclosing
 activities and Workflow at their current values. Workflow restores its own values
@@ -285,7 +285,7 @@ after the root successfully completes an accepted workflow reset. The owner's
 current values remain in place when its reset is refused, pending or fails.
 
 Use `BindPlcVariable` through `IExternalVariableBinder` to share an existing PLC
-signal from a workflow, activity or condition. The application owns the referenced
+signal from a workflow or activity. The application owns the referenced
 memory and keeps it alive for the binding's lifetime. Reset leaves this memory
 intact. An activity or workflow uses a shared namespace for declarations and
 bindings, and duplicate local names raise an error. Scalar declarations support
@@ -293,7 +293,7 @@ numeric types, bit types, dates, times, strings and `BOOL`. Strings retain the
 declared capacity of the initial variable.
 
 `CreateLocalVariableFromBuffer` is the low-level entry point for deserializing a recipe.
-For workflow construction in ST, use `CreateLocalVariable` or `CreateLocalArray`.
+For workflow construction in ST, use `CreateLocalVariable`.
 
 ## How workflow variable names are resolved
 
@@ -305,8 +305,12 @@ there. Bind a PLC field or global with `BindPlcVariable` before referring to it 
 | --- | --- |
 | `Workflow.TryGetVariable` | The workflow's own scope. |
 | `Activity.TryGetVariable` | This activity → parent activities, nearest first → the associated workflow. `AssignVariableActivity` uses this order for both its target and its named source. |
-| Attached condition | PLC bindings on this condition → PLC bindings on parent conditions, nearest first → the enclosing activity's lookup. The enclosing activity takes priority over the argument to `Evaluate`. |
-| Condition with no enclosing activity | The same chain of condition bindings → the activity passed to `Evaluate`. With `Evaluate(activity := 0)` or `Condition.TryGetVariable`, lookup continues in the condition's associated workflow, if any. |
+| Attached condition | The enclosing activity's lookup: this activity → parent activities, nearest first → the associated workflow. |
+| Condition with no enclosing activity | The condition's associated workflow. With neither an enclosing activity nor a workflow, `TryGetVariable` returns `FALSE`. |
+
+Conditions do not declare or bind variables. Own declarations and borrowed PLC bindings
+belong to an `Activity` or `Workflow`; a condition keeps configured operands, references
+and private state only. `Evaluate()` takes no activity argument.
 
 Activity lookup goes up the containing hierarchy. It skips sibling branches, child
 activities and attached conditions. Put shared names on the nearest common parent
@@ -316,9 +320,8 @@ namespace. Across scopes, a nearer name shadows a matching name farther up.
 
 For example, declare `Limit` as `10` on `Workflow`, `20` on a `SequenceActivity`,
 and `30` on a `WaitConditionActivity` inside that sequence. A condition attached to
-the wait step sees `30`. If the leaf sits inside a `CompositeCondition` that binds a
-PLC signal under `Limit`, the leaf sees that live signal instead. A `Limit` binding on
-the leaf itself takes first priority. A read directly on `Workflow` still returns `10`.
+the wait step sees `30`. Without a declaration on the wait step it sees `20` from the
+sequence. A read directly on `Workflow` still returns `10`.
 
 For troubleshooting, call `TryGetVariable` on the activity or condition that uses the
 name. A missing name returns `FALSE`. On `TRUE` the descriptor borrows the live value.
@@ -333,13 +336,22 @@ standard resolver delegates to that method and uses its result.
 [Activity and workflow contract](../Sources/TwinCAT.OpenFramework.Workflow/Workflow/IWorkflowLifecycle.TcIO) ·
 [Condition contract](../Sources/TwinCAT.OpenFramework.Workflow/Conditions/ICondition.TcIO)
 
-## Transferring workflow variables over ADS
+## Exchanging workflow variables over ADS
 
-Use `ReadAdsVariableActivity` to fill a named workflow variable and `WriteAdsVariableActivity` to send
-a named workflow variable. The activity resolves its local operand through the usual workflow scope.
-Use a fixed-size scalar or an owned one-dimensional array of fixed-size scalar elements. Declare the local array
-with `CreateLocalArray` on a workflow or activity. Both endpoints must use the same byte representation. For an
-array, match the element type and count and keep the total payload within 4096 bytes.
+Use `ReadAdsVariableActivity` to fill a named workflow variable, `WriteAdsVariableActivity` to send
+a named workflow variable, and `ReadWriteAdsVariableActivity` to send one variable and receive the reply into another
+in a single ADS request. The activity finds its workflow variables through the usual workflow scope.
+Use a fixed-size scalar, `STRING` or `WSTRING` declared on a workflow or activity with `CreateLocalVariable` or
+`BindPlcVariable`, with a buffer size up to 4096 bytes. Fixed-size scalars require the same byte representation and
+element type on both endpoints.
+
+For `STRING` and `WSTRING`, writes send only the null-terminated string payload (text plus terminator), so shorter text
+fits both longer and smaller remote string variables as long as it fits the remote buffer. Reads request up to the
+target variable's buffer size, require a null terminator inside the received bytes, and zero-pad trailing target bytes;
+unterminated replies fail without modifying the target.
+`ReadWriteAdsVariableActivity` requires the source and target to have the same type class; non-strings also require the
+same byte size, while `STRING` and `WSTRING` pairs may have different declared capacities. Its source is captured at the
+first working scan and its target changes only after a complete reply.
 
 ```iecst
 readPressure.ConfigureBySymbolPath(
@@ -351,17 +363,23 @@ readPressure.ConfigureBySymbolPath(
 ```
 
 Set `amsNetId := ''` for the local router. For data exposed under a device-defined numeric address,
-use `ConfigureByIndex` with that device's index group and offset. ADS recipes carry `amsNetId`,
-`amsPort`, `adsTimeout` and a workflow operand named `target` or `source`. The two address forms
-are `symbolPath` or the pair `indexGroup` and `indexOffset`.
+use `ConfigureByIndex` with that device's index group and offset. `ReadWriteAdsVariableActivity` sends a single
+combined ADS ReadWrite request (`ADSRDWRTEX`), which requires a target endpoint that implements combined ReadWrite:
+ordinary PLC data variables support only separate read/write requests and reject ADS ReadWrite, so use `ConfigureByIndex`
+for device-defined ReadWrite services and `ConfigureBySymbolPath` only when the target ADS device supports ReadWrite
+on the resolved symbol. ADS recipes carry `amsNetId`,
+`amsPort`, `adsTimeout` and `target` (read), `source` (write), or both `source` and `target` (read-write).
+The two address forms are `symbolPath` or the pair `indexGroup` and `indexOffset`.
 
+A symbol path is read to its index group and offset with `PLC_ReadSymInfoByName` (symbol info) at the start of each run.
+Each run then sends the ADS request to that address, so no handle is kept across runs.
 A write uses the complete value captured at its first working scan. A read updates its destination after
-a complete successful transfer and any handle release. One ADS data request transfers the entire array.
-The ADS timeout applies to each request,
-including handle lookup and release. Use `ExecutionTimeout` for a separate active execution budget.
-After a stop request, keep advancing the workflow while it waits for any submitted ADS command and
-releases its handle. A confirmed write can finish during stopping. A lost write reply can leave the
-remote outcome unknown. Drain the activity before Online Change or disposal.
+a complete successful request.
+The ADS timeout applies to each request, including the symbol info read. Use `ExecutionTimeout` for a separate active
+execution budget. After a stop request, keep advancing the workflow while it waits for any submitted ADS request.
+A confirmed write can finish during stopping. A lost reply can leave the remote outcome unknown. A cancelled
+read-write discards its reply, so the device may have applied the write while the target keeps its previous value.
+Drain the activity before Online Change or disposal.
 
 ## Comparing workflow variables
 
@@ -374,46 +392,26 @@ call `SetComparer` and keep the comparer alive while the condition uses it. Pass
 restore automatic comparison. For a persisted custom comparer, use the
 [recipe binding methods](#loading-and-saving-workflow-configurations-json).
 
-## Declaring and reading an array
+## Reading a declared variable
 
-`CreateLocalArray` takes a pointer to a table of `__SYSTEM.AnyType` descriptions (one per
-array item) and the number of items (`elementCount > 0`). Make sure all referenced
-variables stay alive during the `CreateLocalArray` call — the workflow copies all values
-into its own storage.
-
-```iecst
-VAR
-	firstLimit : UINT := 2;
-	secondLimit : UINT := 5;
-	elements : ARRAY [0..1] OF __SYSTEM.AnyType;
-END_VAR
-```
-
-```iecst
-elements[0] := TOF_Workflow.Workflows.GetBorrowedValueDescriptor(value := firstLimit);
-elements[1] := TOF_Workflow.Workflows.GetBorrowedValueDescriptor(value := secondLimit);
-_Sequence.CreateLocalArray(name := 'RetryLimits', initialValues := ADR(elements[0]), elementCount := 2);
-```
-
-Every item in the array must have the same PLC type and byte size (including string max
-length). Call `GetOwnedVariableElement` to get a writable reference to one array item by
-name and zero-based index. Even a 1-item array keeps its array shape. Looking up the
-variable by name without an index returns the whole array block, so use indexed access
-for reading or writing single elements.
+`GetOwnedVariableElement` returns a writable reference to a variable by its name. Missing names and
+bound external PLC signals raise an error.
 
 To inspect all declared variables on a step or workflow, set `position := 0` and keep
 calling `ReadNextVariableDeclaration` until it returns `FALSE` (this skips bound external PLC
-signals). `ElementType` gives the exact TwinCAT type (for example `BYTE` vs `USINT`),
-`ElementSize` gives its byte size, and `IsArray` distinguishes a single value from a
-1-item array. To read each starting element from `0` to `ElementCount - 1`, pass a
-matching destination variable wrapped with `Workflows.GetBorrowedValueDescriptor(value := destination)`
-to `CopyInitialElement`. Keep that variable live and writable through the copy.
+signals). `variable` gives the stored generic type and byte size. Pass a matching destination
+variable, wrapped with `Workflows.GetBorrowedValueDescriptor(value := destination)`, to
+`CopyInitialElement` to copy the reset value. Keep that variable live and writable through the copy.
+Identical types share one canonical name when saved: a `BYTE` is written as `USINT`, and `WORD` as `UINT`.
 
-## Migrating condition variables
+<a id="migrating-condition-variables"></a>
 
-Move owned scalars and arrays to the activity or workflow that should restore
-them. For example, replace `_Check.CreateLocalVariable(...)` with a declaration on
-the activity that holds the condition.
+## Moving condition variables to an activity or workflow
+
+A condition cannot declare or bind variables. Move owned scalars to the activity or
+workflow that should restore them. For example, replace
+`_Check.CreateLocalVariable(...)` with a declaration on the activity that holds the
+condition.
 
 ```iecst
 _Wait.CreateLocalVariable(name := 'Limit', initialValue := initialLimit);
@@ -422,15 +420,17 @@ _Wait.Configure(condition := _Check);
 ```
 
 A name on an activity is visible to its conditions and descendants. Check which
-operands resolve the name after moving a declaration. Conditions can use
-`BindPlcVariable` for borrowed PLC signals and configured operands or private
-fields for condition-specific settings.
+operands resolve the name after moving a declaration. For a borrowed PLC signal, call
+`BindPlcVariable` on the activity or workflow that owns the lookup. Conditions keep
+configured operands and private fields for condition-specific settings.
 
-For v1 recipes, the writer emits `"variables": []` on conditions. The loader
-accepts an absent field or an empty array and rejects old condition declarations
-with a configuration error. Move each declaration manually to the chosen owner and
-update every affected operand name. For loaded recipes, use `IWorkflowVariableBinder`
-to reconnect external PLC variables before the loader validates operand names.
+JSON recipes omit the `variables` field on a condition. The loader rejects any
+condition `variables` field, including an empty legacy array, with a configuration
+error. Delete the field and move each declaration to the chosen owner, then update
+every affected operand name. A recipe written by an older version must be corrected
+before loading; there is no compatibility mode. For loaded recipes, use
+`IWorkflowVariableBinder` to reconnect external PLC variables before the loader
+validates operand names.
 
 Rebuild consumers of the workflow library against the updated interfaces.
 
@@ -540,6 +540,7 @@ Pass the optional arguments when the recipe needs application support.
 
 To save a workflow, call `writer.Serialize(source := workflow, document := jsonDocument)` on a
 `JsonConfigurationWriter`. Variable declarations store their `initialValue` for the next load.
+Condition nodes omit `variables`; the loader rejects a condition that has this field, even as `[]`.
 Activity nodes with an enabled execution budget store the optional TIME field `executionTimeout` in v1.
 Older recipes without that field load with the budget disabled. Custom node serializers using
 `WorkflowConfiguration.ReadNodeHeader` and `WriteNodeHeader` get the same behavior.

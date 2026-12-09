@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="SimpleTextFileLogger" Id="{83e72a06-d888-49e4-a1fa-5926cd0560d7}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -34,11 +34,11 @@ instance to STOPPED when the fatal allocation latch is clear. Start resumes only
 counter and opening the next generated file when a message arrives. New messages are rejected from Stop (and
 after RequestReset while STOPPED) until Start. Lifecycle calls belong to the same owner task as Execute.
 STOPPED means the close attempt and buffer cleanup finished, not certified physical closure after a native
-close error; the underlying resource manager retains its best-effort policy. Embedded task and resource
-diagnostics use an owned AdsLogger directly, bypassing LogManager filters/counters and avoiding feedback into
-this logger or its QueuedLogger wrapper. maxRecordsPerFile must be positive; zero rejects admission and the
-first Execute enters FAILED before any filesystem operation. The configured timeout applies to directory,
-open, write and close requests, not to the whole logger lifecycle.
+close error; the underlying file lifecycle retains its best-effort close policy. Native directory and file I/O runs
+internally without embedded Task instances; best-effort close and enumeration-abort errors are reported through
+LogManager. maxRecordsPerFile must be positive; zero rejects admission and the first Execute enters FAILED before
+any filesystem operation. The configured timeout applies to directory, open, write and close requests, not to
+the whole logger lifecycle.
 </description>
 *)
 
@@ -59,35 +59,430 @@ VAR
 	_CleanupPending : BOOL;
 
 	// Blocks new messages while accepted work drains and remains set until Start resumes a stopped logger.
+	{attribute 'hide'}
 	_StopRequested : BOOL;
-	
+
+	{attribute 'hide'}
+	_DirectoryPath : Tc2_System.T_MaxString;
+	{attribute 'hide'}
+	_DirectoryPathType : Tc2_System.E_OpenPath;
+	{attribute 'hide'}
+	_Timeout : TIME;
+	{attribute 'hide'}
+	_AmsNetId : Tc2_System.T_AmsNetID;
+	{attribute 'hide'}
 	_LogFilePrefix : STRING(32);
-
-	// Independent owner-task channel for embedded task and file-resource diagnostics.
-	_InternalDiagnosticLogger : TOF_Core.AdsLogger;
-
-	_CreateDirectoryIfNotExists : TOF_FileSystem.CreateDirectoryIfNotExists(name := "CreateDirectoryIfNotExists");	
-	
-	_FileContentManager : TOF_FileSystem.FileContentManager(name := "FileContentManager");
-	_RecordsPerFile : UINT;
-	_WriteBytesTask : TOF_FileSystem.WriteBytesToFile(name := "WriteBytesTask");
-	
+	{attribute 'hide'}
 	_MaxRecordsPerFile : UINT := 100;
-	
+
+	// Native directory creation state without embedded Task or LogManager coupling.
+	{attribute 'hide'}
+	_EnumFindFile : Tc2_Utilities.FB_EnumFindFileEntry;
+	{attribute 'hide'}
+	_CreateDirectory : Tc2_System.FB_CreateDir;
+	{attribute 'hide'}
+	_DirectoryStep : TEXT_FILE_LOGGER_DIRECTORY_STEP := TEXT_FILE_LOGGER_DIRECTORY_STEP.IDLE;
+	{attribute 'hide'}
+	_DirectoryExists : BOOL;
+
+	// Native file lifecycle and active batch transfer state.
+	{attribute 'hide'}
+	_FileOpen : Tc2_System.FB_FileOpen;
+	{attribute 'hide'}
+	_FileWrite : Tc2_System.FB_FileWrite;
+	{attribute 'hide'}
+	_FileClose : Tc2_System.FB_FileClose;
+	{attribute 'hide'}
+	_CurrentFilePath : Tc2_System.T_MaxString;
+	{attribute 'hide'}
+	_FileHandle : UINT;
+	{attribute 'hide'}
+	_FileOpenPending : BOOL;
+	{attribute 'hide'}
+	_FileWritePending : BOOL;
+	{attribute 'hide'}
+	_FileCloseSubmitted : BOOL;
+
+	{attribute 'hide'}
+	_RecordsPerFile : UINT;
+	{attribute 'hide'}
+	_LogFileCounter : UDINT;
+
+	{attribute 'hide'}
 	_Queue : ARRAY [0..MAX(UINT#1, Parameters.MAX_PENDING_LOG_MESSAGES) - 1] OF TOF_Core.ERROR_MESSAGE;
+	{attribute 'hide'}
 	_ReadIndex : UDINT;
+	{attribute 'hide'}
 	_WriteIndex : UDINT;
+	{attribute 'hide'}
 	_QueueCount : UDINT;
 
+	{attribute 'hide'}
 	_SendBuffer : TOF_Collections.ByteList<0>;
-	
-	_LogFileCounter : UDINT;
 END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
     </Implementation>
     <Folder Name="Settings" Id="{a5c9b4b6-8ecf-4d2a-aad7-cca7912de4af}" />
     <Folder Name="Service methods" Id="{8dc8ab2b-917f-4715-9d4d-6fb5a6223e09}" />
+    <Method Name="advanceDirectoryCleanup" Id="{c973fada-06db-4c31-9cb2-4539a39d5b40}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Drains any active directory enumeration or creation step during failure cleanup. *)
+METHOD PRIVATE advanceDirectoryCleanup]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[CASE _DirectoryStep OF
+	TEXT_FILE_LOGGER_DIRECTORY_STEP.ENUMERATING:
+		_EnumFindFile(bExecute := FALSE);
+
+		IF NOT _EnumFindFile.bBusy THEN
+			IF _EnumFindFile.bEOE OR_ELSE _EnumFindFile.bError THEN
+				_DirectoryStep := TEXT_FILE_LOGGER_DIRECTORY_STEP.IDLE;
+			ELSE
+				_EnumFindFile(bExecute := TRUE, eCmd := Tc2_Utilities.E_EnumCmdType.eEnumCmd_Abort);
+				_DirectoryStep := TEXT_FILE_LOGGER_DIRECTORY_STEP.ABORTING_ENUMERATION;
+			END_IF
+		END_IF
+
+	TEXT_FILE_LOGGER_DIRECTORY_STEP.ABORTING_ENUMERATION:
+		pollDirectoryEnumerationAbort();
+
+	TEXT_FILE_LOGGER_DIRECTORY_STEP.CREATING:
+		_CreateDirectory(bExecute := FALSE);
+
+		IF NOT _CreateDirectory.bBusy THEN
+			_DirectoryStep := TEXT_FILE_LOGGER_DIRECTORY_STEP.IDLE;
+		END_IF
+END_CASE]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="advanceDirectoryCreation" Id="{227226dd-b8a0-4c3c-8f2d-52dcedb2eaf7}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Checks for the configured directory and creates it if absent. *)
+METHOD PRIVATE advanceDirectoryCreation]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[CASE _DirectoryStep OF
+	TEXT_FILE_LOGGER_DIRECTORY_STEP.IDLE:
+		_EnumFindFile(bExecute := FALSE, eCmd := Tc2_Utilities.E_EnumCmdType.eEnumCmd_First);
+		_EnumFindFile(bExecute := TRUE);
+		_DirectoryStep := TEXT_FILE_LOGGER_DIRECTORY_STEP.ENUMERATING;
+
+	TEXT_FILE_LOGGER_DIRECTORY_STEP.ENUMERATING:
+		_EnumFindFile(bExecute := TRUE);
+
+		IF _EnumFindFile.bError THEN
+			_DirectoryStep := TEXT_FILE_LOGGER_DIRECTORY_STEP.IDLE;
+			enterFailedState(message := "Log directory not created");
+		ELSIF NOT _EnumFindFile.bBusy THEN
+			IF NOT _EnumFindFile.bEOE THEN
+				_DirectoryExists := _EnumFindFile.stFindFile.fileAttributes.bDirectory;
+				_EnumFindFile(bExecute := FALSE);
+				_EnumFindFile(bExecute := TRUE, eCmd := Tc2_Utilities.E_EnumCmdType.eEnumCmd_Abort);
+				_DirectoryStep := TEXT_FILE_LOGGER_DIRECTORY_STEP.ABORTING_ENUMERATION;
+			ELSE
+				_CreateDirectory(bExecute := FALSE);
+				_CreateDirectory(bExecute := TRUE);
+				_DirectoryStep := TEXT_FILE_LOGGER_DIRECTORY_STEP.CREATING;
+			END_IF
+		END_IF
+
+	TEXT_FILE_LOGGER_DIRECTORY_STEP.ABORTING_ENUMERATION:
+		IF pollDirectoryEnumerationAbort() THEN
+			IF _DirectoryExists THEN
+				_State := SIMPLE_TEXT_FILE_LOGGER_STATE.LOGGING;
+			ELSE
+				enterFailedState(message := "Log directory not created");
+			END_IF
+		END_IF
+
+	TEXT_FILE_LOGGER_DIRECTORY_STEP.CREATING:
+		_CreateDirectory(bExecute := TRUE);
+
+		IF _CreateDirectory.bError THEN
+			_DirectoryStep := TEXT_FILE_LOGGER_DIRECTORY_STEP.IDLE;
+			enterFailedState(message := "Log directory not created");
+		ELSIF NOT _CreateDirectory.bBusy THEN
+			_DirectoryStep := TEXT_FILE_LOGGER_DIRECTORY_STEP.IDLE;
+			_State := SIMPLE_TEXT_FILE_LOGGER_STATE.LOGGING;
+		END_IF
+END_CASE]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="advanceFailureCleanup" Id="{fbff256c-f639-4d00-9ba1-a1f5343922b9}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Discards queued messages and drains pending native operations before releasing the send buffer. *)
+METHOD PRIVATE advanceFailureCleanup]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF NOT _CleanupPending THEN
+	RETURN;
+END_IF
+
+_QueueCount := 0;
+_ReadIndex := 0;
+_WriteIndex := 0;
+
+advanceDirectoryCleanup();
+
+IF NOT drainPendingFileIo(allowFailureTransition := FALSE) THEN
+	RETURN;
+END_IF
+
+IF NOT advanceFileClose(allowFailureTransition := FALSE) THEN
+	RETURN;
+END_IF
+
+IF _DirectoryStep <> TEXT_FILE_LOGGER_DIRECTORY_STEP.IDLE THEN
+	RETURN;
+END_IF
+
+_FileWrite.pWriteBuff := TOF_Core.Memory.NULL_ADDRESS;
+_FileWrite.cbWriteLen := TOF_Core.UnsignedInt32.ZERO;
+_SendBuffer.Clear(releaseDynamicMemory := TRUE);
+_CurrentFilePath := '';
+_CleanupPending := FALSE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="advanceFileClose" Id="{7d94d63c-2243-4b5f-9c03-3648b10ee4bc}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Submits and polls one-shot file closure. Returns TRUE when no handle or close request remains pending.
+*)
+METHOD PRIVATE advanceFileClose : BOOL
+VAR_INPUT
+	allowFailureTransition : BOOL;
+END_VAR
+VAR
+	submitClose : BOOL;
+	diagnosticMessage : TOF_Core.ERROR_MESSAGE;
+	exceptionCode : __SYSTEM.ExceptionCode;
+	exception : TOF_Core.IException;
+	exceptionMessage : TOF_Core.ERROR_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _FileHandle = 0 THEN
+	_FileCloseSubmitted := FALSE;
+	advanceFileClose := TRUE;
+	RETURN;
+END_IF
+
+__TRY
+	submitClose := NOT _FileCloseSubmitted;
+	// Mark before calling the native block so an exception never reissues an uncertain close.
+	_FileCloseSubmitted := TRUE;
+	_FileClose(hFile := _FileHandle, bExecute := submitClose);
+__CATCH(exceptionCode)
+	_FileHandle := 0;
+	_FileCloseSubmitted := FALSE;
+	advanceFileClose := TRUE;
+
+	IF allowFailureTransition THEN
+		diagnosticMessage := "File close failed with unknown physical outcome";
+
+		__TRY
+			exception := TOF_Core.ExceptionManager.GetLastException(
+				exceptionCode := exceptionCode,
+				catchPointNamespaceName := NamespaceName,
+				catchPointPOUName := __POUNAME(),
+				catchPointPosition := __POSITION()
+			);
+			exceptionMessage := exception.GetMessage();
+
+			IF exceptionMessage <> TOF_Core.WideStrings.Empty THEN
+				diagnosticMessage := TOF_Core.WideStrings.Concat255(
+					"File close failed with unknown physical outcome: ",
+					exceptionMessage
+				);
+			END_IF
+		__CATCH
+			// Preserve the fallback diagnostic and any terminal allocation latch.
+		__ENDTRY
+
+		enterFailedState(message := diagnosticMessage);
+	END_IF
+
+	RETURN;
+__ENDTRY
+
+IF _FileClose.bBusy THEN
+	RETURN;
+END_IF
+
+_FileHandle := 0;
+_FileCloseSubmitted := FALSE;
+advanceFileClose := TRUE;
+
+IF _FileClose.bError THEN
+	diagnosticMessage := TOF_Core.WideStrings.Concat255(
+		"Error while closing file (native error code ",
+		TO_WSTRING(_FileClose.nErrId),
+		"): '",
+		TO_WSTRING(_CurrentFilePath),
+		"'"
+	);
+	TOF_Core.LogManager.TryLogMessage(
+		message := diagnosticMessage,
+		category := TOF_Core.LOG_CATEGORY.ERROR,
+		topic1 := TO_WSTRING(ClassName),
+		topic2 := TO_WSTRING(__POUNAME())
+	);
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="advanceInitial" Id="{8318e1bb-fc21-4e61-90a2-88e290281245}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Validates initial state and starts directory verification unless already stopped with no queued work. *)
+METHOD PRIVATE advanceInitial]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _StopRequested AND_THEN _QueueCount = TOF_Core.UnsignedInt32.ZERO THEN
+	_State := SIMPLE_TEXT_FILE_LOGGER_STATE.STOPPED;
+	RETURN;
+END_IF
+
+IF TOF_Core.Strings.IsNullOrWhiteSpace(stringToCheck := _DirectoryPath) THEN
+	enterFailedState(message := "Log directory path is not specified.");
+	RETURN;
+END_IF
+
+IF stopAfterAllocationFailure() THEN
+	RETURN;
+END_IF
+
+_DirectoryStep := TEXT_FILE_LOGGER_DIRECTORY_STEP.IDLE;
+_DirectoryExists := FALSE;
+_State := SIMPLE_TEXT_FILE_LOGGER_STATE.CREATING_DIRECTORY;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="advanceLogging" Id="{6fa1206b-5580-4f50-bf42-5d0096817366}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Advances active file I/O, rotates files at the record limit, and dispatches queued message batches. *)
+METHOD PRIVATE advanceLogging
+VAR
+	failedMessage : TOF_Core.ERROR_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _FileWritePending THEN
+	_FileWrite(bExecute := TRUE);
+
+	IF _FileWrite.bError THEN
+		_FileWritePending := FALSE;
+		failedMessage := TOF_Core.WideStrings.Concat255(
+			"Error while writing bytes to file (native error code ",
+			TO_WSTRING(_FileWrite.nErrId),
+			"): '",
+			TO_WSTRING(_CurrentFilePath),
+			"'"
+		);
+		enterFailedState(message := failedMessage);
+		RETURN;
+	END_IF
+
+	IF _FileWrite.bBusy THEN
+		RETURN;
+	END_IF
+
+	_FileWritePending := FALSE;
+
+	IF _FileWrite.cbWrite <> _FileWrite.cbWriteLen THEN
+		failedMessage := TOF_Core.WideStrings.Concat255(
+			"File write byte count mismatch: expected ",
+			TO_WSTRING(_FileWrite.cbWriteLen),
+			", written ",
+			TO_WSTRING(_FileWrite.cbWrite)
+		);
+		enterFailedState(message := failedMessage);
+		RETURN;
+	END_IF
+END_IF
+
+IF _FileOpenPending THEN
+	_FileOpen(bExecute := TRUE);
+
+	IF _FileOpen.bError OR_ELSE (NOT _FileOpen.bBusy AND_THEN _FileOpen.hFile = 0) THEN
+		_FileOpenPending := FALSE;
+		failedMessage := TOF_Core.WideStrings.Concat255(
+			"Error while opening file (native error code ",
+			TO_WSTRING(_FileOpen.nErrId),
+			"): '",
+			TO_WSTRING(_CurrentFilePath),
+			"'"
+		);
+		enterFailedState(message := failedMessage);
+		RETURN;
+	END_IF
+
+	IF _FileOpen.bBusy THEN
+		RETURN;
+	END_IF
+
+	_FileOpenPending := FALSE;
+	_FileHandle := _FileOpen.hFile;
+
+	IF _SendBuffer.Length > 0 THEN
+		startFileWrite();
+		RETURN;
+	END_IF
+END_IF
+
+IF _FileHandle <> 0 AND_THEN _RecordsPerFile >= _MaxRecordsPerFile AND_THEN _QueueCount > 0 THEN
+	IF NOT advanceFileClose(allowFailureTransition := TRUE) THEN
+		RETURN;
+	END_IF
+
+	IF _State = SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED THEN
+		RETURN;
+	END_IF
+END_IF
+
+IF _QueueCount > 0 THEN
+	_SendBuffer.Clear();
+
+	IF _FileHandle = 0 THEN
+		_RecordsPerFile := 0;
+		_LogFileCounter := _LogFileCounter + 1;
+		_CurrentFilePath := createCurrentFilePath();
+
+		appendQueuedBatch(includeBom := TRUE);
+
+		_FileClose(bExecute := FALSE);
+		_FileCloseSubmitted := FALSE;
+		_FileOpen(bExecute := FALSE);
+		_FileOpen.sPathName := _CurrentFilePath;
+		_FileOpenPending := TRUE;
+		_FileOpen(bExecute := TRUE);
+	ELSE
+		appendQueuedBatch(includeBom := FALSE);
+		startFileWrite();
+	END_IF
+
+	RETURN;
+END_IF
+
+IF _StopRequested THEN
+	_State := SIMPLE_TEXT_FILE_LOGGER_STATE.STOPPING;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="advanceStopping" Id="{08060b5f-7578-45db-8488-c0c8b0774c3e}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Drains pending I/O and closes the open file handle before transitioning to STOPPED. *)
+METHOD PRIVATE advanceStopping]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF NOT drainPendingFileIo(allowFailureTransition := TRUE) THEN
+	RETURN;
+END_IF
+
+IF _State = SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED THEN
+	RETURN;
+END_IF
+
+IF NOT advanceFileClose(allowFailureTransition := TRUE) THEN
+	RETURN;
+END_IF
+
+IF _State = SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED THEN
+	RETURN;
+END_IF
+
+_FileWrite.pWriteBuff := TOF_Core.Memory.NULL_ADDRESS;
+_FileWrite.cbWriteLen := TOF_Core.UnsignedInt32.ZERO;
+_SendBuffer.Clear(releaseDynamicMemory := TRUE);
+_CurrentFilePath := '';
+_RecordsPerFile := 0;
+_State := SIMPLE_TEXT_FILE_LOGGER_STATE.STOPPED;]]></ST>
+      </Implementation>
+    </Method>
     <Property Name="AmsNetId" Id="{db9518e6-7a39-4ac8-867a-92c65be113ea}" FolderPath="Settings\">
       <Declaration><![CDATA[(*!
 <summary>Reports the ADS target copied at construction.</summary>
@@ -100,15 +495,82 @@ PROPERTY AmsNetId : Tc2_System.T_AmsNetID]]></Declaration>
       <Get Name="Get" Id="{530d554b-478f-4d22-919b-d8853b880ece}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[AmsNetId := _CreateDirectoryIfNotExists.AmsNetId;]]></ST>
+          <ST><![CDATA[AmsNetId := _AmsNetId;]]></ST>
         </Implementation>
       </Get>
     </Property>
+    <Method Name="appendQueuedBatch" Id="{c9987244-f231-45c6-8365-ff807e579afc}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Copies up to the per-file record limit from the queue into the send buffer. *)
+METHOD PRIVATE appendQueuedBatch
+VAR_INPUT
+	includeBom : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF includeBom THEN
+	_SendBuffer.AppendData(
+		data := ADR(TOF_Core.WideStrings.ByteOrderMark),
+		dataSize := SIZEOF(TOF_Core.WideStrings.ByteOrderMark)
+	);
+END_IF
+
+WHILE _QueueCount > 0 DO
+	_SendBuffer.AppendData(
+		data := ADR(_Queue[_ReadIndex]),
+		dataSize := TO_DINT(Tc2_Utilities.WLEN2(pWSTRING := ADR(_Queue[_ReadIndex])) * TOF_Core.WideStrings.CharSize)
+	);
+	_SendBuffer.AppendData(
+		data := ADR(TOF_Core.WideStrings.NewLine),
+		dataSize := TO_DINT(SIZEOF(TOF_Core.WideStrings.NewLine) - TOF_Core.WideStrings.CharSize)
+	);
+
+	_ReadIndex := _ReadIndex + 1;
+
+	IF _ReadIndex >= Parameters.MAX_PENDING_LOG_MESSAGES THEN
+		_ReadIndex := 0;
+	END_IF
+
+	_QueueCount := _QueueCount - 1;
+	_RecordsPerFile := _RecordsPerFile + 1;
+
+	IF _RecordsPerFile >= _MaxRecordsPerFile THEN
+		EXIT;
+	END_IF
+END_WHILE]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="applyNativeConfiguration" Id="{8bccae8f-0420-4a70-8078-e66b03237a57}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Copies logger configuration fields into the internal native filesystem blocks. *)
+METHOD PRIVATE applyNativeConfiguration]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_EnumFindFile.sPathName := _DirectoryPath;
+_EnumFindFile.ePath := _DirectoryPathType;
+_EnumFindFile.tTimeout := _Timeout;
+_EnumFindFile.sNetId := _AmsNetId;
+
+_CreateDirectory.sPathName := _DirectoryPath;
+_CreateDirectory.ePath := _DirectoryPathType;
+_CreateDirectory.tTimeout := _Timeout;
+_CreateDirectory.sNetId := _AmsNetId;
+
+_FileOpen.ePath := _DirectoryPathType;
+_FileOpen.tTimeout := _Timeout;
+_FileOpen.sNetId := _AmsNetId;
+_FileOpen.nMode := Tc2_System.Global_Variables.FOPEN_MODEWRITE
+	OR Tc2_System.Global_Variables.FOPEN_MODEPLUS
+	OR Tc2_System.Global_Variables.FOPEN_MODETEXT;
+
+_FileWrite.tTimeout := _Timeout;
+_FileWrite.sNetId := _AmsNetId;
+
+_FileClose.tTimeout := _Timeout;
+_FileClose.sNetId := _AmsNetId;]]></ST>
+      </Implementation>
+    </Method>
     <Property Name="Busy" Id="{592a2ef0-f70e-46be-b435-2b32d7b1865a}">
       <Declaration><![CDATA[(*!
 <summary>Reports unfinished initialization, message processing, file operations or failure cleanup.</summary>
 <description>
-TRUE before initialization finishes, while messages or file tasks remain pending, during file acquisition or
+TRUE before initialization finishes, while messages or file operations remain pending, during file acquisition or
 release, while a requested normal stop is unfinished, and until failure cleanup completes. An open file
 waiting for new messages does not make the logger busy. FALSE does not certify successful writes or a closed
 file handle. Continue Execute while cleanup is pending after FAILED.
@@ -126,10 +588,9 @@ PROPERTY Busy : BOOL]]></Declaration>
 		AND_THEN _State <> SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED)
 	OR_ELSE _CleanupPending
 	OR_ELSE _QueueCount > TOF_Core.UnsignedInt32.ZERO
-	OR_ELSE _FileContentManager.PendingTaskCount > 0
-	OR_ELSE _WriteBytesTask.State.Running
-	OR_ELSE _WriteBytesTask.FileOperationInProgress
-	OR_ELSE (_FileContentManager.State.Running AND_THEN NOT _FileContentManager.RunningSubstate.Processing);]]></ST>
+	OR_ELSE _FileOpenPending
+	OR_ELSE _FileWritePending
+	OR_ELSE _FileCloseSubmitted;]]></ST>
         </Implementation>
       </Get>
     </Property>
@@ -228,7 +689,7 @@ PROPERTY DirectoryPath : Tc2_System.T_MaxString]]></Declaration>
       <Get Name="Get" Id="{4d97eb27-ef49-4b43-a312-0269a99b3764}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[DirectoryPath := _CreateDirectoryIfNotExists.DirectoryPath;]]></ST>
+          <ST><![CDATA[DirectoryPath := _DirectoryPath;]]></ST>
         </Implementation>
       </Get>
     </Property>
@@ -244,10 +705,102 @@ PROPERTY DirectoryPathType : Tc2_System.E_OpenPath]]></Declaration>
       <Get Name="Get" Id="{d6c43e3e-9d0c-4541-99cd-2e8c4518ca4c}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[DirectoryPathType := _CreateDirectoryIfNotExists.PathType;]]></ST>
+          <ST><![CDATA[DirectoryPathType := _DirectoryPathType;]]></ST>
         </Implementation>
       </Get>
     </Property>
+    <Method Name="drainPendingFileIo" Id="{580b5352-be40-4792-a0c2-9c673ed0fd04}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Polls any in-flight file write or open request without starting new work. Returns TRUE once both are idle.
+*)
+METHOD PRIVATE drainPendingFileIo : BOOL
+VAR_INPUT
+	allowFailureTransition : BOOL;
+END_VAR
+VAR
+	diagnosticMessage : TOF_Core.ERROR_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _FileWritePending THEN
+	_FileWrite(bExecute := FALSE);
+
+	IF _FileWrite.bBusy THEN
+		RETURN;
+	END_IF
+
+	_FileWritePending := FALSE;
+
+	IF allowFailureTransition THEN
+		IF _FileWrite.bError THEN
+			diagnosticMessage := TOF_Core.WideStrings.Concat255(
+				"Error while writing bytes to file (native error code ",
+				TO_WSTRING(_FileWrite.nErrId),
+				"): '",
+				TO_WSTRING(_CurrentFilePath),
+				"'"
+			);
+			enterFailedState(message := diagnosticMessage);
+			RETURN;
+		END_IF
+
+		IF _FileWrite.cbWrite <> _FileWrite.cbWriteLen THEN
+			diagnosticMessage := TOF_Core.WideStrings.Concat255(
+				"File write byte count mismatch: expected ",
+				TO_WSTRING(_FileWrite.cbWriteLen),
+				", written ",
+				TO_WSTRING(_FileWrite.cbWrite)
+			);
+			enterFailedState(message := diagnosticMessage);
+			RETURN;
+		END_IF
+	END_IF
+END_IF
+
+IF _FileOpenPending THEN
+	_FileOpen(bExecute := FALSE);
+
+	IF _FileOpen.bBusy THEN
+		RETURN;
+	END_IF
+
+	_FileOpenPending := FALSE;
+
+	IF _FileOpen.bError THEN
+		diagnosticMessage := TOF_Core.WideStrings.Concat255(
+			"Pending file open failed (native error code ",
+			TO_WSTRING(_FileOpen.nErrId),
+			"): '",
+			TO_WSTRING(_CurrentFilePath),
+			"'"
+		);
+		TOF_Core.LogManager.TryLogMessage(
+			message := diagnosticMessage,
+			category := TOF_Core.LOG_CATEGORY.ERROR,
+			topic1 := TO_WSTRING(ClassName),
+			topic2 := TO_WSTRING(__POUNAME())
+		);
+	ELSIF _FileOpen.hFile > 0 THEN
+		_FileHandle := _FileOpen.hFile;
+	END_IF
+END_IF
+
+drainPendingFileIo := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="enterFailedState" Id="{710758ec-bf3a-4f47-b2ef-9ebb649a37f9}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Transitions to FAILED and requests cleanup while preserving the earliest failure diagnostic. *)
+METHOD PRIVATE enterFailedState
+VAR_IN_OUT CONSTANT
+	message : TOF_Core.ERROR_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _State <> SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED THEN
+	_ErrorMessage := message;
+	_State := SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED;
+	_CleanupPending := TRUE;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
     <Property Name="ErrorMessage" Id="{5a7d9063-33f0-46e9-a8be-787b9c0b94fb}">
       <Declaration><![CDATA[(*!
 <summary>Borrows the retained failure diagnostic.</summary>
@@ -285,9 +838,10 @@ does nothing in STOPPED; Start is required to resume.
 </description>
 *)
 METHOD Execute
-VAR	
+VAR
 	exceptionCode : __SYSTEM.ExceptionCode;
 	exception : TOF_Core.IException;
+	fallbackMessage : TOF_Core.ERROR_MESSAGE;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[__TRY
@@ -296,161 +850,30 @@ END_VAR]]></Declaration>
 	IF _State = SIMPLE_TEXT_FILE_LOGGER_STATE.INITIAL
 		AND_THEN _MaxRecordsPerFile = TOF_Core.UnsignedInt16.MIN_VALUE
 	THEN
-		_ErrorMessage := "MaxRecordsPerFile must be greater than zero.";
-		_State := SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED;
-		_CleanupPending := TRUE;
+		enterFailedState(message := "MaxRecordsPerFile must be greater than zero.");
 	END_IF
 
 	IF _State = SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED THEN
-
-		IF NOT _CleanupPending THEN
-			RETURN;
-		END_IF
-
-		_QueueCount := 0;
-		_ReadIndex := 0;
-		_WriteIndex := 0;
-
-		IF _CreateDirectoryIfNotExists.State.Running THEN
-			_CreateDirectoryIfNotExists.Cancel();
-			_CreateDirectoryIfNotExists.Execute();
-		END_IF
-
-		IF _FileContentManager.State.Running THEN
-			_FileContentManager.Cancel();
-			_FileContentManager.Execute();
-		END_IF
-
-		IF NOT _CreateDirectoryIfNotExists.State.Running
-			AND_THEN NOT _FileContentManager.State.Running
-			AND_THEN NOT _WriteBytesTask.State.Running
-			AND_THEN NOT _WriteBytesTask.FileOperationInProgress
-		THEN
-			_FileContentManager.ClearWaitingTasks();
-
-			_WriteBytesTask.SourceBuffer := 0;
-			_WriteBytesTask.BytesCountToWrite := 0;
-			_SendBuffer.Clear(releaseDynamicMemory := TRUE);
-			_CleanupPending := FALSE;
-		END_IF
-
+		advanceFailureCleanup();
 		RETURN;
 	END_IF
 
 	CASE _State OF
 		SIMPLE_TEXT_FILE_LOGGER_STATE.INITIAL:
-
-			IF _StopRequested AND_THEN _QueueCount = TOF_Core.UnsignedInt32.ZERO THEN
-				_State := SIMPLE_TEXT_FILE_LOGGER_STATE.STOPPED;
-				RETURN;
-			END_IF
-
-			_CreateDirectoryIfNotExists.Reset();
-
-			IF stopAfterAllocationFailure() THEN
-				RETURN;
-			END_IF
-
-			_CreateDirectoryIfNotExists.Start();
-
-			IF stopAfterAllocationFailure() THEN
-				RETURN;
-			END_IF
-
-			_State := SIMPLE_TEXT_FILE_LOGGER_STATE.CREATING_DIRECTORY;
+			advanceInitial();
 
 		SIMPLE_TEXT_FILE_LOGGER_STATE.CREATING_DIRECTORY:
-			_CreateDirectoryIfNotExists.Execute();
-
-			IF stopAfterAllocationFailure() THEN
-				RETURN;
-			END_IF
-
-			IF _CreateDirectoryIfNotExists.State.Stopped THEN
-
-				IF _CreateDirectoryIfNotExists.FinalStopReason.WorkDone THEN
-					_State := SIMPLE_TEXT_FILE_LOGGER_STATE.LOGGING;
-				ELSE
-					_ErrorMessage := "Log directory not created";
-					_State := SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED;
-					_CleanupPending := TRUE;
-					RETURN;
-				END_IF
-
-			END_IF
+			advanceDirectoryCreation();
 
 		SIMPLE_TEXT_FILE_LOGGER_STATE.LOGGING:
-			_FileContentManager.Execute();
-
-			IF stopAfterAllocationFailure() THEN
-				RETURN;
-			END_IF
-
-			IF _FileContentManager.State.Stopped AND_THEN _FileContentManager.FinalStopReason.Failure THEN
-				_ErrorMessage := _FileContentManager.FinalStopReason.Message;
-				_State := SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED;
-				_CleanupPending := TRUE;
-				RETURN;
-			END_IF
-
-			processPendingMessages();
-
-			IF stopAfterAllocationFailure() OR_ELSE _State = SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED THEN
-				RETURN;
-			END_IF
-
-			IF _StopRequested
-				AND_THEN _QueueCount = TOF_Core.UnsignedInt32.ZERO
-				AND_THEN _FileContentManager.PendingTaskCount = TOF_Core.SignedInt32.ZERO
-			THEN
-				_FileContentManager.StopWhenNoPendingTasks := TRUE;
-				_State := SIMPLE_TEXT_FILE_LOGGER_STATE.STOPPING;
-			END_IF
+			advanceLogging();
 
 		SIMPLE_TEXT_FILE_LOGGER_STATE.STOPPING:
-			_FileContentManager.Execute();
-
-			IF stopAfterAllocationFailure() THEN
-				RETURN;
-			END_IF
-
-			IF _FileContentManager.State.Stopped AND_THEN _FileContentManager.FinalStopReason.Failure THEN
-				_ErrorMessage := _FileContentManager.FinalStopReason.Message;
-				_State := SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED;
-				_CleanupPending := TRUE;
-				RETURN;
-			END_IF
-
-			IF NOT _FileContentManager.State.Running THEN
-				(* No queued write or native I/O remains; borrowed buffer storage may now be released. *)
-				_FileContentManager.Reset();
-
-				IF stopAfterAllocationFailure() THEN
-					RETURN;
-				END_IF
-
-				_FileContentManager.StopWhenNoPendingTasks := FALSE;
-				_WriteBytesTask.Reset();
-
-				IF stopAfterAllocationFailure() THEN
-					RETURN;
-				END_IF
-
-				_WriteBytesTask.SourceBuffer := TOF_Core.Memory.NULL_ADDRESS;
-				_WriteBytesTask.BytesCountToWrite := TOF_Core.UnsignedInt32.ZERO;
-				_SendBuffer.Clear(releaseDynamicMemory := TRUE);
-				_RecordsPerFile := 0;
-
-				_State := SIMPLE_TEXT_FILE_LOGGER_STATE.STOPPED;
-			END_IF
-
+			advanceStopping();
 	END_CASE
 
 __CATCH(exceptionCode)
 	IF _State <> SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED THEN
-		_State := SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED;
-		_CleanupPending := TRUE;
-
 		__TRY
 			exception := TOF_Core.ExceptionManager.GetLastException(
 				exceptionCode := exceptionCode,
@@ -458,25 +881,55 @@ __CATCH(exceptionCode)
 				catchPointPOUName := __POUNAME(),
 				catchPointPosition := __POSITION()
 			);
-			_ErrorMessage := exception.GetMessage();
+			fallbackMessage := exception.GetMessage();
 		__CATCH
-			_ErrorMessage := "File logger failed; diagnostic information is unavailable.";
+			fallbackMessage := "File logger failed; diagnostic information is unavailable.";
 		__ENDTRY
 
+		IF fallbackMessage = TOF_Core.WideStrings.Empty THEN
+			fallbackMessage := "File logger failed; diagnostic information is unavailable.";
+		END_IF
+
+		enterFailedState(message := fallbackMessage);
 	END_IF
 
 __ENDTRY]]></ST>
       </Implementation>
     </Method>
+    <Method Name="FB_exit" Id="{7155832c-dd53-416b-9941-b861526be77d}">
+      <Declaration><![CDATA[(*!
+<summary>Makes one best-effort close submission on destruction when a handle is still held.</summary>
+<description>
+Skips online-change copy exit and already submitted closes without waiting for completion or raising exceptions.
+Drain normal I/O and stop the logger before online change.
+</description>
+*)
+METHOD FB_exit : BOOL
+VAR_INPUT
+	bInCopyCode : BOOL; // TRUE: the instance is exited for online-change copy code
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF NOT bInCopyCode AND_THEN _FileHandle <> 0 AND_THEN NOT _FileCloseSubmitted THEN
+	_FileCloseSubmitted := TRUE;
+	__TRY
+		_FileClose(bExecute := FALSE);
+		_FileClose(hFile := _FileHandle, bExecute := TRUE);
+	__CATCH
+		// A lifecycle callback cannot retry or propagate a failed emergency submission.
+	__ENDTRY
+	_FileHandle := 0;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
     <Method Name="FB_init" Id="{bc5368c5-4e8b-4212-a2e8-e686311d988e}">
       <Declaration><![CDATA[(*!
-<summary>Copies logger configuration and binds an independent diagnostic route without performing I/O.</summary>
+<summary>Copies logger configuration without performing filesystem I/O.</summary>
 <description>
 All additional constructor arguments must be supplied explicitly. directoryPath and logFilePrefix determine
 the existing timestamp/counter filename policy; instances must use separate output files. maxRecordsPerFile
 must be positive. Zero is retained without throwing here; TryLog rejects it and Execute reports FAILED before
 filesystem I/O. timeout applies to directory, open, write and close requests. Lifecycle initialization only
-copies configuration and borrowed routes; it does not create exceptions or invoke diagnostic callbacks.
+copies configuration; it does not create exceptions or invoke diagnostic callbacks.
 </description>
 <param name="directoryPath">Output directory resolved on the configured ADS target.</param>
 <param name="logFilePrefix">Filename prefix copied for this instance.</param>
@@ -499,45 +952,15 @@ END_VAR
 ]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF NOT bInCopyCode THEN
-	_CreateDirectoryIfNotExists.DiagnosticLogger := _InternalDiagnosticLogger;
-	_FileContentManager.DiagnosticLogger := _InternalDiagnosticLogger;
-	_WriteBytesTask.DiagnosticLogger := _InternalDiagnosticLogger;
-	_WriteBytesTask.Timeout := timeout;
-
-	_CreateDirectoryIfNotExists.DirectoryPath := directoryPath;
-	_CreateDirectoryIfNotExists.PathType := directoryPathType;
-	_CreateDirectoryIfNotExists.Timeout := timeout;
-	_CreateDirectoryIfNotExists.AmsNetId := amsNetId;
-
-	_FileContentManager.PathType := directoryPathType;
-	_FileContentManager.ModeFlags := Tc2_System.Global_Variables.FOPEN_MODEWRITE
-		OR Tc2_System.Global_Variables.FOPEN_MODEPLUS
-		OR Tc2_System.Global_Variables.FOPEN_MODETEXT;
-	_FileContentManager.Timeout := timeout;
-	_FileContentManager.AmsNetId := amsNetId;
-
+	_DirectoryPath := directoryPath;
+	_DirectoryPathType := directoryPathType;
+	_Timeout := timeout;
+	_AmsNetId := amsNetId;
 	_LogFilePrefix := logFilePrefix;
-
 	_MaxRecordsPerFile := maxRecordsPerFile;
-END_IF]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="FB_reinit" Id="{3e82428d-a9cd-40e9-b0ad-7cc9bdc8cdbf}">
-      <Declaration><![CDATA[(*!
-<summary>Rebinds embedded task diagnostic routes to the relocated internal ADS logger after online change.</summary>
-<description>
-Called implicitly after copy code completes. Updates DiagnosticLogger on the embedded directory, file-manager
-and write tasks to the current instance's _InternalDiagnosticLogger.
-</description>
-*)
-METHOD FB_reinit : BOOL]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[_CreateDirectoryIfNotExists.DiagnosticLogger := _InternalDiagnosticLogger;
-_FileContentManager.DiagnosticLogger := _InternalDiagnosticLogger;
-_FileContentManager.FB_reinit();
-_WriteBytesTask.DiagnosticLogger := _InternalDiagnosticLogger;
 
-FB_reinit := TRUE;]]></ST>
+	applyNativeConfiguration();
+END_IF]]></ST>
       </Implementation>
     </Method>
     <Property Name="LogFilePrefix" Id="{146ab0f3-3bee-4300-b03e-e0ac8f4dcd78}" FolderPath="Settings\">
@@ -590,121 +1013,36 @@ PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
         </Implementation>
       </Get>
     </Property>
-    <Method Name="processPendingMessages" Id="{b3206f74-587e-4877-b310-0e0e64ffdebf}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(*
-Transfers queued messages into a batch and schedules its asynchronous file write.
-
-Called by Execute. Leaves messages queued while a previous file task or file rotation is pending. Removes
-messages from the queue as they are copied into the send buffer, up to the per-file record limit. The send
-buffer must remain alive until the write operation finishes. Invalid write-task state enters FAILED directly;
-exceptions from nested operations propagate to Execute for its failure handling and cleanup. Returning does not
-mean that the messages have been written to the file.
-*)
-METHOD PRIVATE processPendingMessages]]></Declaration>
+    <Method Name="pollDirectoryEnumerationAbort" Id="{b3206f74-587e-4877-b310-0e0e64ffdebf}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Polls a pending directory enumeration abort and reports errors through LogManager. *)
+METHOD PRIVATE pollDirectoryEnumerationAbort : BOOL
+VAR
+	abortErrorMessage : TOF_Core.ERROR_MESSAGE;
+END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF _QueueCount = 0 OR_ELSE _FileContentManager.PendingTaskCount > 0 THEN
+        <ST><![CDATA[_EnumFindFile(bExecute := FALSE);
+
+IF _EnumFindFile.bBusy THEN
 	RETURN;
 END_IF
 
-IF NOT _WriteBytesTask.State.Ready AND_THEN NOT _WriteBytesTask.State.Stopped THEN
-	_ErrorMessage := TOF_Core.WideStrings.Concat255(
-		"WriteBytesTask has invalid state '",
-		TO_WSTRING(_WriteBytesTask.State.Value),
-		"'"
+_DirectoryStep := TEXT_FILE_LOGGER_DIRECTORY_STEP.IDLE;
+pollDirectoryEnumerationAbort := TRUE;
+
+IF _EnumFindFile.bError THEN
+	abortErrorMessage := TOF_Core.WideStrings.Concat255(
+		"Directory enumeration abort failed (native error code ",
+		TO_WSTRING(_EnumFindFile.nErrId),
+		"): ",
+		TO_WSTRING(_EnumFindFile.sPathName)
 	);
-	_State := SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED;
-	_CleanupPending := TRUE;
-	RETURN;
-END_IF
-
-IF _WriteBytesTask.State.Stopped AND_THEN NOT _WriteBytesTask.FinalStopReason.WorkDone THEN
-	_ErrorMessage := TOF_Core.WideStrings.Concat255(
-		"WriteBytesTask has invalid stop reason '",
-		TO_WSTRING(_WriteBytesTask.FinalStopReason.Value),
-		"'"
+	TOF_Core.LogManager.TryLogMessage(
+		message := abortErrorMessage,
+		category := TOF_Core.LOG_CATEGORY.ERROR,
+		topic1 := TO_WSTRING(ClassName),
+		topic2 := TO_WSTRING(__POUNAME())
 	);
-	_State := SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED;
-	_CleanupPending := TRUE;
-	RETURN;
-END_IF
-
-IF _FileContentManager.State.Running THEN
-	IF _FileContentManager.RunningSubstate.Stopping THEN
-		RETURN;
-	END_IF
-
-	IF _RecordsPerFile >= _MaxRecordsPerFile THEN
-		_FileContentManager.Cancel();
-		RETURN;
-	END_IF
-END_IF
-
-IF _WriteBytesTask.FileOperationInProgress THEN
-	RETURN;
-END_IF
-
-_SendBuffer.Clear();
-
-IF _FileContentManager.FilePath = '' OR_ELSE _RecordsPerFile >= _MaxRecordsPerFile THEN
-	_RecordsPerFile := 0;
-	_LogFileCounter := _LogFileCounter + 1;
-
-	_FileContentManager.Reset();
-
-	IF stopAfterAllocationFailure() THEN
-		RETURN;
-	END_IF
-
-	_FileContentManager.FilePath := createCurrentFilePath();
-
-	_FileContentManager.Start();
-
-	IF stopAfterAllocationFailure() THEN
-		RETURN;
-	END_IF
-
-	_SendBuffer.AppendData(
-		data := ADR(TOF_Core.WideStrings.ByteOrderMark),
-		dataSize := SIZEOF(TOF_Core.WideStrings.ByteOrderMark)
-	);
-END_IF
-
-WHILE _QueueCount > 0 DO
-	_SendBuffer.AppendData(
-		data := ADR(_Queue[_ReadIndex]),
-		dataSize := TO_DINT(Tc2_Utilities.WLEN2(pWSTRING := ADR(_Queue[_ReadIndex])) * TOF_Core.WideStrings.CharSize)
-	);
-	_SendBuffer.AppendData(
-		data := ADR(TOF_Core.WideStrings.NewLine),
-		dataSize := TO_DINT(SIZEOF(TOF_Core.WideStrings.NewLine) - TOF_Core.WideStrings.CharSize)
-	);
-
-	_ReadIndex := _ReadIndex + 1;
-
-	IF _ReadIndex >= Parameters.MAX_PENDING_LOG_MESSAGES THEN
-		_ReadIndex := 0;
-	END_IF
-
-	_QueueCount := _QueueCount - 1;
-
-	_RecordsPerFile := _RecordsPerFile + 1;
-
-	IF _RecordsPerFile >= _MaxRecordsPerFile THEN
-		EXIT;
-	END_IF
-
-END_WHILE
-
-_WriteBytesTask.Reset();
-
-IF stopAfterAllocationFailure() THEN
-	RETURN;
-END_IF
-
-_WriteBytesTask.SourceBuffer := _SendBuffer.DataAddress;
-_WriteBytesTask.BytesCountToWrite := TO_UDINT(_SendBuffer.Length);
-
-_FileContentManager.Enqueue(fileHandleTask := _WriteBytesTask);]]></ST>
+END_IF]]></ST>
       </Implementation>
     </Method>
     <Method Name="RequestReset" Id="{5ab6a0db-e4de-465a-8a8d-d1ad0214946f}">
@@ -722,7 +1060,6 @@ allocation latch is set. Does not perform I/O or propagate exceptions.
 METHOD RequestReset : BOOL]]></Declaration>
       <Implementation>
         <ST><![CDATA[__TRY
-
 	IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
 		RETURN;
 	END_IF
@@ -730,29 +1067,18 @@ METHOD RequestReset : BOOL]]></Declaration>
 	IF _State <> SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED
 		OR_ELSE _CleanupPending
 		OR_ELSE _QueueCount > TOF_Core.UnsignedInt32.ZERO
-		OR_ELSE _CreateDirectoryIfNotExists.State.Running
-		OR_ELSE _FileContentManager.State.Running
-		OR_ELSE _WriteBytesTask.State.Running
-		OR_ELSE _WriteBytesTask.FileOperationInProgress
+		OR_ELSE _DirectoryStep <> TEXT_FILE_LOGGER_DIRECTORY_STEP.IDLE
+		OR_ELSE _FileOpenPending
+		OR_ELSE _FileWritePending
+		OR_ELSE _FileCloseSubmitted
+		OR_ELSE _FileHandle <> 0
 	THEN
 		RETURN;
 	END_IF
 
-	IF NOT _CreateDirectoryIfNotExists.Reset()
-		OR_ELSE NOT _FileContentManager.Reset()
-		OR_ELSE NOT _WriteBytesTask.Reset()
-	THEN
-		RETURN;
-	END_IF
-
-	IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-		RETURN;
-	END_IF
-
-	_FileContentManager.FilePath := '';
-	_FileContentManager.StopWhenNoPendingTasks := FALSE;
-	_WriteBytesTask.SourceBuffer := TOF_Core.Memory.NULL_ADDRESS;
-	_WriteBytesTask.BytesCountToWrite := TOF_Core.UnsignedInt32.ZERO;
+	_CurrentFilePath := '';
+	_FileWrite.pWriteBuff := TOF_Core.Memory.NULL_ADDRESS;
+	_FileWrite.cbWriteLen := TOF_Core.UnsignedInt32.ZERO;
 	_SendBuffer.Clear(releaseDynamicMemory := TRUE);
 	_RecordsPerFile := 0;
 	_ErrorMessage := "";
@@ -760,7 +1086,6 @@ METHOD RequestReset : BOOL]]></Declaration>
 	_State := SIMPLE_TEXT_FILE_LOGGER_STATE.STOPPED;
 
 	RequestReset := TRUE;
-
 __CATCH
 	RequestReset := FALSE;
 __ENDTRY]]></ST>
@@ -804,6 +1129,18 @@ END_IF
 _StopRequested := FALSE;
 _State := SIMPLE_TEXT_FILE_LOGGER_STATE.INITIAL;
 Start := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="startFileWrite" Id="{6f7d7ea3-87a8-4e77-8466-efd6a39f3e95}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Arms and triggers an asynchronous write of the current send buffer into the open file handle. *)
+METHOD PRIVATE startFileWrite]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_FileWrite(bExecute := FALSE);
+_FileWrite.hFile := _FileHandle;
+_FileWrite.pWriteBuff := _SendBuffer.DataAddress;
+_FileWrite.cbWriteLen := TO_UDINT(_SendBuffer.Length);
+_FileWritePending := TRUE;
+_FileWrite(bExecute := TRUE);]]></ST>
       </Implementation>
     </Method>
     <Property Name="State" Id="{3a575e6f-bb16-4315-8c99-6e30e5beab57}">
@@ -861,7 +1198,7 @@ PROPERTY Timeout : TIME]]></Declaration>
       <Get Name="Get" Id="{c080a9e4-56eb-4735-8797-b6726b7c34d3}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[Timeout := _CreateDirectoryIfNotExists.Timeout;]]></ST>
+          <ST><![CDATA[Timeout := _Timeout;]]></ST>
         </Implementation>
       </Get>
     </Property>
@@ -881,7 +1218,7 @@ set for the caller's task boundary; already accepted or emitted records are not 
 *)
 METHOD TryLogError : BOOL
 VAR_INPUT
-	error : REFERENCE TO TOF_Core.ERROR;
+	error : REFERENCE TO TOF_Core.READ_ONLY_ERROR;
 	messageNumber : REFERENCE TO ULINT := 0;
 END_VAR
 VAR

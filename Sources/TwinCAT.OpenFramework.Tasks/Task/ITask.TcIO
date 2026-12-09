@@ -13,23 +13,32 @@ License: https://opensource.org/license/mit
 <ol>
 <li>Call <c>Start</c> from <c>READY</c> and check whether it was accepted.</li>
 <li>One owner calls <c>Execute</c> cyclically while <c>RUNNING</c> until the task reaches <c>STOPPED</c>.</li>
-<li>Copy the result and diagnostic messages before calling <c>Reset</c> or reusing the task.</li>
+<li>Inspect <c>StopReason</c>, <c>HasError</c>/<c>Error</c>, and <c>Succeeded</c>, and copy diagnostics before calling <c>Reset</c> or reusing the task.</li>
 </ol>
 <note type="information">
 An accepted <c>Cancel</c> starts stopping. Keep calling <c>Execute</c> so the task can finish cleanup.
+<c>StopReason</c> is recorded once on entry to <c>STOPPING</c> and stays unchanged until <c>Start</c> or <c>Reset</c>.
+<c>HasError</c> (inherited from <c>IErrorProvider</c>) reports whether processing or stopping failed, not whether
+the task has finished; check <c>State.Stopped</c> for termination and <c>Succeeded</c> for error-free completion.
+Refused <c>Start</c>, <c>Cancel</c>, and <c>Reset</c> calls return <c>FALSE</c> with <c>refuseReason</c> and leave
+<c>StopReason</c> and <c>Error</c> unchanged.
 </note>
-Avoid concurrent or recursive <c>Execute</c> on the same task. <c>State</c>, <c>RunningSubstate</c> and stop reasons
-are borrowed live views. Keep the task alive and use these views only for observation.
+Avoid concurrent or recursive <c>Execute</c> on the same task. <c>State</c>, <c>RunningSubstate</c>, <c>StopReason</c>,
+and <c>Error</c> are borrowed live views. Keep the task alive and use these views only for observation.
 Boolean control results do not establish a general no-throw guarantee for implementations or diagnostic failures.
 </description>
 *)
-INTERFACE ITask EXTENDS TOF_Core.IExecutable, TOF_Core.INamed]]></Declaration>
+INTERFACE ITask EXTENDS
+	TOF_Core.IExecutable,
+	TOF_Core.INamed,
+	TOF_Core.IErrorProvider]]></Declaration>
     <Method Name="Cancel" Id="{ef728205-374a-4fc3-bb32-decdf03e58b9}">
       <Declaration><![CDATA[(*!
 <summary>Requests cancellation while the task is processing.</summary>
 <description>
 Accepted only in RUNNING / PROCESSING. TRUE starts STOPPING with EXTERNAL_CANCEL. Continue Execute until
-STOPPED. Requests in STOPPING, READY or STOPPED return FALSE with refuseReason and preserve the original result.
+STOPPED. Requests in STOPPING, READY or STOPPED return FALSE with refuseReason and leave StopReason and
+Error unchanged.
 </description>
 <param name="refuseReason">Reason for refusal; meaningful on FALSE.</param>
 *)
@@ -38,45 +47,14 @@ VAR_OUTPUT
 	refuseReason : TOF_Core.ERROR_MESSAGE;
 END_VAR]]></Declaration>
     </Method>
-    <Property Name="FinalStopReason" Id="{9c067443-4d32-49a9-9845-eddee92ba4b3}">
-      <Declaration><![CDATA[(*!
-<summary>Provides the final lifecycle result for a stopped task.</summary>
-<description>
-Meaningful as a final result only in STOPPED. A terminal stopping error publishes FAILURE with a separate
-diagnostic. Otherwise the final reason is the original reason. Reset restores defaults. This is a borrowed
-read-only live view.
-</description>
-*)
-{attribute 'monitoring' := 'call'}
-
-PROPERTY FINAL FinalStopReason : REFERENCE TO TaskStopReason]]></Declaration>
-      <Get Name="Get" Id="{10662390-fa02-468e-bb67-3e7f8e5a6238}">
-        <Declaration><![CDATA[]]></Declaration>
-      </Get>
-    </Property>
-    <Property Name="OriginalStopReason" Id="{28504d1b-5c93-456e-98f0-f8d2dcf4bea6}">
-      <Declaration><![CDATA[(*!
-<summary>Provides the reason that initiated stopping.</summary>
-<description>
-Completion, internal abort, external cancellation or failure is recorded with its message on entry to STOPPING.
-A terminal stopping error is reported through FinalStopReason. The initial WORK_DONE value does not indicate completion.
-Reset restores defaults. This is a borrowed read-only live view.
-</description>
-*)
-{attribute 'monitoring' := 'call'}
-
-PROPERTY FINAL OriginalStopReason : REFERENCE TO TaskStopReason]]></Declaration>
-      <Get Name="Get" Id="{89fc588e-f13f-4d20-9402-908b7a5c845d}">
-        <Declaration><![CDATA[]]></Declaration>
-      </Get>
-    </Property>
     <Method Name="Reset" Id="{f44f6234-4002-4781-87c3-cf0011acb117}">
       <Declaration><![CDATA[(*!
 <summary>Prepares a stopped task for reuse.</summary>
 <description>
-READY returns TRUE without callbacks or reinitialization. RUNNING refuses reset; cancel and keep calling
-Execute until STOPPED first. In STOPPED, successful reset restores default stop reasons and clears their
-messages. A refused reset does not guarantee rollback of callback effects.
+READY returns TRUE without callbacks or reinitialization. RUNNING refuses reset without modifying StopReason
+or Error; cancel and keep calling Execute until STOPPED first. In STOPPED, successful reset restores default
+StopReason, clears Error, and returns to READY. A refused reset preserves StopReason and Error and does not
+guarantee rollback of callback effects.
 </description>
 <param name="refuseReason">Reason for refusal; meaningful on FALSE.</param>
 *)
@@ -103,8 +81,8 @@ PROPERTY FINAL RunningSubstate : REFERENCE TO TaskRunningSubstate]]></Declaratio
       <Declaration><![CDATA[(*!
 <summary>Starts a READY task's lifecycle.</summary>
 <description>
-TRUE means RUNNING, not completed. Continue Execute for work and cleanup. Ineligible state or refused
-preparation returns FALSE with refuseReason. Refusal does not guarantee rollback of preparation already
+TRUE clears Error and StopReason and enters RUNNING (not completed). Continue Execute for work and cleanup.
+Ineligible state or refused preparation returns FALSE with refuseReason without modifying Error or StopReason. Refusal does not guarantee rollback of preparation already
 performed.
 </description>
 <param name="refuseReason">Reason for refusal; meaningful on FALSE.</param>
@@ -119,15 +97,48 @@ END_VAR]]></Declaration>
 <summary>Provides a live view of the task lifecycle.</summary>
 <description>
 READY precedes start, RUNNING includes processing and stopping, and STOPPED marks termination.
-Assess the completed result through FinalStopReason. StateChanged is cleared at the start of Execute and set
-on a lifecycle transition; its lifetime follows method calls, not necessarily one PLC cycle. The view is
-borrowed and read-only.
+Assess completion through StopReason, Error, and Succeeded. StateChanged is cleared at the start of Execute
+and set on a lifecycle transition; its lifetime follows method calls, not necessarily one PLC cycle. The view
+is borrowed and read-only.
 </description>
 *)
 {attribute 'monitoring' := 'call'}
 
 PROPERTY FINAL State : REFERENCE TO TaskState]]></Declaration>
       <Get Name="Get" Id="{d5910087-292c-4520-9582-a57bd68854f3}">
+        <Declaration><![CDATA[]]></Declaration>
+      </Get>
+    </Property>
+    <Property Name="StopReason" Id="{23432149-ff7d-4d10-a941-edf28111e9f0}">
+      <Declaration><![CDATA[(*!
+<summary>Provides the stop reason recorded on entry to STOPPING.</summary>
+<description>
+Completion, internal abort, external cancellation, or processing failure is recorded with its message once
+when STOPPING begins and remains unchanged until Start or Reset. A failure during stopping is reported through
+HasError and Error without changing StopReason. The initial WORK_DONE value does not indicate completion.
+This is a borrowed read-only live view.
+</description>
+*)
+{attribute 'monitoring' := 'call'}
+
+PROPERTY FINAL StopReason : REFERENCE TO TaskStopReason]]></Declaration>
+      <Get Name="Get" Id="{cad5083a-5252-4120-9797-6a563e0d4811}">
+        <Declaration><![CDATA[]]></Declaration>
+      </Get>
+    </Property>
+    <Property Name="Succeeded" Id="{357ce988-08e7-4c1c-a5ae-6eb879cbad74}">
+      <Declaration><![CDATA[(*!
+<summary>Reports whether the task stopped after normal work completion without errors.</summary>
+<description>
+Returns TRUE only when State.Stopped, StopReason.WorkDone, and NOT HasError are all TRUE. Always FALSE until the
+task is STOPPED. Unlike HasError, which reports error status only and does not imply completion, Succeeded implies
+completion. WORK_DONE followed by an OnStopping failure yields FALSE.
+</description>
+*)
+{attribute 'monitoring' := 'call'}
+
+PROPERTY FINAL Succeeded : BOOL]]></Declaration>
+      <Get Name="Get" Id="{305529b4-3e0d-4bab-aa76-05a97ce75ea6}">
         <Declaration><![CDATA[]]></Declaration>
       </Get>
     </Property>

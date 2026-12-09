@@ -9,7 +9,7 @@ License: https://opensource.org/license/mit
 
 (*
 Checks that a manager preserves a child stopping failure and closes the file after the child drains.
-Uses a real open and close with a synthetic child failure. Log records observe reported attempts.
+Uses a real open and close with a synthetic child failure.
 *)
 
 {attribute 'no_explicit_call' := 'do not call this function block directly'}
@@ -21,8 +21,6 @@ END_VAR
 VAR
 	_Child : FileStoppingFailureTask(name := "File child failing on stop");
 	_Waiting : TOF_FileSystem.ReadString255FromFile(name := "Read must stay queued");
-	{attribute 'no_copy'}
-	_Log : REFERENCE TO LoggerCaptureBackend;
 
 	_CancelRequested : BOOL;
 	_PendingCleanupObserved : BOOL;
@@ -32,31 +30,12 @@ END_VAR]]></Declaration>
     </Implementation>
     <Folder Name="Overriden methods" Id="{9717bc00-4ea2-46c1-b954-290ec0853de9}" />
     <Folder Name="Service methods" Id="{33e3f952-32f3-41f7-be16-4f1378a8b3f6}" />
-    <Method Name="FB_init" Id="{7e98d7d1-84a8-47e8-98fb-c8cbeadce9c0}">
-      <Declaration><![CDATA[// Borrows the group's shared log capture for the duration of this leaf's run.
-METHOD FB_init : BOOL
-VAR_INPUT
-	bInitRetains: BOOL; // TRUE: the retain variables are initialized (reset warm / reset cold)
-	bInCopyCode: BOOL; // TRUE: the instance will be copied to the copy code afterward (online change)
-	name : WSTRING;
-	parent : TOF_Testing.ITestElement;
-	directory : REFERENCE TO FileTestDirectory;
-	scenarioTimeout : TIME;
-	diagnosticLogger : REFERENCE TO LoggerCaptureBackend;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[_Log REF= diagnosticLogger;
-FB_init := TRUE;]]></ST>
-      </Implementation>
-    </Method>
     <Method Name="ResetScenario" Id="{ef114d60-c122-4fd0-96b4-8567b660db01}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[// Rearms the children and the per-run observations.
 METHOD PROTECTED ResetScenario : BOOL]]></Declaration>
       <Implementation>
         <ST><![CDATA[_CancelRequested := FALSE;
 _PendingCleanupObserved := FALSE;
-_Log.ResetCapture();
-_Manager.DiagnosticLogger := _Log;
 
 ResetScenario := _Child.Reset() AND_THEN _Waiting.Reset();]]></ST>
       </Implementation>
@@ -99,10 +78,6 @@ IF _CancelRequested AND_THEN _Child.State.Running THEN
 			AND_THEN _Manager.FileHandle <> 0 AND_THEN _Child.FileHandle = _Manager.FileHandle,
 		message := "Manager must retain the handle while the child is stopping"
 	);
-	CheckScenario(
-		condition := countCloseAttemptLogs() = 0,
-		message := "Close attempt must not be logged while the child is stopping"
-	);
 END_IF
 
 IF NOT _Manager.State.Stopped THEN
@@ -114,47 +89,37 @@ CheckScenario(
 	message := "The test must observe pending child cleanup after cancellation"
 );
 CheckScenario(
-	condition := _Manager.OriginalStopReason.ExternalCancel
-		AND_THEN _Manager.OriginalStopReason.Message = "Cancelled by external logic",
-	message := "Manager must preserve its original cancellation reason and text"
+	condition := _Manager.StopReason.ExternalCancel
+		AND_THEN _Manager.StopReason.Message = "Cancelled by external logic",
+	message := "Manager must preserve its cancellation StopReason and text"
 );
 CheckScenario(
-	condition := _Child.State.Stopped AND_THEN _Child.FinalStopReason.Failure
-		AND_THEN _Child.FinalStopReason.Message = "File child stopping failed",
-	message := "The child must reach its injected terminal stopping failure"
+	condition := _Child.State.Stopped AND_THEN _Child.StopReason.ExternalCancel
+		AND_THEN _Child.HasError AND_THEN _Child.Error.TopMessage = "File child stopping failed",
+	message := "The child must preserve cancellation StopReason and publish its injected stopping error"
 );
 CheckScenario(
-	condition := _Manager.FinalStopReason.Failure
-		AND_THEN _Manager.FinalStopReason.Message = "File child stopping failed",
-	message := "Manager must publish the child diagnostic after cleanup"
+	condition := _Manager.HasError AND_THEN NOT _Manager.Succeeded
+		AND_THEN _Manager.StopReason.ExternalCancel
+		AND_THEN _Manager.Error.TopMessage = "File child stopping failed"
+		AND_THEN _Manager.Error.RootMessage = "File child stopping failed"
+		AND_THEN _Manager.Error.RootSource <> _Manager.Error.TopSource,
+	message := "Manager must propagate child Error after cleanup preserving child RootSource and parent TopSource"
 );
 CheckScenario(
 	condition := _Manager.FileHandle = 0 AND_THEN _Child.FileHandle = 0,
 	message := "Manager and child must no longer expose a logical handle"
 );
 
-// Observe one more call in STOPPED for duplicate attempt logging.
+// Observe one more call in STOPPED to confirm handle and stopping error remain stable.
 _Manager.Execute();
-CheckScenario(condition := countCloseAttemptLogs() = 1, message := "Exactly one close attempt must be logged");
+CheckScenario(
+	condition := _Manager.State.Stopped AND_THEN _Manager.StopReason.ExternalCancel
+		AND_THEN _Manager.HasError AND_THEN _Manager.FileHandle = 0,
+	message := "Idle Execute after stopping must keep the manager stopped without a handle"
+);
 
 AdvanceScenario := _ScenarioFailure = "";]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="countCloseAttemptLogs" Id="{854e1fd2-f221-48f6-8e85-35a4492e45c4}" FolderPath="Service methods\">
-      <Declaration><![CDATA[// Counts reported close attempts in this scenario's captured log.
-METHOD PRIVATE countCloseAttemptLogs : UINT
-VAR
-	i : UINT;
-	entry : LOGGER_CAPTURED_MESSAGE;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[FOR i := 1 TO _Log.CapturedCount DO
-	entry := _Log.RecordAt(index := i - 1);
-
-	IF TOF_Core.WideStrings.Contains(stringToSearchIn := entry.Message, stringToFind := "Attempt to close file") THEN
-		countCloseAttemptLogs := countCloseAttemptLogs + 1;
-	END_IF
-END_FOR]]></ST>
       </Implementation>
     </Method>
     <Property Name="ClassName" Id="{a79bd94d-ee7e-44ef-9577-8abd0bf2b625}">

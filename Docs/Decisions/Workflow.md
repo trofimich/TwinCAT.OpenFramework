@@ -1,8 +1,143 @@
 # Workflow: current status and implementation contracts
 
+<a id="workflow-ads-strings-and-simplification-2026-12-08"></a>
+
+## 2026-12-08. Strings (`STRING` and `WSTRING`) and internal simplification in ADS activities
+
+The owner approved supporting `STRING` and `WSTRING` workflow variables in the ADS activities (`ReadAdsVariableActivity`,
+`WriteAdsVariableActivity`, `ReadWriteAdsVariableActivity`) up to the 4096-byte buffer limit, together with an
+internal simplification of [Activities/ADS](../../Sources/TwinCAT.OpenFramework.Workflow/Activities/ADS).
+
+String rules:
+
+- Supported encodings are `STRING` (`STRING_8`, 1-byte terminator `0`) and `WSTRING` (`STRING_16`, 2-byte terminator
+  `0x0000`) within 4096 bytes.
+- Writes (including the source side of `ReadWriteAdsVariableActivity`) validate that the source string is null-terminated
+  within its buffer and send only the null-terminated text bytes (text + terminator), so shorter text fits both
+  longer and shorter remote variables as long as it fits the remote buffer.
+- Reads (including the target side of `ReadWriteAdsVariableActivity`) request up to the local target's buffer size and
+  accept replies up to that size containing a null terminator within the received bytes (even byte count >= 2 for
+  `WSTRING`), zero-padding trailing target bytes. Replies without a terminator in the target buffer fail without
+  modifying the target.
+- In `ReadWriteAdsVariableActivity`, source and target must match type class (`STRING` with `STRING`, `WSTRING` with
+  `WSTRING`) and may have different declared string capacities. Non-string scalars still require identical type class
+  and byte size.
+
+Internal simplification keeps the three concrete FBs and their public interfaces/JSON v1 format, removes the obsolete
+`FINISHED` phase and deferred error-buffering state (`RecordAdsError`, `checkRequestFailure`, `_FailurePhase`,
+`_AdsErrorCode`, `_ReplyTooShort`, `_RequestSucceeded`, `advanceRequest`), keeps `_CommandPending` private to
+`AdsVariableActivity`, separates `DiscardsReplyOnCancel` from `PublishResult`, and extracts address/variable-name helpers.
+
+Compatibility: non-breaking for existing numeric/boolean/temporal callers and recipes; extends supported types to
+`STRING`/`WSTRING`. Note for Build 4026 target verification: in index/symbol reads of a shorter remote string into a
+longer local buffer, verify whether `ADSREADEX` clamps `COUNT_R` to the remote symbol size or rejects `LEN > symbolSize`.
+Implemented in the source code; build and live ADS execution on Build 4026 — **UNKNOWN**.
+
+<a id="workflow-array-removal-2026-12-08"></a>
+
+## 2026-12-08. Removal of array variables
+
+The owner decided to remove one-dimensional array variables from Workflow and to merge duplicate IEC type names into one
+canonical name. The reason is simplicity. Array shape cannot be carried by `GENERIC_VALUE`, so the arrays required a hidden
+declaration record in each variable's allocation and a lookup by address. The public library has no known user need for
+arrays, and the array ADS path was never verified on Build 4026.
+
+Scope of the change:
+
+- Removed `CreateLocalArray`, `VARIABLE_DECLARATION` and `IWorkflowLocalDeclarationLookup`, together with the metadata trailer
+  and the address-matching lookup. Each variable now stores its live value and its reset image only.
+- Dropped the index and element-count parameters from `GetOwnedVariableElement`, `CopyInitialElement` and
+  `CreateLocalVariableFromBuffer`. `ReadNextVariableDeclaration` returns a borrowed `GENERIC_VALUE` with the stored category and size.
+- ADS read, write and read-write activities accept scalars only and compare the element type and byte size.
+- JSON v1 `variables` carry a scalar `initialValue`.
+- Identical types share one canonical name when saved. For example, `BYTE` is written as `USINT` and `WORD` as `UINT`.
+  The writer uses the canonical category, so the original name is not kept.
+
+Alternatives considered:
+
+- Add shape fields to `GENERIC_VALUE`. Rejected: this changes the base descriptor used by every collection and comparer.
+- Keep arrays with an explicit shape record next to each variable. Possible later if a real need appears. It still needs
+  the scope storage to change, so it is not a simplification.
+
+Compatibility: breaking for the public `IOwnedVariableScope` and the ADS activities. Recipes with array `initialValue`
+or with `BYTE` names are affected. Whether the reader still accepts array-valued `initialValue` for scalars, and whether
+it accepts the old type names, is **UNKNOWN**; check with a recipe test on Build 4026.
+
+Status: implemented by static review only. Compilation, the workflow test group, the live ADS tests
+(`TestAdsVariableTransfer`, `TestAdsVariableRecipe`) and regeneration of the TMC snapshots in XAE are **UNKNOWN**.
+This decision supersedes the array part of [2026-12-05](#workflow-ads-array-activities-2026-12-05).
+
+<a id="workflow-condition-scope-and-evaluate-2026-12-08"></a>
+
+## 2026-12-08. Condition scope removal and parameter-free Evaluate
+
+The owner instructed simplifying `Condition` in two directions. First, `ICondition.Evaluate` no longer accepts an
+activity. Second, conditions no longer declare or bind variables. Both changes remove duplicate context and make the
+owner of every name explicit.
+
+Scope of the change:
+
+- `ICondition.Evaluate : BOOL` and `Condition.OnEvaluate : BOOL` take no parameters. Host activities and nested
+  conditions call `Evaluate()` without a context argument.
+- `Condition` no longer implements `IExternalVariableBinder` or the internal condition binding lookup. The
+  `_PlcBindings` field, `BindPlcVariable`, `TryGetLocalVariable` and `IConditionLocalBindingLookup` were removed.
+- `TryGetVariable` uses one path. An attached condition resolves through `EnclosingActivity.TryGetVariable`, which
+  walks this activity, parent activities nearest first, then the associated workflow. A detached condition resolves
+  through its associated workflow only. With neither context it returns `FALSE`.
+- `Condition` is not an `IOwnedVariableScope`. Own declarations and borrowed PLC bindings live on `Activity` and
+  `Workflow` only. Conditions keep configured operands, references and private state.
+- JSON recipes omit the `variables` field on a condition. The loader raises a workflow configuration exception when
+  any `variables` field is present on a condition, including an empty legacy array. The writer no longer emits the
+  field. The owner accepted breaking old recipes; incorrect recipes must be corrected rather than migrated by the
+  loader.
+
+Compatibility: breaking for callers and custom implementations of `ICondition`, for code that called
+`Condition.BindPlcVariable`, and for recipes that still contain a condition `variables` field.
+
+Alternatives considered:
+
+- Keep an empty `variables` array for recipe compatibility. Rejected by the owner: no compatibility layer is needed.
+- Keep the `activity` argument as a fallback for a detached condition. Rejected: it duplicates the tree and lets a
+  caller evaluate a condition in an unrelated activity.
+
+Status: implemented in the source code and reviewed statically. Compilation, the workflow test group and execution on
+Build 4026 are **UNKNOWN**. This decision supersedes the condition-binding and condition-`variables` parts of
+[2026-12-03](#workflow-activity-variable-scopes-2026-12-03) and removes the role introduced by the
+[2026-12-05 renames](#workflow-interface-renames-2026-12-05).
+
+<a id="workflow-ads-activity-redesign-2026-12-07"></a>
+
+## 2026-12-07. Symbol lookup and the read-write ADS activity
+
+The owner approved replacing the symbol handle with a lookup. In symbol mode each run resolves the path with
+`Tc2_Utilities.PLC_ReadSymInfoByName` and transfers the value by the returned index group and offset. This replaces the
+handle part of the [decision of 2026-12-05](#workflow-ads-variable-activities-2026-12-05). The handle requests,
+the release phase and the release diagnostics were removed. A run uses two requests instead of three.
+
+The owner accepted the risk that the index is not validated by the device during a run. An Online Change between
+the lookup and the transfer can direct the write to a stale offset without an ADS error. The window is one run.
+Each new run performs a new lookup.
+
+The shared base keeps address configuration, lookup and the lifecycle. `ReadAdsVariableActivity` and
+`WriteAdsVariableActivity` each contain one ADS request. The new `ReadWriteAdsVariableActivity` with
+`IReadWriteAdsVariableActivity` uses `ADSRDWRTEX` with the semantics chosen by the owner: one remote object receives the
+source value and returns the reply, which is stored in the target. Source and target must have the same element type,
+byte size and array shape. The JSON v1 fields are `source` and `target`. Read and write keep their existing fields.
+A cancelled read-write discards its reply, so the device may have applied the write while the target keeps its
+previous value.
+
+A failed remote request no longer counts as a completed transfer. Note (2026-12-09): live Build 4026 execution confirmed
+that ordinary TwinCAT PLC data symbols reject `ADSRDWRTEX` (`ADSERR_DEVICE_SRVNOTSUPP`, `1793`); the owner confirmed
+retaining `ConfigureBySymbolPath` on `IReadWriteAdsVariableActivity` for ADS targets that support ReadWrite on symbols,
+documenting the PLC limitation, and exercising `ConfigureByIndex` loopback in `AdsReadWriteTransferTest` via an in-PLC
+`ADSRDWRTIND`/`ADSRDWRTRES` responder. Build and re-run of the updated test on Build 4026 — **UNKNOWN**.
+[Guide](../../Guides/WorkflowConstruction.md#transferring-workflow-variables-over-ads)
+
 <a id="workflow-ads-array-activities-2026-12-05"></a>
 
 ## 2026-12-05. Arrays in ADS activities
+
+Superseded by the [2026-12-08 decision](#workflow-array-removal-2026-12-08). The array support described below was removed.
 
 The owner instructed supporting one-dimensional fixed-length arrays in the two
 existing activities. A local array must be declared as an own variable of the
@@ -33,7 +168,7 @@ PLC variable address because it survives a change of that address. The numeric
 mode is needed for devices and services with their own ADS map. Automatic
 fallback to the numeric address after a symbol error could write a different variable.
 
-Symbol mode uses a handle within one execution. A cache across executions would
+Symbol mode uses a handle within one execution (superseded by the [decision of 2026-12-07](#workflow-ads-activity-redesign-2026-12-07)). A cache across executions would
 save requests but would require separate invalidation and resource maintenance.
 The first version transfers fixed scalars, takes a snapshot for writing and defers
 publication of a read until complete success. After a write is sent, a lost response
@@ -105,6 +240,9 @@ source, deferred variable validation and external dependency lookup.
 | `IAssignVariableActivity` | `Configure(targetVariableName := …, value := …)` | `ConfigureFromValue(targetVariableName := …, value := …)` |
 | `IWorkflowDeserializationContext` | `AddRequiredVariable` | `RegisterVariableRequirement` |
 | `IWorkflowDependencyResolver` | `ResolveExternal` | `FindExternalDependency` |
+
+The condition-local binding lookup from the first row was removed by the
+[2026-12-08 decision](#workflow-condition-scope-and-evaluate-2026-12-08).
 
 The migration is direct. Custom calls and implementations of the public interfaces
 switch to the new names and are rebuilt. Symbolic references to the renamed
@@ -399,6 +537,10 @@ Build 4026 — **UNKNOWN**. [Checks](../../Audit/VALIDATION.md#workflow-interfac
 
 ## 2026-12-03. Activity and Workflow variables
 
+Superseded for condition bindings and condition `variables` by the
+[2026-12-08 decision](#workflow-condition-scope-and-evaluate-2026-12-08). Conditions no longer bind or declare
+variables; the paragraphs below describe the previous contract.
+
 The owner confirmed in chat that own scalars and arrays are declared only by `Workflow`
 and `Activity` through `IOwnedVariableScope`. The owner keeps the initial copy and restores
 the current bytes at the same address. `Activity` does this in its own transition
@@ -538,7 +680,9 @@ Verification on Build 4026 — UNKNOWN.
 
 ## 2026-12-01. Shared condition variable lookup
 
-The historical priority contract was replaced by the [decision of 2026-12-03](#workflow-activity-variable-scopes-2026-12-03).
+The historical priority contract was replaced by the [decision of 2026-12-03](#workflow-activity-variable-scopes-2026-12-03),
+then superseded for conditions by the [decision of 2026-12-08](#workflow-condition-scope-and-evaluate-2026-12-08).
+The text below describes the historical contract.
 
 The owner confirmed the order of the standard tree and instructed removing the discrepancy for individual
 TryGetVariable implementations. The base Condition uses the shared order for direct
@@ -655,6 +799,8 @@ and during stopping, `InvokeTaskActivity` publishes a diagnosed failure. After t
 borrowed instance it releases the slot before handling the error. The former executor, including
 `OnFailing` and a local `RequestReset`, no longer advances this run and does not interfere with the next one.
 For tasks that return a Workflow result, keep it available in `STOPPED` until it is read.
+(Update 2026-12-08: `Task.OnAfterStop` was removed from `TOF_Tasks.Task`; `InvokeTaskActivity` retains the
+lost-result guard for general `ITask` implementations, tested with `SelfResettingContractTask`.)
 The fix is implemented in the source code, TwinCAT verification — **UNKNOWN**.
 [Checks](../../Audit/VALIDATION.md#task-lifecycle-audit-fixes-2026-11-30)
 
@@ -786,14 +932,14 @@ in the [decision of 2026-12-04](#workflow-type-simplification-2026-12-04).
 - **States and transitions**: 11 `WORKFLOW_ELEMENT_STATE` states including `ACTIVE_RESETTING` and `ACTIVE_FAILING` (`ACTIVITY_RESETTING_STATE` and `ACTIVITY_FAILING_STATE`); a transition from the `PASSIVE_SUSPENDED` pause is possible via `Resume` or `Cancel`, from completed states — `Reset`. `Workflows.FormatAllowedTargetStateNames` builds diagnostics from the `IsTransitionAllowed` table.
 - **Activities and conditions**:
   - `SequenceActivity` (tracks `_CurrentActivityStartPending`, passes `HaltReason`), `WhileActivity` (1 step per cycle, single `Body`), `IfElseActivity`, `WaitAndPickActivity` (two matched collections `_BranchConditions`/`_BranchActivities` with rollback on a failed `AddBranch`), `ParallelActivity` (`WAIT_ANY` cancels active branches and waits for them to leave `Busy`; `OnFailing` drains the branches before `PASSIVE_FAILED`), `TryCatchActivity` + concrete `CatchActivity` (`CaptureError(VAR_IN_OUT CONSTANT error : TOF_Core.ERROR)` and `_Error : TOF_Core.ERROR`, `Catch` starts only after `TryActivity` fully stops in a passive non-busy state without a stop timeout), `DelayActivity` (counts only active time and keeps the remainder on pause), `WaitConditionActivity`, `WaitVariableValueActivity`, `AssignVariableActivity`, `InvokeTaskActivity`.
-  - Conditions (`Condition`, `CompositeCondition`, `NotCondition`, `TrueCondition`, `VariableHasValueCondition`, `CompareVariableCondition`): `TryResolveVariable` first checks local PLC bindings in the condition chain and delegates lookup to the activity hierarchy and the Workflow; `CompareVariableCondition` uses `GENERIC_VALUE.CompareTo` for numeric/text pairs.
+  - Conditions (`Condition`, `CompositeCondition`, `NotCondition`, `TrueCondition`, `VariableHasValueCondition`, `CompareVariableCondition`): conditions declare no variables, and `Evaluate` takes no activity. Named operands resolve through `EnclosingActivity.TryGetVariable` (activity, nearest parents, workflow) or through the associated workflow when detached; `CompareVariableCondition` uses `GENERIC_VALUE.CompareTo` for numeric/text pairs.
 - **Dynamic assembly, variables and dependencies**:
   - `Workflows.CreateElement` registers dynamic elements in `Workflow` immediately after the allocation check and before returning the borrowed interface ([Guides/WorkflowConstruction.md](../../Guides/WorkflowConstruction.md)).
-  - `CreateLocalVariable` / `CreateLocalArray` (scalars and non-empty 1D arrays of simple types, retention of initial values and reset on a successful owner `Reset`) and `BindPlcVariable` (a borrowed PLC signal); the shared local namespace rejects duplicates.
+  - `CreateLocalVariable` (scalars of simple types, retention of initial values and reset on a successful owner `Reset`) and `BindPlcVariable` (a borrowed PLC signal) on an `Activity` or `Workflow`; the shared local namespace rejects duplicates. Conditions have no local variable scope.
   - Dependencies of `InvokeTaskActivity` and `CompareVariableCondition` are explicitly split into embedded (Workflow takes ownership, checks `SelfAddress` uniqueness, stores the type and configuration) and external (the recipe keeps a stable key, ownership stays with the application). See binding assembly for [comparers](#compare-variable-configuration-api-2026-12-05) and [tasks](#invoke-task-binding-api-2026-12-05).
 
 ## Architectural assessment and open boundaries
 
-- The `Activity → Composite/Leaf → Workflow` composition suits nested multi-cycle recipes; `Condition.TryResolveVariable` checks the local PLC bindings of conditions and on a miss delegates one lookup through `Activity.TryGetVariable` (WCET estimation on deep trees — on the target PLC).
+- The `Activity → Composite/Leaf → Workflow` composition suits nested multi-cycle recipes; `Condition.TryGetVariable` performs one lookup through `EnclosingActivity` or through the associated workflow when detached (WCET estimation on deep trees — on the target PLC).
 - Assembling a scenario from code without JSON (`DemoWorkflowController.addMoveFromToActivity`) requires consistent creation, registration, configuration and attachment; to simplify this, `Workflows.CreateElement` and an example in `Guides/WorkflowConstruction.md` are provided.
 - The consolidated owner checks (build, `WorkflowComprehensiveTest`, `WorkflowContractTest`, `Samples/Workflow`, online change, OOM, WCET) are collected in [validation.md](../../Audit/VALIDATION.md#workflow-checks).

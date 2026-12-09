@@ -648,9 +648,8 @@ END_IF]]></ST>
     </Method>
     <Method Name="readDeclarationValue" Id="{b52e7d93-4c82-4fa6-ad23-82e9b6f14e2e}" FolderPath="Service members\">
       <Declaration><![CDATA[(*
-Decodes one typed scalar or array declaration.
+Decodes one typed scalar declaration and creates it in the scope.
 
-Passes elementCount = 0 for a scalar variable, or a positive count for an array.
 Temporary storage remains local and is released on success or failure.
 *)
 METHOD PRIVATE readDeclarationValue
@@ -664,12 +663,6 @@ VAR
 	typeName : STRING;
 	value : __SYSTEM.AnyType;
 	valueType : TOF_Core.CONFIGURATION_VALUE_TYPE;
-	initial : TOF_Core.CONFIGURATION_NODE;
-	item : TOF_Core.CONFIGURATION_NODE;
-	isArray : BOOL;
-	count : UDINT;
-	elementCount : DINT;
-	i : UDINT;
 	storage : POINTER TO BYTE;
 	exceptionCode : __SYSTEM.ExceptionCode;
 END_VAR]]></Declaration>
@@ -677,29 +670,8 @@ END_VAR]]></Declaration>
         <ST><![CDATA[name := ReadString(reader := reader, node := reader.GetField(node := node, name := 'name'));
 typeName := ReadString(reader := reader, node := reader.GetField(node := node, name := 'type'));
 value := ParseIecTypeName(typeName := typeName);
-valueType := GetConfigurationValueType(typeClass := value.TypeClass);
-initial := reader.GetField(node := node, name := 'initialValue');
-isArray := reader.IsArray(node := initial);
 
-IF isArray THEN
-	count := reader.GetArraySize(node := initial);
-	elementCount := TO_DINT(count);
-
-	IF count = 0 THEN
-		WorkflowExceptions.ThrowWorkflowConfiguration(
-			sourceNamespaceName := NamespaceName,
-			sourceClassName := ClassName,
-			sourcePOUName := __POUNAME(),
-			sourcePosition := __POSITION(),
-			message := "An array declaration requires at least one element"
-		);
-	END_IF
-ELSE
-	count := 1;
-	elementCount := 0;
-END_IF
-
-IF TO_ULINT(count) * TO_ULINT(value.diSize) > 2147483647 THEN
+IF value.diSize <= 0 THEN
 	WorkflowExceptions.ThrowWorkflowConfiguration(
 		sourceNamespaceName := NamespaceName,
 		sourceClassName := ClassName,
@@ -709,33 +681,25 @@ IF TO_ULINT(count) * TO_ULINT(value.diSize) > 2147483647 THEN
 	);
 END_IF
 
-storage := __NEW(BYTE, (count * TO_UDINT(value.diSize)));
+valueType := GetConfigurationValueType(typeClass := value.TypeClass);
+storage := __NEW(BYTE, TO_UDINT(value.diSize));
 
 IF storage = 0 THEN
 	TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
 END_IF
 
 __TRY
-	FOR i := 0 TO count - 1 DO
-		item := initial;
-
-		IF isArray THEN
-			item := reader.GetItem(node := initial, index := i);
-		END_IF
-
-		reader.ReadValue(
-			node := item,
-			valueType := valueType,
-			data := storage + i * TO_UDINT(value.diSize),
-			size := TO_UDINT(value.diSize)
-		);
-	END_FOR
+	reader.ReadValue(
+		node := reader.GetField(node := node, name := 'initialValue'),
+		valueType := valueType,
+		data := storage,
+		size := TO_UDINT(value.diSize)
+	);
 
 	scope.CreateLocalVariableFromBuffer(
 		name := name,
 		typeName := typeName,
-		initialData := storage,
-		elementCount := elementCount
+		initialData := storage
 	);
 __CATCH(exceptionCode)
 	IF storage <> 0 THEN
@@ -758,7 +722,7 @@ __DELETE(storage);]]></ST>
 <summary>Copies initial variable declarations from the required variables array into a local scope.</summary>
 <description>
 Use within one synchronous load with a live scope. Each entry supplies <c>name</c>, an IEC <c>type</c>,
-and a scalar or nonempty array <c>initialValue</c>. The scope copies the decoded data before the
+and a scalar <c>initialValue</c>. The scope copies the decoded data before the
 temporary buffer is released. If a later entry fails, earlier declarations remain in the scope.
 </description>
 <param name="reader">Active configuration reader.</param>
@@ -790,8 +754,8 @@ END_FOR]]></ST>
 <summary>Restores the display name and processes local variable declarations for one node.</summary>
 <description>
 With a scope, reads the required <c>variables</c> array and restores its declarations first. With zero scope,
-as used for conditions, accepts an absent or empty <c>variables</c> array and raises a workflow configuration
-exception for any other value. Reads the required <c>name</c> field into <c>target.Name</c>. For an activity,
+as used for conditions, raises a workflow configuration exception when a <c>variables</c> field is present.
+Reads the required <c>name</c> field into <c>target.Name</c>. For an activity,
 reads the optional TIME field <c>executionTimeout</c> into its execution budget. An absent field disables the limit.
 Use the node handle within the active load. A read failure can leave the scope partially populated.
 </description>
@@ -973,7 +937,7 @@ ResolveDeserializationContext := workflowContext;]]></ST>
       </Implementation>
     </Method>
     <Method Name="ValidateConditionDeclarations" Id="{d958bc15-5b7c-4490-992f-4681e5d0370d}" FolderPath="Service members\">
-      <Declaration><![CDATA[(* Accepts an absent field or the empty array emitted by v1 condition writers. *)
+      <Declaration><![CDATA[(* Rejects every variables field on a condition, including an empty legacy array. *)
 METHOD INTERNAL ValidateConditionDeclarations
 VAR_INPUT
 	reader : TOF_Core.IConfigurationReader;
@@ -985,47 +949,46 @@ END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[items := reader.FindField(node := node, name := 'variables');
 
-IF reader.IsPresent(node := items)
-	AND_THEN (NOT reader.IsArray(node := items) OR_ELSE reader.GetArraySize(node := items) <> 0)
-THEN
+IF reader.IsPresent(node := items) THEN
 	WorkflowExceptions.ThrowWorkflowConfiguration(
 		sourceNamespaceName := NamespaceName,
 		sourceClassName := ClassName,
 		sourcePOUName := __POUNAME(),
 		sourcePosition := __POSITION(),
-		message := "Condition variables must be empty. Migrate declarations to an Activity or Workflow."
+		message := "Condition variables are not supported. Move declarations to an Activity or Workflow."
 	);
 END_IF]]></ST>
       </Implementation>
     </Method>
     <Method Name="writeDeclaration" Id="{b52e7d93-4c82-4fa6-ad23-82e9b6f14e36}">
       <Declaration><![CDATA[(*
-Writes the declaration type and its complete initial value.
+Writes the declaration type and its initial value.
 
-Uses temporary storage for one element and releases it on success and on writer failure.
+Uses temporary storage for the value and releases it on success and on writer failure.
 *)
 METHOD PRIVATE writeDeclaration
 VAR_INPUT
 	writer : TOF_Core.IConfigurationWriter;
 	scope : IOwnedVariableScope;
 	variableName : STRING;
-	declaration : VARIABLE_DECLARATION;
+	variable : TOF_Core.GENERIC_VALUE;
 END_VAR
 VAR
-	value : __SYSTEM.AnyType;
-	storage : POINTER TO BYTE;
+	systemType : __SYSTEM.TYPE_CLASS;
 	typeName : STRING;
 	valueType : TOF_Core.CONFIGURATION_VALUE_TYPE;
-	fieldName : STRING;
-	i : DINT;
+	value : __SYSTEM.AnyType;
+	storage : POINTER TO BYTE;
 	exceptionCode : __SYSTEM.ExceptionCode;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[typeName := FormatIecTypeName(
-	typeClass := declaration.ElementType,
-	size := declaration.ElementSize
+        <ST><![CDATA[systemType := TOF_Core.SystemTypeClassConvertor.GetSystemTypeClassByGenericTypeClass(genericTypeClass := variable.TypeClass);
+typeName := FormatIecTypeName(
+	typeClass := systemType,
+	size := TO_UDINT(variable.Size)
 );
-valueType := GetConfigurationValueType(typeClass := declaration.ElementType);
+valueType := GetConfigurationValueType(typeClass := systemType);
+
 writer.BeginObject(name := '');
 writer.WriteValue(
 	name := 'name',
@@ -1040,27 +1003,19 @@ writer.WriteValue(
 	size := SIZEOF(typeName)
 );
 
-IF declaration.IsArray THEN
-	writer.BeginArray(name := 'initialValue');
-ELSE
-	fieldName := 'initialValue';
-END_IF
-
-storage := __NEW(BYTE, declaration.ElementSize);
+storage := __NEW(BYTE, TO_UDINT(variable.Size));
 
 IF storage = 0 THEN
 	TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
 END_IF
 
 value.pValue := storage;
-value.diSize := TO_DINT(declaration.ElementSize);
-value.TypeClass := declaration.ElementType;
+value.diSize := TO_DINT(variable.Size);
+value.TypeClass := systemType;
 
 __TRY
-	FOR i := 0 TO declaration.ElementCount - 1 DO
-		scope.CopyInitialElement(name := variableName, index := i, destination := value);
-		writer.WriteValue(name := fieldName, valueType := valueType, data := storage, size := declaration.ElementSize);
-	END_FOR
+	scope.CopyInitialElement(name := variableName, destination := value);
+	writer.WriteValue(name := 'initialValue', valueType := valueType, data := storage, size := TO_UDINT(variable.Size));
 __CATCH(exceptionCode)
 	__DELETE(storage);
 	TOF_Core.ExceptionManager.ReThrowLastException(
@@ -1072,10 +1027,6 @@ __CATCH(exceptionCode)
 __ENDTRY
 
 __DELETE(storage);
-
-IF declaration.IsArray THEN
-	writer.EndArray();
-END_IF
 
 writer.EndObject();]]></ST>
       </Implementation>
@@ -1217,9 +1168,9 @@ writer.EndObject();]]></ST>
 <summary>Writes common configuration fields for one workflow node.</summary>
 <description>
 Call once per open object before writing node-specific fields. Writes <c>type</c> as the qualified name of
-<c>source</c>, <c>name</c> as the wide display name, and <c>variables</c> as the array of owned declarations
-with their initial values. A zero scope writes an empty array, as used for conditions. An activity with an enabled
-execution budget also writes the TIME field <c>executionTimeout</c>.
+<c>source</c> and <c>name</c> as the wide display name. A nonzero scope also writes <c>variables</c> as the array
+of owned declarations with their initial values. A zero scope, as used for conditions, omits this field. An activity
+with an enabled execution budget also writes the TIME field <c>executionTimeout</c>.
 </description>
 <param name="writer">Active configuration writer.</param>
 <param name="source">Object supplying the namespace and class names.</param>
@@ -1237,7 +1188,7 @@ VAR
 	qualifiedName : STRING(255);
 	position : DINT;
 	variableName : STRING;
-	declaration : VARIABLE_DECLARATION;
+	variable : TOF_Core.GENERIC_VALUE;
 	activity : IActivity;
 	executionTimeout : TIME;
 END_VAR]]></Declaration>
@@ -1255,15 +1206,16 @@ writer.WriteValue(
 	data := ADR(displayName),
 	size := SIZEOF(displayName)
 );
-writer.BeginArray(name := 'variables');
 
 IF scope <> 0 THEN
-	WHILE scope.ReadNextVariableDeclaration(position := position, name => variableName, declaration => declaration) DO
-		writeDeclaration(writer := writer, scope := scope, variableName := variableName, declaration := declaration);
-	END_WHILE
-END_IF
+	writer.BeginArray(name := 'variables');
 
-writer.EndArray();
+	WHILE scope.ReadNextVariableDeclaration(position := position, name => variableName, variable => variable) DO
+		writeDeclaration(writer := writer, scope := scope, variableName := variableName, variable := variable);
+	END_WHILE
+
+	writer.EndArray();
+END_IF
 
 IF __QUERYINTERFACE(source, activity) THEN
 	executionTimeout := activity.ExecutionTimeout;

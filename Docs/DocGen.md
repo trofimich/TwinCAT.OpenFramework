@@ -93,8 +93,9 @@ Generation was not run.
 
 ### Cyclic execution in Tasks, Workflow and Automation
 
-- Tasks. In ITask the cycle from Start to Reset is described; in Task — the contract of one OnRunning step, the typed
-  OnStopping result and the two completion reasons; in TaskQueue — separate ownership of the queue and child tasks.
+- Tasks. In ITask the cycle from Start to Reset, StopReason, Succeeded and IErrorProvider are described; in Task —
+  the contract of one OnRunning step, the typed OnStopping result, immediate transition on OnStopping errors/exceptions,
+  and error chaining via RecordChildError; in TaskQueue — separate ownership of the queue and child tasks.
 - Workflow. The transfer of ownership during RegisterChild, the difference between DisposeDynamicChildren and cyclic
   cleanup, the choice of an embedded or external task and the conditions for safe reuse of a resource after
   TryCatchActivity are highlighted. In InvokeTaskActivity the EXTERNAL_CANCEL result during normal execution and during

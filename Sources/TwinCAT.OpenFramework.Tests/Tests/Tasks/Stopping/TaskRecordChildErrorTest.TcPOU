@@ -1,0 +1,169 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="TaskRecordChildErrorTest" Id="{5b6954e6-8e19-4f43-86a9-d77926c1e0ef}" SpecialFunc="None">
+    <Declaration><![CDATA[(*
+SPDX-FileCopyrightText: © 2026 Oleksandr Tiutyk <trofimich@gmail.com>
+SPDX-License-Identifier: MIT
+License: https://opensource.org/license/mit
+*)
+
+(*
+Checks Task.RecordChildError boundaries: Root* from the child, Top* from the caller, forced ERROR severity,
+ignored empty child, fallback for an invalid reference, and preservation of an earlier failure.
+
+Uses new local fixtures on every run and performs no resource work.
+*)
+
+{attribute 'no_explicit_call' := 'do not call this function block directly'}
+FUNCTION_BLOCK TaskRecordChildErrorTest EXTENDS TOF_Testing.SingleCycleTest
+VAR_STAT
+	{attribute 'hide'}
+	_ClassName : STRING := __POUNAME();
+END_VAR]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[]]></ST>
+    </Implementation>
+    <Folder Name="Overriden methods" Id="{075ea8f7-17e1-44e5-b098-f00cadbb934f}" />
+    <Method Name="ExecuteTest" Id="{376efaab-fe96-4694-8a87-69f3b4b5a2a1}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[// Records child, empty, invalid and second child errors in sequence and checks Root*, Top*, and severity.
+METHOD PROTECTED ExecuteTest
+VAR
+	task : RecordChildErrorProbe(name := "RecordChildErrorProbe");
+	secondTask : RecordChildErrorProbe(name := "RecordChildErrorProbeInvalid");
+	firstChild : TOF_Core.ERROR;
+	secondChild : TOF_Core.ERROR;
+	emptyChild : TOF_Core.ERROR;
+	invalidChild : REFERENCE TO TOF_Core.READ_ONLY_ERROR;
+	expectedTop : TOF_Core.ERROR;
+	expectedSecondTop : TOF_Core.ERROR;
+	expectedInvalidTop : TOF_Core.ERROR;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[firstChild.SetSource(sourceNamespaceName := 'ChildNs', sourceClassName := 'ChildClass', sourcePOUName := 'ChildPOU');
+firstChild.SetMessage(message := "First child failure");
+firstChild.SetSeverity(severity := TOF_Core.ERROR_SEVERITY.CRITICAL);
+
+secondChild.SetSource(sourceNamespaceName := 'ChildNs2', sourceClassName := 'ChildClass2', sourcePOUName := 'ChildPOU2');
+secondChild.SetMessage(message := "Second child failure");
+
+expectedTop.SetSource(sourceNamespaceName := task.NamespaceName, sourceClassName := task.ClassName, sourcePOUName := 'CompositeFirst');
+expectedSecondTop.SetSource(sourceNamespaceName := task.NamespaceName, sourceClassName := task.ClassName, sourcePOUName := 'CompositeSecond');
+expectedInvalidTop.SetSource(
+	sourceNamespaceName := secondTask.NamespaceName,
+	sourceClassName := secondTask.ClassName,
+	sourcePOUName := 'CompositeInvalid'
+);
+
+Assert.ThatString(
+	actual := task.ClassName,
+	message := "RecordChildErrorProbe must report its own ClassName"
+).ToBe(expected := 'RecordChildErrorProbe');
+
+// 1. An empty child error is ignored and must not create a Root*.
+task.Record(childError := emptyChild, sourcePOUName := 'CompositeEmpty');
+Assert.ThatBool(actual := task.Error.Empty, message := "An empty child error must leave Error empty").IsTrue();
+Assert.ThatBool(actual := task.HasError, message := "An empty child error must not set HasError").IsFalse();
+
+// 2. A child error copies Root*, replaces Top* with the caller, and forces ERROR severity.
+task.Record(childError := firstChild, sourcePOUName := 'CompositeFirst');
+Assert.ThatBool(actual := task.HasError, message := "A child error must set HasError").IsTrue();
+Assert.ThatWideString(actual := task.Error.RootMessage, message := "Root message must come from the child")
+	.ToBe(expected := "First child failure");
+Assert.ThatBool(
+	actual := task.Error.RootSource = firstChild.RootSource,
+	message := "Root source must come from the child"
+).IsTrue();
+Assert.ThatBool(
+	actual := task.Error.TopSource = expectedTop.TopSource,
+	message := "Top source must be the composite qualified by the caller POU name"
+).IsTrue();
+Assert.ThatBool(
+	actual := task.Error.TopSource <> task.Error.RootSource,
+	message := "Top and Root sources must be distinct"
+).IsTrue();
+Assert.ThatBool(
+	actual := task.Error.Severity = TOF_Core.ERROR_SEVERITY.ERROR,
+	message := "A CRITICAL child error must be recorded as ERROR"
+).IsTrue();
+
+// 3. An empty child after a recorded failure changes nothing.
+task.Record(childError := emptyChild, sourcePOUName := 'CompositeEmpty');
+Assert.ThatWideString(actual := task.Error.RootMessage, message := "Empty child must not rewrite Root message")
+	.ToBe(expected := "First child failure");
+Assert.ThatBool(
+	actual := task.Error.TopSource = expectedTop.TopSource,
+	message := "Empty child must not rewrite Top source"
+).IsTrue();
+
+// 4. A second child error keeps the first Root* and updates Top*.
+task.Record(childError := secondChild, sourcePOUName := 'CompositeSecond');
+Assert.ThatWideString(actual := task.Error.RootMessage, message := "Second child must not replace Root message")
+	.ToBe(expected := "First child failure");
+Assert.ThatBool(
+	actual := task.Error.RootSource = firstChild.RootSource,
+	message := "Second child must not replace Root source"
+).IsTrue();
+Assert.ThatWideString(actual := task.Error.TopMessage, message := "Second child must update Top message")
+	.ToBe(expected := "Second child failure");
+Assert.ThatBool(
+	actual := task.Error.TopSource = expectedSecondTop.TopSource,
+	message := "Second child must update Top source"
+).IsTrue();
+
+// 5. An invalid reference records a fallback ERROR instead of raising or being ignored.
+Assert.ThatBool(actual := __ISVALIDREF(invalidChild), message := "Positive control: reference must be invalid").IsFalse();
+secondTask.Record(childError := invalidChild, sourcePOUName := 'CompositeInvalid');
+Assert.ThatBool(actual := secondTask.HasError, message := "An invalid child reference must record a fallback error").IsTrue();
+Assert.ThatBool(
+	actual := secondTask.Error.Severity = TOF_Core.ERROR_SEVERITY.ERROR,
+	message := "The fallback error must have ERROR severity"
+).IsTrue();
+Assert.ThatBool(
+	actual := secondTask.Error.TopSource = expectedInvalidTop.TopSource,
+	message := "The fallback error TopSource must identify the composite caller"
+).IsTrue();
+Assert.ThatWideString(
+	actual := secondTask.Error.TopMessage,
+	message := "The fallback error must record the named unavailable diagnostic"
+).ToBe(expected := "Task 'RecordChildErrorProbeInvalid' child error is unavailable");
+Assert.ThatBool(
+	actual := secondTask.Error.RootMessage = secondTask.Error.TopMessage,
+	message := "The fallback error must carry the same message in Root and Top"
+).IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="ClassName" Id="{b061e4f9-9373-4640-a77e-00e6dc0c332f}">
+      <Declaration><![CDATA[// Borrows the concrete class name. Callers must not modify it.
+{attribute 'monitoring' := 'call'}
+PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{c4a1e0d2-2f4b-4c7e-9a61-5e3b1f0a7d11}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[ClassName REF= _ClassName;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="NamespaceName" Id="{d1b2c3a4-5e6f-4a7b-8c9d-0e1f2a3b4c5d}">
+      <Declaration><![CDATA[// Borrows the compiler-initialized namespace name. Callers must not modify it.
+{attribute 'monitoring' := 'call'}
+PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{e2c3d4b5-6f7a-4b8c-9d0e-1f2a3b4c5d6e}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[NamespaceName REF= CurrentNamespace.Name;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="SelfSize" Id="{f3d4e5c6-7a8b-4c9d-8e1f-2a3b4c5d6e7f}">
+      <Declaration><![CDATA[// Reports the concrete instance size in bytes.
+{attribute 'monitoring' := 'call'}
+PROPERTY SelfSize : ULINT]]></Declaration>
+      <Get Name="Get" Id="{a4e5f6d7-8b9c-4d0e-9f2a-3b4c5d6e7f80}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[SelfSize := XSIZEOF(THIS^);]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+  </POU>
+</TcPlcObject>

@@ -10,7 +10,7 @@ boundaries between subsystems; detailed contracts live beside the declarations i
   terminal OOM latch + `HasAllocationFailed`), `ExceptionManager` (per-task payload), `TOF_Core.Exceptions`
   (zero-allocation facade), `ERROR` and `ERROR_MESSAGE` (`WSTRING(Parameters.ERROR_MESSAGE_WIDE_CHAR_SIZE)` = 500),
   `System` (per-task readiness/time/cycle count), `LogManager` (task-local
-  `CurrentTaskLogger`/`ExecuteCurrentTaskLogger`), `EventLoggerMessage`,
+  `CurrentTaskLogger`/`ExecuteCurrentTaskLogger` with per-task re-entry protection), `EventLoggerMessage`,
   `IConfigurationSerializable` / `IConfigurationReader` / `IConfigurationWriter` /
   `IConfigurationDeserializationContext`, base `Actions`/`Events` interfaces.
 - **`Comparison` (`TOF_Comparison`) & `Collections` (`TOF_Collections`)**:
@@ -49,16 +49,18 @@ boundaries between subsystems; detailed contracts live beside the declarations i
     `Direct`/`StaticRange`/`DynamicRange` converters. The re-audit of 2026-11-19 recorded `DIO19-01..06`
     ([devices-io-audit-2026-11-19.md](../Audit/Reports/devices-io-audit-2026-11-19.md)).
 - **`Tasks` (`TOF_Tasks`), `Timers` (`TOF_Timers`), `FileSystem` (`TOF_FileSystem`), `Loggers` (`TOF_Loggers`)**:
-  - Cooperative `Task` state machine with `PROCESSING` and `STOPPING` phases. The initial cause is retained when
-    entering stop. `TaskQueue` advances the current child.
+  - Cooperative `Task` state machine with `PROCESSING` and `STOPPING` phases, single immutable `StopReason`,
+    `Succeeded`, and `TOF_Core.IErrorProvider` (`HasError`, `Error`). `TaskQueue` advances the current child and
+    propagates errors via `RecordChildError`.
+    [Decision](Decisions/Tasks.md#2026-12-09-unifying-taskstopreason-into-stopreason-and-implementing-ierrorprovider-on-itask) ·
     [API migration](../Guides/TaskLifecycleMigration.md)
   - `Timers` extends `Task` for time intervals (`Timer`).
   - `FileSystem` executes file and directory tasks asynchronously. `FileContentManager` owns open, draining the
     file queue and close. Before an online change the owner completes these operations
     ([Guides/FileSystemOnlineChange.md](../Guides/FileSystemOnlineChange.md)).
-  - `Loggers` implements `SimpleTextFileLogger` (ring buffer without dynamic memory, independent `AdsLogger` for
-    internal tasks), `EventLogger` (based on `Core.EventLoggerMessage`) and `QueuedLogger` (a safe bridge to a
-    shared backend with a single owner task).
+  - `Loggers` implements `SimpleTextFileLogger` (ring buffer without dynamic memory and self-contained Beckhoff
+    file/directory state machine), `EventLogger` (based on `Core.EventLoggerMessage`) and `QueuedLogger` (a safe
+    bridge to a shared backend with a single owner task).
 - **`JSON` (`TOF_JSON`) & `Workflow` (`TOF_Workflow`)**:
   - `JSON`: `AutomaticJsonSerializer` (`ANY`/`VAR_INFO`) and `JsonConfigurationReader` / `JsonConfigurationWriter`
     (streaming read/write of `IConfigurationSerializable`). Both of them and `EventLoggerMessage` require one owner
@@ -71,11 +73,13 @@ boundaries between subsystems; detailed contracts live beside the declarations i
   - `ILoopActivity` defines the nearest cycle boundary (`While`, `For`) for Break and Continue.
     `IExclusiveCompositeActivity` passes the successful transition from the active child before selecting the next
     one. Parallel forms a transfer boundary.
-  - `IReadAdsVariableActivity` / `IWriteAdsVariableActivity` transfer a single scalar or one-dimensional array of a
-    work variable over ADS by symbol path or index pair. Full payload — up to 4096 bytes, both ends share the same
-    byte representation, and one task remains the owner.
-    [Decision](Decisions/Workflow.md#workflow-ads-variable-activities-2026-12-05) ·
-    [Arrays](Decisions/Workflow.md#workflow-ads-array-activities-2026-12-05)
+  - `IReadAdsVariableActivity` / `IWriteAdsVariableActivity` / `IReadWriteAdsVariableActivity` transfer a fixed-size
+    scalar, `STRING` or `WSTRING` workflow variable (up to 4096 bytes) over ADS by symbol path or index pair. A
+    read-write request sends one variable and receives the reply into another. Fixed-size scalars share the same byte
+    representation on both ends, while `STRING` and `WSTRING` pairs may differ in buffer capacity. One task remains
+    the owner.
+    [Decision](Decisions/Workflow.md#workflow-ads-activity-redesign-2026-12-07) ·
+    [Array removal](Decisions/Workflow.md#workflow-array-removal-2026-12-08)
   - `IActivity.ExecutionTimeout` limits the active execution of each run; the remaining budget is retained across
     Suspend, and expiry follows the regular failure path.
     [Decision](Decisions/Workflow.md#workflow-execution-timeout-2026-12-05)

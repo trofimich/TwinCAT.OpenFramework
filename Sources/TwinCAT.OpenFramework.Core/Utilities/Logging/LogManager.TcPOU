@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="LogManager" Id="{5168e535-223e-4560-9821-bca21a9b8561}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -31,12 +31,14 @@ count cyclic requests accepted for filtering after the initial input guards. Pas
 incremented after the filter and fatal allocation checks, before calling the logger, regardless of its result.
 Message numbers use these post-filter counters and can have gaps in successfully written output. Exception logging
 accepts IReadOnlyException and reads borrowed diagnostics without transferring ownership. Backends may use
-exception references only during the call. A logger or filter invoked by LogManager must not
-call back into that manager, directly or indirectly, while handling the invocation. TryLog methods return
+exception references only during the call. A logger or filter invoked by LogManager must not call back into that manager, directly or indirectly, while handling
+the invocation. When such reentrant invocation occurs within the same cyclic task during filtering, backend
+logging, or ExecuteCurrentTaskLogger, LogManager bypasses the active filter, counters, and CurrentTaskLogger
+assignment and routes all categories directly to that task's built-in AdsLogger. Reentrant calls already inside
+the built-in AdsLogger return FALSE immediately to prevent infinite recursion. TryLog methods return
 FALSE on caught exceptions without logging them again. Counters retain increments already performed, and
 backend side effects are not rolled back. A fatal allocation latch is not cleared; task boundaries must call
-RaiseIfAllocationFailed outside recoverable handlers. Independent diagnostics may use a separate channel that
-does not return to the same logging chain. This restriction does not prohibit internal method calls used to
+RaiseIfAllocationFailed outside recoverable handlers. This restriction does not prohibit internal method calls used to
 expand aggregate exceptions.
 </description>
 *)
@@ -74,6 +76,12 @@ VAR
 	// Borrowed destinations assigned only by their owning cyclic tasks; zero selects standard ADS.
 	{attribute 'hide'}
 	_TaskLoggers : ARRAY [1..System.TASK_COUNT] OF ILogger;
+	// Tracks active filter, logger, and service call depth per cyclic task to detect reentrant logging.
+	{attribute 'hide'}
+	_ActiveCallDepth : ARRAY [1..System.TASK_COUNT] OF UINT;
+	// Guards the per-task built-in AdsLogger against reentrant logging during fallback or direct use.
+	{attribute 'hide'}
+	_InDefaultLogger : ARRAY [1..System.TASK_COUNT] OF BOOL;
 	{attribute 'hide'} 
 	_CounterLock : Tc2_System.FB_IecCriticalSection;
 	{attribute 'hide'}
@@ -82,6 +90,7 @@ END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
     </Implementation>
+    <Folder Name="Service methods" Id="{95870170-c4b1-4bb2-b31c-b799aea0715f}" />
     <Property Name="ClassName" Id="{605c7ee8-fe66-40d6-9aa1-b8b2828392e5}">
       <Declaration><![CDATA[(*!
 <summary>Borrows the compiler-initialized manager name for diagnostics.</summary>
@@ -161,6 +170,8 @@ METHOD ExecuteCurrentTaskLogger
 VAR
 	taskIndex : DINT;
 	selectedLogger : ILogger;
+	depthIncremented : BOOL;
+	inDefaultLogger : BOOL;
 	exceptionCode : __SYSTEM.ExceptionCode;
 	exception : IException;
 END_VAR]]></Declaration>
@@ -172,21 +183,58 @@ IF taskIndex < 1 OR_ELSE taskIndex > System.TASK_COUNT THEN
 END_IF
 
 __TRY
+	IF _ActiveCallDepth[taskIndex] > 0 THEN
+		RETURN;
+	END_IF
+
 	selectedLogger := CurrentTaskLogger;
+
+	_ActiveCallDepth[taskIndex] := _ActiveCallDepth[taskIndex] + 1;
+	depthIncremented := TRUE;
+
+	IF _TaskLoggers[taskIndex] = 0 THEN
+		_InDefaultLogger[taskIndex] := TRUE;
+		inDefaultLogger := TRUE;
+	END_IF
+
 	selectedLogger.Execute();
+
+	IF inDefaultLogger THEN
+		_InDefaultLogger[taskIndex] := FALSE;
+		inDefaultLogger := FALSE;
+	END_IF
+
+	_ActiveCallDepth[taskIndex] := _ActiveCallDepth[taskIndex] - 1;
+	depthIncremented := FALSE;
 __CATCH(exceptionCode)
-	__TRY
-		exception := ExceptionManager.GetLastException(
-			exceptionCode := exceptionCode,
-			catchPointNamespaceName := NamespaceName,
-			catchPointPOUName := __POUNAME(),
-			catchPointPosition := __POSITION()
-		);
-	
-		_DefaultLoggers[taskIndex].TryLogException(exception := exception, severity := ERROR_SEVERITY.ERROR);
-	__CATCH
-		// A secondary diagnostic failure must not escape to the caller.
-	__ENDTRY
+	IF inDefaultLogger THEN
+		_InDefaultLogger[taskIndex] := FALSE;
+		inDefaultLogger := FALSE;
+	END_IF
+
+	IF depthIncremented THEN
+		_ActiveCallDepth[taskIndex] := _ActiveCallDepth[taskIndex] - 1;
+		depthIncremented := FALSE;
+	END_IF
+
+	IF NOT _InDefaultLogger[taskIndex] THEN
+		_InDefaultLogger[taskIndex] := TRUE;
+
+		__TRY
+			exception := ExceptionManager.GetLastException(
+				exceptionCode := exceptionCode,
+				catchPointNamespaceName := NamespaceName,
+				catchPointPOUName := __POUNAME(),
+				catchPointPosition := __POSITION()
+			);
+
+			_DefaultLoggers[taskIndex].TryLogException(exception := exception, severity := ERROR_SEVERITY.ERROR);
+		__CATCH
+			// A secondary diagnostic failure must not escape to the caller.
+		__ENDTRY
+
+		_InDefaultLogger[taskIndex] := FALSE;
+	END_IF
 __ENDTRY]]></ST>
       </Implementation>
     </Method>
@@ -255,41 +303,67 @@ latch remains set for the caller's task boundary.
 *)
 METHOD TryLogError : BOOL
 VAR_INPUT
-	error : REFERENCE TO ERROR;
-	topic1 : WSTRING := "";	
-	topic2 : WSTRING := "";	
-	topic3 : WSTRING := "";	
-	topic4 : WSTRING := "";	
-	topic5 : WSTRING := "";	
+	error : REFERENCE TO READ_ONLY_ERROR;
+	topic1 : WSTRING := "";
+	topic2 : WSTRING := "";
+	topic3 : WSTRING := "";
+	topic4 : WSTRING := "";
+	topic5 : WSTRING := "";
 END_VAR
 VAR
+	taskIndex : DINT;
 	selectedLogger : ILogger;
 	sequentialNumber : ULINT;
 	categoryNumber : ULINT;
-	counterLockHeld : BOOL;
+	passedFilter : BOOL;
+	depthIncremented : BOOL;
+	inDefaultLogger : BOOL;
 
 	category : LOG_CATEGORY;
-	topics : ARRAY [0..4] OF WSTRING; 
+	topics : ARRAY [0..4] OF WSTRING;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[__TRY
-	selectedLogger := CurrentTaskLogger;
+	taskIndex := System.GetCurrentTaskIndex();
 
-	IF selectedLogger = 0 OR_ELSE DynamicMemoryManager.HasAllocationFailed OR_ELSE NOT __ISVALIDREF(error) THEN
+	IF taskIndex < 1
+		OR_ELSE taskIndex > System.TASK_COUNT
+		OR_ELSE DynamicMemoryManager.HasAllocationFailed
+		OR_ELSE NOT __ISVALIDREF(error)
+	THEN
 		RETURN;
 	END_IF
 
+	IF _InDefaultLogger[taskIndex] THEN
+		RETURN;
+	END_IF
+
+	// Reentrant calls during filtering or backend work bypass filters, counters, and CurrentTaskLogger.
+	IF _ActiveCallDepth[taskIndex] > 0 THEN
+		_InDefaultLogger[taskIndex] := TRUE;
+		inDefaultLogger := TRUE;
+
+		TryLogError := _DefaultLoggers[taskIndex].TryLogError(error := error);
+
+		_InDefaultLogger[taskIndex] := FALSE;
+		inDefaultLogger := FALSE;
+
+		IF DynamicMemoryManager.HasAllocationFailed THEN
+			TryLogError := FALSE;
+		END_IF
+
+		RETURN;
+	END_IF
+
+	selectedLogger := CurrentTaskLogger;
 	category := SEL(error.Severity = ERROR_SEVERITY.CRITICAL, LOG_CATEGORY.ERROR, LOG_CATEGORY.CRITICAL_ERROR);
 
-	IF NOT _CounterLock.Enter() THEN
+	IF NOT tryRecordTotalMessage(category := category) THEN
 		RETURN;
 	END_IF
 
-	counterLockHeld := TRUE;
-	TotalMessageCounter := TotalMessageCounter + 1;
-	TotalMessageByCategoryCounters[category] := TotalMessageByCategoryCounters[category] + 1;
-	_CounterLock.Leave();
-	counterLockHeld := FALSE;
+	_ActiveCallDepth[taskIndex] := _ActiveCallDepth[taskIndex] + 1;
+	depthIncremented := TRUE;
 
 	topics[0] := topic1;
 	topics[1] := topic2;
@@ -297,43 +371,51 @@ END_VAR]]></Declaration>
 	topics[3] := topic4;
 	topics[4] := topic5;
 
-	IF _Filter <> 0 AND_THEN NOT _Filter.ShouldLog(category := category, topics := topics) THEN
-		RETURN;
+	passedFilter := _Filter = 0 OR_ELSE _Filter.ShouldLog(category := category, topics := topics);
+
+	IF passedFilter
+		AND_THEN NOT DynamicMemoryManager.HasAllocationFailed
+		AND_THEN tryRecordPassedFilterMessage(
+			category := category,
+			sequentialNumber => sequentialNumber,
+			categoryNumber => categoryNumber
+		)
+	THEN
+		IF _TaskLoggers[taskIndex] = 0 THEN
+			_InDefaultLogger[taskIndex] := TRUE;
+			inDefaultLogger := TRUE;
+		END_IF
+
+		CASE MessageNumberFormat OF
+			LOG_MESSAGE_NUMBER_FORMAT.NONE:
+				TryLogError := selectedLogger.TryLogError(error := error);
+
+			LOG_MESSAGE_NUMBER_FORMAT.SEQUENTIAL:
+				TryLogError := selectedLogger.TryLogError(error := error, messageNumber := sequentialNumber);
+
+			LOG_MESSAGE_NUMBER_FORMAT.SEQUENTIAL_BY_CATEGORY:
+				TryLogError := selectedLogger.TryLogError(error := error, messageNumber := categoryNumber);
+		END_CASE
+
+		IF inDefaultLogger THEN
+			_InDefaultLogger[taskIndex] := FALSE;
+			inDefaultLogger := FALSE;
+		END_IF
 	END_IF
 
-	IF DynamicMemoryManager.HasAllocationFailed THEN
-		RETURN;
-	END_IF
-
-	IF NOT _CounterLock.Enter() THEN
-		RETURN;
-	END_IF
-
-	counterLockHeld := TRUE;
-	PassedFilterMessageCounter := PassedFilterMessageCounter + 1;
-	PassedFilterMessageByCategoryCounters[category] := PassedFilterMessageByCategoryCounters[category] + 1;
-	sequentialNumber := PassedFilterMessageCounter;
-	categoryNumber := PassedFilterMessageByCategoryCounters[category];
-	_CounterLock.Leave();
-	counterLockHeld := FALSE;
-
-	CASE MessageNumberFormat OF
-		LOG_MESSAGE_NUMBER_FORMAT.NONE:
-			TryLogError := selectedLogger.TryLogError(error := error);
-
-		LOG_MESSAGE_NUMBER_FORMAT.SEQUENTIAL:
-			TryLogError := selectedLogger.TryLogError(error := error, messageNumber := sequentialNumber);
-
-		LOG_MESSAGE_NUMBER_FORMAT.SEQUENTIAL_BY_CATEGORY:
-			TryLogError := selectedLogger.TryLogError(error := error, messageNumber := categoryNumber);
-	END_CASE
+	_ActiveCallDepth[taskIndex] := _ActiveCallDepth[taskIndex] - 1;
+	depthIncremented := FALSE;
 
 	IF DynamicMemoryManager.HasAllocationFailed THEN
 		TryLogError := FALSE;
 	END_IF
 __CATCH
-	IF counterLockHeld THEN
-		_CounterLock.Leave();
+	IF inDefaultLogger THEN
+		_InDefaultLogger[taskIndex] := FALSE;
+	END_IF
+
+	IF depthIncremented THEN
+		_ActiveCallDepth[taskIndex] := _ActiveCallDepth[taskIndex] - 1;
 	END_IF
 
 	TryLogError := FALSE;
@@ -371,30 +453,59 @@ METHOD TryLogException : BOOL
 VAR_INPUT
 	exception : IReadOnlyException;
 	severity : ERROR_SEVERITY;
-	topic1 : WSTRING := "";	
-	topic2 : WSTRING := "";	
-	topic3 : WSTRING := "";	
-	topic4 : WSTRING := "";	
+	topic1 : WSTRING := "";
+	topic2 : WSTRING := "";
+	topic3 : WSTRING := "";
+	topic4 : WSTRING := "";
 END_VAR
 VAR
+	taskIndex : DINT;
 	selectedLogger : ILogger;
 	loggedException : IReadOnlyException;
 	systemSnapshot : SystemException;
 	sequentialNumber : ULINT;
 	categoryNumber : ULINT;
-	counterLockHeld : BOOL;
+	passedFilter : BOOL;
+	depthIncremented : BOOL;
+	inDefaultLogger : BOOL;
 
 	category : LOG_CATEGORY;
-	topics : ARRAY [0..4] OF WSTRING; 
+	topics : ARRAY [0..4] OF WSTRING;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[__TRY
-	selectedLogger := CurrentTaskLogger;
+	taskIndex := System.GetCurrentTaskIndex();
 
-	IF selectedLogger = 0 OR_ELSE DynamicMemoryManager.HasAllocationFailed OR_ELSE exception = 0 THEN
+	IF taskIndex < 1
+		OR_ELSE taskIndex > System.TASK_COUNT
+		OR_ELSE DynamicMemoryManager.HasAllocationFailed
+		OR_ELSE exception = 0
+	THEN
 		RETURN;
 	END_IF
 
+	IF _InDefaultLogger[taskIndex] THEN
+		RETURN;
+	END_IF
+
+	// Reentrant calls during filtering or backend work bypass filters, counters, and CurrentTaskLogger.
+	IF _ActiveCallDepth[taskIndex] > 0 THEN
+		_InDefaultLogger[taskIndex] := TRUE;
+		inDefaultLogger := TRUE;
+
+		TryLogException := _DefaultLoggers[taskIndex].TryLogException(exception := exception, severity := severity);
+
+		_InDefaultLogger[taskIndex] := FALSE;
+		inDefaultLogger := FALSE;
+
+		IF DynamicMemoryManager.HasAllocationFailed THEN
+			TryLogException := FALSE;
+		END_IF
+
+		RETURN;
+	END_IF
+
+	selectedLogger := CurrentTaskLogger;
 	loggedException := exception;
 
 	IF _Filter <> 0
@@ -405,72 +516,75 @@ END_VAR]]></Declaration>
 
 	category := SEL(severity = ERROR_SEVERITY.CRITICAL, LOG_CATEGORY.ERROR, LOG_CATEGORY.CRITICAL_ERROR);
 
-	IF NOT _CounterLock.Enter() THEN
+	IF NOT tryRecordTotalMessage(category := category) THEN
 		RETURN;
 	END_IF
 
-	counterLockHeld := TRUE;
-	TotalMessageCounter := TotalMessageCounter + 1;
-	TotalMessageByCategoryCounters[category] := TotalMessageByCategoryCounters[category] + 1;
-	_CounterLock.Leave();
-	counterLockHeld := FALSE;
+	_ActiveCallDepth[taskIndex] := _ActiveCallDepth[taskIndex] + 1;
+	depthIncremented := TRUE;
 
 	topics[0] := TO_WSTRING(loggedException.ClassName);
 
-	IF DynamicMemoryManager.HasAllocationFailed THEN
-		RETURN;
+	IF NOT DynamicMemoryManager.HasAllocationFailed THEN
+		topics[1] := topic1;
+		topics[2] := topic2;
+		topics[3] := topic3;
+		topics[4] := topic4;
+
+		passedFilter := _Filter = 0 OR_ELSE _Filter.ShouldLog(category := category, topics := topics);
+
+		IF passedFilter
+			AND_THEN NOT DynamicMemoryManager.HasAllocationFailed
+			AND_THEN tryRecordPassedFilterMessage(
+				category := category,
+				sequentialNumber => sequentialNumber,
+				categoryNumber => categoryNumber
+			)
+		THEN
+			IF _TaskLoggers[taskIndex] = 0 THEN
+				_InDefaultLogger[taskIndex] := TRUE;
+				inDefaultLogger := TRUE;
+			END_IF
+
+			CASE MessageNumberFormat OF
+				LOG_MESSAGE_NUMBER_FORMAT.NONE:
+					TryLogException := selectedLogger.TryLogException(exception := loggedException, severity := severity);
+
+				LOG_MESSAGE_NUMBER_FORMAT.SEQUENTIAL:
+					TryLogException := selectedLogger.TryLogException(
+						exception := loggedException,
+						severity := severity,
+						messageNumber := sequentialNumber
+					);
+
+				LOG_MESSAGE_NUMBER_FORMAT.SEQUENTIAL_BY_CATEGORY:
+					TryLogException := selectedLogger.TryLogException(
+						exception := loggedException,
+						severity := severity,
+						messageNumber := categoryNumber
+					);
+			END_CASE
+
+			IF inDefaultLogger THEN
+				_InDefaultLogger[taskIndex] := FALSE;
+				inDefaultLogger := FALSE;
+			END_IF
+		END_IF
 	END_IF
 
-	topics[1] := topic1;
-	topics[2] := topic2;
-	topics[3] := topic3;
-	topics[4] := topic4;
-
-	IF _Filter <> 0 AND_THEN NOT _Filter.ShouldLog(category := category, topics := topics) THEN
-		RETURN;
-	END_IF
-
-	IF DynamicMemoryManager.HasAllocationFailed THEN
-		RETURN;
-	END_IF
-
-	IF NOT _CounterLock.Enter() THEN
-		RETURN;
-	END_IF
-
-	counterLockHeld := TRUE;
-	PassedFilterMessageCounter := PassedFilterMessageCounter + 1;
-	PassedFilterMessageByCategoryCounters[category] := PassedFilterMessageByCategoryCounters[category] + 1;
-	sequentialNumber := PassedFilterMessageCounter;
-	categoryNumber := PassedFilterMessageByCategoryCounters[category];
-	_CounterLock.Leave();
-	counterLockHeld := FALSE;
-
-	CASE MessageNumberFormat OF
-		LOG_MESSAGE_NUMBER_FORMAT.NONE:
-			TryLogException := selectedLogger.TryLogException(exception := loggedException, severity := severity);
-
-		LOG_MESSAGE_NUMBER_FORMAT.SEQUENTIAL:
-			TryLogException := selectedLogger.TryLogException(
-				exception := loggedException,
-				severity := severity,
-				messageNumber := sequentialNumber
-			);
-
-		LOG_MESSAGE_NUMBER_FORMAT.SEQUENTIAL_BY_CATEGORY:
-			TryLogException := selectedLogger.TryLogException(
-				exception := loggedException,
-				severity := severity,
-				messageNumber := categoryNumber
-			);
-	END_CASE
+	_ActiveCallDepth[taskIndex] := _ActiveCallDepth[taskIndex] - 1;
+	depthIncremented := FALSE;
 
 	IF DynamicMemoryManager.HasAllocationFailed THEN
 		TryLogException := FALSE;
 	END_IF
 __CATCH
-	IF counterLockHeld THEN
-		_CounterLock.Leave();
+	IF inDefaultLogger THEN
+		_InDefaultLogger[taskIndex] := FALSE;
+	END_IF
+
+	IF depthIncremented THEN
+		_ActiveCallDepth[taskIndex] := _ActiveCallDepth[taskIndex] - 1;
 	END_IF
 
 	TryLogException := FALSE;
@@ -507,37 +621,64 @@ VAR_IN_OUT CONSTANT
 END_VAR
 VAR_INPUT
 	category : LOG_CATEGORY;
-	topic1 : WSTRING := "";	
-	topic2 : WSTRING := "";	
-	topic3 : WSTRING := "";	
-	topic4 : WSTRING := "";	
-	topic5 : WSTRING := "";	
+	topic1 : WSTRING := "";
+	topic2 : WSTRING := "";
+	topic3 : WSTRING := "";
+	topic4 : WSTRING := "";
+	topic5 : WSTRING := "";
 END_VAR
 VAR
+	taskIndex : DINT;
 	selectedLogger : ILogger;
 	sequentialNumber : ULINT;
 	categoryNumber : ULINT;
-	counterLockHeld : BOOL;
+	passedFilter : BOOL;
+	depthIncremented : BOOL;
+	inDefaultLogger : BOOL;
 
-	topics : ARRAY [0..4] OF WSTRING; 
+	topics : ARRAY [0..4] OF WSTRING;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[__TRY
+	taskIndex := System.GetCurrentTaskIndex();
+
+	IF taskIndex < 1
+		OR_ELSE taskIndex > System.TASK_COUNT
+		OR_ELSE DynamicMemoryManager.HasAllocationFailed
+		OR_ELSE message = WideStrings.Empty
+	THEN
+		RETURN;
+	END_IF
+
+	IF _InDefaultLogger[taskIndex] THEN
+		RETURN;
+	END_IF
+
+	// Reentrant calls during filtering or backend work bypass filters, counters, and CurrentTaskLogger.
+	IF _ActiveCallDepth[taskIndex] > 0 THEN
+		_InDefaultLogger[taskIndex] := TRUE;
+		inDefaultLogger := TRUE;
+
+		TryLogMessage := _DefaultLoggers[taskIndex].TryLogMessage(category := category, message := message);
+
+		_InDefaultLogger[taskIndex] := FALSE;
+		inDefaultLogger := FALSE;
+
+		IF DynamicMemoryManager.HasAllocationFailed THEN
+			TryLogMessage := FALSE;
+		END_IF
+
+		RETURN;
+	END_IF
+
 	selectedLogger := CurrentTaskLogger;
 
-	IF selectedLogger = 0 OR_ELSE DynamicMemoryManager.HasAllocationFailed OR_ELSE message = WideStrings.Empty THEN
+	IF NOT tryRecordTotalMessage(category := category) THEN
 		RETURN;
 	END_IF
 
-	IF NOT _CounterLock.Enter() THEN
-		RETURN;
-	END_IF
-
-	counterLockHeld := TRUE;
-	TotalMessageCounter := TotalMessageCounter + 1;
-	TotalMessageByCategoryCounters[category] := TotalMessageByCategoryCounters[category] + 1;
-	_CounterLock.Leave();
-	counterLockHeld := FALSE;
+	_ActiveCallDepth[taskIndex] := _ActiveCallDepth[taskIndex] + 1;
+	depthIncremented := TRUE;
 
 	topics[0] := topic1;
 	topics[1] := topic2;
@@ -545,55 +686,127 @@ END_VAR]]></Declaration>
 	topics[3] := topic4;
 	topics[4] := topic5;
 
-	IF _Filter <> 0 AND_THEN NOT _Filter.ShouldLog(category := category, topics := topics) THEN
-		RETURN;
+	passedFilter := _Filter = 0 OR_ELSE _Filter.ShouldLog(category := category, topics := topics);
+
+	IF passedFilter
+		AND_THEN NOT DynamicMemoryManager.HasAllocationFailed
+		AND_THEN tryRecordPassedFilterMessage(
+			category := category,
+			sequentialNumber => sequentialNumber,
+			categoryNumber => categoryNumber
+		)
+	THEN
+		IF _TaskLoggers[taskIndex] = 0 THEN
+			_InDefaultLogger[taskIndex] := TRUE;
+			inDefaultLogger := TRUE;
+		END_IF
+
+		CASE MessageNumberFormat OF
+			LOG_MESSAGE_NUMBER_FORMAT.NONE:
+				TryLogMessage := selectedLogger.TryLogMessage(category := category, message := message);
+
+			LOG_MESSAGE_NUMBER_FORMAT.SEQUENTIAL:
+				TryLogMessage := selectedLogger.TryLogMessage(
+					category := category,
+					message := message,
+					messageNumber := sequentialNumber
+				);
+
+			LOG_MESSAGE_NUMBER_FORMAT.SEQUENTIAL_BY_CATEGORY:
+				TryLogMessage := selectedLogger.TryLogMessage(
+					category := category,
+					message := message,
+					messageNumber := categoryNumber
+				);
+		END_CASE
+
+		IF inDefaultLogger THEN
+			_InDefaultLogger[taskIndex] := FALSE;
+			inDefaultLogger := FALSE;
+		END_IF
 	END_IF
 
-	IF DynamicMemoryManager.HasAllocationFailed THEN
-		RETURN;
-	END_IF
-
-	IF NOT _CounterLock.Enter() THEN
-		RETURN;
-	END_IF
-
-	counterLockHeld := TRUE;
-	PassedFilterMessageCounter := PassedFilterMessageCounter + 1;
-	PassedFilterMessageByCategoryCounters[category] := PassedFilterMessageByCategoryCounters[category] + 1;
-	sequentialNumber := PassedFilterMessageCounter;
-	categoryNumber := PassedFilterMessageByCategoryCounters[category];
-	_CounterLock.Leave();
-	counterLockHeld := FALSE;
-
-	CASE MessageNumberFormat OF
-		LOG_MESSAGE_NUMBER_FORMAT.NONE:
-			TryLogMessage := selectedLogger.TryLogMessage(category := category, message := message);
-
-		LOG_MESSAGE_NUMBER_FORMAT.SEQUENTIAL:
-			TryLogMessage := selectedLogger.TryLogMessage(
-				category := category,
-				message := message,
-				messageNumber := sequentialNumber
-			);
-
-		LOG_MESSAGE_NUMBER_FORMAT.SEQUENTIAL_BY_CATEGORY:
-			TryLogMessage := selectedLogger.TryLogMessage(
-				category := category,
-				message := message,
-				messageNumber := categoryNumber
-			);
-	END_CASE
+	_ActiveCallDepth[taskIndex] := _ActiveCallDepth[taskIndex] - 1;
+	depthIncremented := FALSE;
 
 	IF DynamicMemoryManager.HasAllocationFailed THEN
 		TryLogMessage := FALSE;
 	END_IF
 __CATCH
-	IF counterLockHeld THEN
-		_CounterLock.Leave();
+	IF inDefaultLogger THEN
+		_InDefaultLogger[taskIndex] := FALSE;
+	END_IF
+
+	IF depthIncremented THEN
+		_ActiveCallDepth[taskIndex] := _ActiveCallDepth[taskIndex] - 1;
 	END_IF
 
 	TryLogMessage := FALSE;
 __ENDTRY]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="tryRecordPassedFilterMessage" Id="{c5b2014b-c3fe-4bda-9b53-c48ee78457f1}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Increments passed-filter counters under the shared lock and snapshots message numbers. *)
+METHOD PRIVATE tryRecordPassedFilterMessage : BOOL
+VAR_INPUT
+	category : LOG_CATEGORY;
+END_VAR
+VAR_OUTPUT
+	sequentialNumber : ULINT;
+	categoryNumber : ULINT;
+END_VAR
+VAR
+	lockHeld : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF NOT _CounterLock.Enter() THEN
+	RETURN;
+END_IF
+
+lockHeld := TRUE;
+
+__TRY
+	PassedFilterMessageCounter := PassedFilterMessageCounter + 1;
+	PassedFilterMessageByCategoryCounters[category] := PassedFilterMessageByCategoryCounters[category] + 1;
+	sequentialNumber := PassedFilterMessageCounter;
+	categoryNumber := PassedFilterMessageByCategoryCounters[category];
+	tryRecordPassedFilterMessage := TRUE;
+__CATCH
+	tryRecordPassedFilterMessage := FALSE;
+__ENDTRY
+
+IF lockHeld THEN
+	_CounterLock.Leave();
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="tryRecordTotalMessage" Id="{4309bbf2-b23d-4ec3-bf97-794092c8c633}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Increments total logging counters under the shared lock. *)
+METHOD PRIVATE tryRecordTotalMessage : BOOL
+VAR_INPUT
+	category : LOG_CATEGORY;
+END_VAR
+VAR
+	lockHeld : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF NOT _CounterLock.Enter() THEN
+	RETURN;
+END_IF
+
+lockHeld := TRUE;
+
+__TRY
+	TotalMessageCounter := TotalMessageCounter + 1;
+	TotalMessageByCategoryCounters[category] := TotalMessageByCategoryCounters[category] + 1;
+	tryRecordTotalMessage := TRUE;
+__CATCH
+	tryRecordTotalMessage := FALSE;
+__ENDTRY
+
+IF lockHeld THEN
+	_CounterLock.Leave();
+END_IF]]></ST>
       </Implementation>
     </Method>
   </POU>

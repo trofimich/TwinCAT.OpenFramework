@@ -10,7 +10,7 @@ License: https://opensource.org/license/mit
 (*
 Encapsulates local PLC variable bindings and owned variable declarations for a workflow scope.
 
-Manages the per-scope dictionary of borrowed PLC references and owned scalar/array declarations with reset images.
+Manages the per-scope dictionary of borrowed PLC references and owned scalar variables with reset images.
 Instances own dynamic dictionary storage, are non-copyable, and must be used within a single task.
 *)
 
@@ -58,514 +58,6 @@ METHOD Clear]]></Declaration>
         <ST><![CDATA[_Variables.Clear();]]></ST>
       </Implementation>
     </Method>
-    <Method Name="CopyInitialElement" Id="{6e3b9f74-8d2a-4c05-9f16-47b9d1a3c5e6}">
-      <Declaration><![CDATA[(*
-Copies one initial element into caller-owned storage.
-
-Reads the reset image even after the live value changes. The writable destination must have the exact
-IEC type and storage size of the element. Invalid names, indices and incompatible destinations raise before copying.
-name — Local declaration name.
-index — Zero-based element index, zero for a scalar.
-destination — Writable live PLC variable of the declared element type and size.
-*)
-METHOD CopyInitialElement
-VAR_INPUT
-	name : STRING;
-	index : DINT;
-	destination : __SYSTEM.AnyType;
-END_VAR
-VAR
-	address : POINTER TO BYTE;
-	declaration : VARIABLE_DECLARATION;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[address := getElementAddress(
-	name := name,
-	index := index,
-	initial := TRUE,
-	declaration => declaration
-);
-
-IF destination.pValue = 0
-	OR_ELSE destination.TypeClass <> declaration.ElementType
-	OR_ELSE destination.diSize <> TO_DINT(declaration.ElementSize)
-THEN
-	WorkflowExceptions.ThrowWorkflowConfiguration(
-		sourceNamespaceName := NamespaceName,
-		sourceClassName := ClassName,
-		sourcePOUName := __POUNAME(),
-		sourcePosition := __POSITION(),
-		message := "Initial value destination type or storage size does not match"
-	);
-END_IF
-
-Tc2_System.MEMCPY(destAddr := destination.pValue, srcAddr := address, n := declaration.ElementSize);]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="CreateLocalArray" Id="{7f4c0a85-9e3b-4d16-8a27-58c0e2b4d6f7}">
-      <Declaration><![CDATA[(*
-Creates a nonempty one-dimensional array of elementary IEC values in this scope.
-name — Unique local binding name.
-initialValues — Typed initial element descriptors from Workflows.GetBorrowedValueDescriptor.
-elementCount — Number of readable contiguous descriptors.
-busy — Whether configuration is currently disallowed.
-*)
-METHOD CreateLocalArray
-VAR_INPUT
-	name : STRING;
-	initialValues : POINTER TO __SYSTEM.AnyType;
-	elementCount : DINT;
-	busy : BOOL;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[declareLocalVariable(
-	busy := busy,
-	name := name,
-	isArray := TRUE,
-	initialValues := initialValues,
-	elementCount := elementCount
-);]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="CreateLocalVariableFromBuffer" Id="{8a5d1b96-0f4c-4e27-9b38-69d1f3c5e7a8}">
-      <Declaration><![CDATA[(*
-Creates a local variable from decoded bytes, with a current value, reset image and original IEC shape.
-
-Pass elementCount = 0 for a scalar variable, or a positive count for an array.
-Validates inputs before allocation. Stored layout contains live payload, reset image and metadata trailer.
-Exceptions release untransferred storage.
-busy — Whether configuration is disallowed.
-name — Unique local name.
-typeName — Elementary IEC type name.
-initialData — Contiguous readable decoded bytes.
-elementCount — 0 for a scalar variable, or positive count for an array.
-*)
-METHOD CreateLocalVariableFromBuffer
-VAR_INPUT
-	busy : BOOL;
-	name : STRING;
-	typeName : STRING;
-	initialData : PVOID;
-	elementCount : DINT;
-END_VAR
-VAR
-	key : TOF_Core.GENERIC_VALUE;
-	value : TOF_Core.GENERIC_VALUE;
-	category : TOF_Core.GENERIC_TYPE_CLASS;
-	supported : BOOL;
-	describedType : __SYSTEM.AnyType;
-	declaration : VARIABLE_DECLARATION;
-	payloadSize : ULINT;
-	allocationSize : ULINT;
-	storage : POINTER TO BYTE;
-	size : UDINT;
-	exceptionCode : __SYSTEM.ExceptionCode;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
-
-IF busy OR_ELSE name = '' OR_ELSE _Variables.GetKeyPosition(key := name) >= 0 THEN
-	WorkflowExceptions.ThrowWorkflowConfiguration(
-		sourceNamespaceName := NamespaceName,
-		sourceClassName := ClassName,
-		sourcePOUName := __POUNAME(),
-		sourcePosition := __POSITION(),
-		message := "Cannot declare a variable in a busy scope or with an empty or duplicate name"
-	);
-END_IF
-
-IF elementCount < 0 OR_ELSE initialData = 0 THEN
-	WorkflowExceptions.ThrowWorkflowConfiguration(
-		sourceNamespaceName := NamespaceName,
-		sourceClassName := ClassName,
-		sourcePOUName := __POUNAME(),
-		sourcePosition := __POSITION(),
-		message := "A declaration requires valid initial data and nonnegative element count"
-	);
-END_IF
-
-describedType := WorkflowConfiguration.ParseIecTypeName(typeName := typeName);
-supported := TOF_Core.GenericTypeClassConvertor.TryGetGenericTypeClassBySystemTypeClass(
-	typeClass := describedType.TypeClass,
-	dataSize := describedType.diSize,
-	genericTypeClass => category
-);
-
-IF NOT supported
-	OR_ELSE category = TOF_Core.GENERIC_TYPE_CLASS.UNSPECIFIED
-	OR_ELSE category = TOF_Core.GENERIC_TYPE_CLASS.USER_DEFINED
-	OR_ELSE category = TOF_Core.GENERIC_TYPE_CLASS.POINTER_TO
-	OR_ELSE describedType.TypeClass = __SYSTEM.TYPE_CLASS.TYPE_ENUM
-	OR_ELSE describedType.TypeClass = __SYSTEM.TYPE_CLASS.TYPE_SUBRANGE
-	OR_ELSE describedType.diSize <= 0
-THEN
-	WorkflowExceptions.ThrowWorkflowConfiguration(
-		sourceNamespaceName := NamespaceName,
-		sourceClassName := ClassName,
-		sourcePOUName := __POUNAME(),
-		sourcePosition := __POSITION(),
-		message := "A declaration requires an elementary IEC element type"
-	);
-END_IF
-
-declaration.ElementType := describedType.TypeClass;
-declaration.ElementSize := TO_UDINT(describedType.diSize);
-
-IF elementCount = 0 THEN
-	declaration.IsArray := FALSE;
-	declaration.ElementCount := 1;
-ELSE
-	declaration.IsArray := TRUE;
-	declaration.ElementCount := elementCount;
-END_IF
-
-payloadSize := TO_ULINT(declaration.ElementSize) * TO_ULINT(declaration.ElementCount);
-// Two payload regions precede an unaligned metadata trailer, always accessed with MEMCPY.
-allocationSize := payloadSize * ULINT#2 + XSIZEOF(declaration);
-
-IF allocationSize > TO_ULINT(TOF_Core.UnsignedInt32.MAX_VALUE) THEN
-	WorkflowExceptions.ThrowWorkflowConfiguration(
-		sourceNamespaceName := NamespaceName,
-		sourceClassName := ClassName,
-		sourcePOUName := __POUNAME(),
-		sourcePosition := __POSITION(),
-		message := "Declared variable exceeds the allocation size limit"
-	);
-END_IF
-
-size := TO_UDINT(payloadSize);
-key := TOF_Core.GenericValueFactory.FromStringValue(value := name);
-
-__TRY
-	storage := __NEW(BYTE, TO_UDINT(allocationSize));
-
-	IF storage = 0 THEN
-		TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
-	END_IF
-
-	// This private entry describes a compound allocation, including its reset image and declaration.
-	value := TOF_Core.GenericValueFactory.FromParts(
-		genericTypeClass := TOF_Core.GENERIC_TYPE_CLASS.USER_DEFINED,
-		address := storage,
-		size := size,
-		memoryManagementBehavior := TOF_Core.GENERIC_MEMORY_MANAGEMENT_BEHAVIOR.STORE_ORIGINAL_REFERENCE_AND_OWNS_MEMORY
-	);
-
-	Tc2_System.MEMCPY(
-		destAddr := storage,
-		srcAddr := initialData,
-		n := size
-	);
-
-	Tc2_System.MEMCPY(destAddr := storage + size, srcAddr := storage, n := size);
-	Tc2_System.MEMCPY(destAddr := storage + size + size, srcAddr := ADR(declaration), n := SIZEOF(declaration));
-	_Variables.SetGeneric(key := key, value := value);
-	key.Reset();
-	value.Reset();
-__CATCH(exceptionCode)
-	value.Release();
-	key.Release();
-
-	TOF_Core.ExceptionManager.ReThrowLastException(
-		exceptionCode := exceptionCode,
-		catchPointNamespaceName := NamespaceName,
-		catchPointPOUName := __POUNAME(),
-		catchPointPosition := __POSITION()
-	);
-__ENDTRY]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="declareLocalVariable" Id="{9b6e2c07-1a5d-4f38-8c49-70e2a4d6f8b9}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(*
-Stores one local declaration with live bytes, reset image and original IEC shape.
-
-Validates every input before allocation. The dictionary accepts one allocation with two equal-sized payloads
-and a metadata trailer. Exceptions release untransferred storage. A scalar uses a one-element input sequence.
-busy — Whether configuration is disallowed.
-name — Unique local name.
-isArray — TRUE distinguishes an array, including one element, from a scalar.
-initialValues — Live contiguous elementary descriptors in source order.
-elementCount — Number of readable contiguous descriptors; positive and fixed at creation.
-*)
-METHOD PRIVATE declareLocalVariable
-VAR_INPUT
-	busy : BOOL;
-	name : STRING;
-	isArray : BOOL;
-	initialValues : POINTER TO __SYSTEM.AnyType;
-	elementCount : DINT;
-END_VAR
-VAR
-	key : TOF_Core.GENERIC_VALUE;
-	value : TOF_Core.GENERIC_VALUE;
-	category : TOF_Core.GENERIC_TYPE_CLASS;
-	supported : BOOL;
-	declaration : VARIABLE_DECLARATION;
-	element : __SYSTEM.AnyType;
-	payloadSize : ULINT;
-	allocationSize : ULINT;
-	storage : POINTER TO BYTE;
-	size : UDINT;
-	i : DINT;
-	exceptionCode : __SYSTEM.ExceptionCode;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
-
-IF busy OR_ELSE name = '' OR_ELSE _Variables.GetKeyPosition(key := name) >= 0 THEN
-	WorkflowExceptions.ThrowWorkflowConfiguration(
-		sourceNamespaceName := NamespaceName,
-		sourceClassName := ClassName,
-		sourcePOUName := __POUNAME(),
-		sourcePosition := __POSITION(),
-		message := "Cannot declare a variable in a busy scope or with an empty or duplicate name"
-	);
-END_IF
-
-IF elementCount <= 0 OR_ELSE initialValues = 0 THEN
-	WorkflowExceptions.ThrowWorkflowConfiguration(
-		sourceNamespaceName := NamespaceName,
-		sourceClassName := ClassName,
-		sourcePOUName := __POUNAME(),
-		sourcePosition := __POSITION(),
-		message := "A declaration requires a nonempty representable element sequence"
-	);
-END_IF
-
-element := initialValues[0];
-supported := TOF_Core.GenericTypeClassConvertor.TryGetGenericTypeClassBySystemTypeClass(
-	typeClass := element.TypeClass,
-	dataSize := element.diSize,
-	genericTypeClass => category
-);
-
-IF NOT supported
-	OR_ELSE category = TOF_Core.GENERIC_TYPE_CLASS.UNSPECIFIED
-	OR_ELSE category = TOF_Core.GENERIC_TYPE_CLASS.USER_DEFINED
-	OR_ELSE category = TOF_Core.GENERIC_TYPE_CLASS.POINTER_TO
-	OR_ELSE element.TypeClass = __SYSTEM.TYPE_CLASS.TYPE_ENUM
-	OR_ELSE element.TypeClass = __SYSTEM.TYPE_CLASS.TYPE_SUBRANGE
-	OR_ELSE element.diSize <= 0
-THEN
-	WorkflowExceptions.ThrowWorkflowConfiguration(
-		sourceNamespaceName := NamespaceName,
-		sourceClassName := ClassName,
-		sourcePOUName := __POUNAME(),
-		sourcePosition := __POSITION(),
-		message := "A declaration requires an elementary IEC element type"
-	);
-END_IF
-
-declaration.ElementType := element.TypeClass;
-declaration.ElementSize := TO_UDINT(element.diSize);
-declaration.ElementCount := elementCount;
-declaration.IsArray := isArray;
-payloadSize := TO_ULINT(declaration.ElementSize) * TO_ULINT(elementCount);
-// Two payload regions precede an unaligned metadata trailer, always accessed with MEMCPY.
-allocationSize := payloadSize * ULINT#2 + XSIZEOF(declaration);
-
-IF allocationSize > TO_ULINT(TOF_Core.UnsignedInt32.MAX_VALUE)
-	OR_ELSE TO_ULINT(elementCount) * XSIZEOF(element) > TO_ULINT(TOF_Core.UnsignedInt32.MAX_VALUE)
-THEN
-	WorkflowExceptions.ThrowWorkflowConfiguration(
-		sourceNamespaceName := NamespaceName,
-		sourceClassName := ClassName,
-		sourcePOUName := __POUNAME(),
-		sourcePosition := __POSITION(),
-		message := "Declared variable exceeds the allocation size limit"
-	);
-END_IF
-
-FOR i := 0 TO declaration.ElementCount - 1 DO
-	element := initialValues[i];
-
-	IF element.pValue = 0
-		OR_ELSE element.TypeClass <> declaration.ElementType
-		OR_ELSE element.diSize <> TO_DINT(declaration.ElementSize)
-	THEN
-		WorkflowExceptions.ThrowWorkflowConfiguration(
-			sourceNamespaceName := NamespaceName,
-			sourceClassName := ClassName,
-			sourcePOUName := __POUNAME(),
-			sourcePosition := __POSITION(),
-			message := "Every initial element must have the same IEC type and storage size"
-		);
-	END_IF
-END_FOR
-
-size := TO_UDINT(payloadSize);
-key := TOF_Core.GenericValueFactory.FromStringValue(value := name);
-
-__TRY
-	storage := __NEW(BYTE, TO_UDINT(allocationSize));
-
-	IF storage = 0 THEN
-		TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
-	END_IF
-
-	// This private entry describes a compound allocation, including its reset image and declaration.
-	value := TOF_Core.GenericValueFactory.FromParts(
-		genericTypeClass := TOF_Core.GENERIC_TYPE_CLASS.USER_DEFINED,
-		address := storage,
-		size := size,
-		memoryManagementBehavior := TOF_Core.GENERIC_MEMORY_MANAGEMENT_BEHAVIOR.STORE_ORIGINAL_REFERENCE_AND_OWNS_MEMORY
-	);
-
-	FOR i := 0 TO declaration.ElementCount - 1 DO
-		Tc2_System.MEMCPY(
-			destAddr := storage + TO_UDINT(i) * declaration.ElementSize,
-			srcAddr := initialValues[i].pValue,
-			n := declaration.ElementSize
-		);
-	END_FOR
-
-	Tc2_System.MEMCPY(destAddr := storage + size, srcAddr := storage, n := size);
-	Tc2_System.MEMCPY(destAddr := storage + size + size, srcAddr := ADR(declaration), n := SIZEOF(declaration));
-	_Variables.SetGeneric(key := key, value := value);
-	key.Reset();
-	value.Reset();
-__CATCH(exceptionCode)
-	value.Release();
-	key.Release();
-
-	TOF_Core.ExceptionManager.ReThrowLastException(
-		exceptionCode := exceptionCode,
-		catchPointNamespaceName := NamespaceName,
-		catchPointPOUName := __POUNAME(),
-		catchPointPosition := __POSITION()
-	);
-__ENDTRY]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="CreateLocalVariable" Id="{0c7f3d18-2b6e-4a49-9d50-81f3b5e7a9c0}">
-      <Declaration><![CDATA[(*
-Creates a writable local scalar and copies its initial value into this scope.
-name — Case-sensitive local name.
-initialValue — Typed initial contents descriptor.
-busy — Whether configuration is currently disallowed.
-*)
-METHOD CreateLocalVariable
-VAR_INPUT
-	name : STRING;
-	initialValue : __SYSTEM.AnyType;
-	busy : BOOL;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[declareLocalVariable(
-	busy := busy,
-	name := name,
-	isArray := FALSE,
-	initialValues := ADR(initialValue),
-	elementCount := 1
-);]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="GetOwnedVariableElement" Id="{1d8a4e29-3c7f-4b50-8e61-92a4c6f8b0d1}">
-      <Declaration><![CDATA[(*
-Borrows one writable element of a local declaration.
-
-Indices start at zero. Scalar declarations accept index zero. Missing declarations, borrowed bindings
-and out-of-range indices raise. The element remains at the same address through reset. Use in the owning task
-only while the declaration exists.
-name — Local declaration name.
-index — Zero-based element index.
-*)
-METHOD GetOwnedVariableElement : TOF_Core.GENERIC_VALUE
-VAR_INPUT
-	name : STRING;
-	index : DINT;
-END_VAR
-VAR
-	address : POINTER TO BYTE;
-	declaration : VARIABLE_DECLARATION;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[address := getElementAddress(
-	name := name,
-	index := index,
-	initial := FALSE,
-	declaration => declaration
-);
-
-GetOwnedVariableElement := TOF_Core.GenericValueFactory.FromParts(
-	genericTypeClass := TOF_Core.GenericTypeClassConvertor.GetGenericTypeClassBySystemTypeClass(
-		typeClass := declaration.ElementType,
-		dataSize := TO_DINT(declaration.ElementSize)
-	),
-	address := address,
-	size := declaration.ElementSize,
-	memoryManagementBehavior := TOF_Core.GENERIC_MEMORY_MANAGEMENT_BEHAVIOR.STORE_ORIGINAL_REFERENCE_AND_NOT_OWNS_MEMORY
-);]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="getElementAddress" Id="{2e9b5f30-4d8a-4c61-9f72-03b5d7a9c1e2}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(*
-Locates a checked element of a local owned declaration.
-
-Returns the live or initial element address. Missing or borrowed bindings and invalid indices raise
-before pointer arithmetic. The owner task keeps the storage live.
-name — Local name.
-index — Zero-based index.
-initial — Selects the reset image.
-declaration — Validated declaration metadata.
-*)
-METHOD PRIVATE getElementAddress : POINTER TO BYTE
-VAR_INPUT
-	name : STRING;
-	index : DINT;
-	initial : BOOL;
-END_VAR
-VAR_OUTPUT
-	declaration : VARIABLE_DECLARATION;
-END_VAR
-VAR
-	position : DINT;
-	entry : REFERENCE TO TOF_Core.GENERIC_KEY_VALUE_PAIR;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[position := _Variables.GetKeyPosition(key := name);
-
-IF position < 0 THEN
-	WorkflowExceptions.ThrowWorkflowConfiguration(
-		sourceNamespaceName := NamespaceName,
-		sourceClassName := ClassName,
-		sourcePOUName := __POUNAME(),
-		sourcePosition := __POSITION(),
-		message := "Unknown local declaration"
-	);
-END_IF
-
-entry REF= _Variables.GetKeyValuePairByIndex(index := position);
-
-IF NOT entry.Value.IsMemoryOwner THEN
-	WorkflowExceptions.ThrowWorkflowConfiguration(
-		sourceNamespaceName := NamespaceName,
-		sourceClassName := ClassName,
-		sourcePOUName := __POUNAME(),
-		sourcePosition := __POSITION(),
-		message := "A borrowed binding has no owned declaration"
-	);
-END_IF
-
-declaration := readDeclaration(value := entry.Value);
-
-IF index < 0 OR_ELSE index >= declaration.ElementCount THEN
-	WorkflowExceptions.ThrowWorkflowConfiguration(
-		sourceNamespaceName := NamespaceName,
-		sourceClassName := ClassName,
-		sourcePOUName := __POUNAME(),
-		sourcePosition := __POSITION(),
-		message := "Declaration element index is out of range"
-	);
-END_IF
-
-getElementAddress := entry.Value.Address + TO_UDINT(index) * declaration.ElementSize;
-
-IF initial THEN
-	getElementAddress := getElementAddress + TO_UDINT(entry.Value.Size);
-END_IF]]></ST>
-      </Implementation>
-    </Method>
     <Property Name="Length" Id="{3f0c6a41-5e9b-4d72-8a83-14c6e8b0d2f3}">
       <Declaration><![CDATA[(* Returns the number of bindings and declarations currently stored in this scope. *)
 {attribute 'monitoring' := 'call'}
@@ -588,86 +80,6 @@ PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
         </Implementation>
       </Get>
     </Property>
-    <Method Name="ReadNextVariableDeclaration" Id="{7d4a0e85-9c3f-4b16-8e27-58a0c2f4b6d7}">
-      <Declaration><![CDATA[(*
-Enumerates owned declarations local to this node.
-
-Start position at zero. TRUE supplies one declaration and advances the position; FALSE marks the end.
-Borrowed PLC bindings are skipped. The scope must stay live and unchanged for the enumeration.
-A negative position raises. Order follows dictionary storage and is not a serialization guarantee.
-position — Next dictionary slot to scan.
-name — Local name on TRUE.
-declaration — IEC element type, storage width, shape and extent on TRUE.
-*)
-METHOD ReadNextVariableDeclaration : BOOL
-VAR_IN_OUT
-	position : DINT;
-END_VAR
-VAR_OUTPUT
-	name : STRING;
-	declaration : VARIABLE_DECLARATION;
-END_VAR
-VAR
-	entry : REFERENCE TO TOF_Core.GENERIC_KEY_VALUE_PAIR;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[IF position < 0 THEN
-	WorkflowExceptions.ThrowWorkflowConfiguration(
-		sourceNamespaceName := NamespaceName,
-		sourceClassName := ClassName,
-		sourcePOUName := __POUNAME(),
-		sourcePosition := __POSITION(),
-		message := "Declaration position must be nonnegative"
-	);
-END_IF
-
-WHILE position < _Variables.Length DO
-	entry REF= _Variables.GetKeyValuePairByIndex(index := position);
-	position := position + 1;
-
-	IF entry.Value.IsMemoryOwner THEN
-		name := entry.Key.AsStringReference();
-		declaration := readDeclaration(value := entry.Value);
-		ReadNextVariableDeclaration := TRUE;
-		RETURN;
-	END_IF
-END_WHILE]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="readDeclaration" Id="{8e5b1f96-0d4a-4c27-9f38-69b1d3a5c7e8}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(*
-Copies declaration metadata from the trailer of a standard owned binding.
-
-The compound storage tag distinguishes this layout from older elementary declarations without metadata.
-Legacy exact-type inspection raises before accessing the trailer. MEMCPY handles any alignment.
-value — Owned dictionary entry for a local variable or array.
-*)
-METHOD PRIVATE readDeclaration : VARIABLE_DECLARATION
-VAR_INPUT
-	value : TOF_Core.GENERIC_VALUE;
-END_VAR
-VAR
-	size : UDINT;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[IF value.TypeClass <> TOF_Core.GENERIC_TYPE_CLASS.USER_DEFINED THEN
-	WorkflowExceptions.ThrowWorkflowConfiguration(
-		sourceNamespaceName := NamespaceName,
-		sourceClassName := ClassName,
-		sourcePOUName := __POUNAME(),
-		sourcePosition := __POSITION(),
-		message := "Rebuild this legacy declaration to inspect its original IEC type"
-	);
-END_IF
-
-size := TO_UDINT(value.Size);
-Tc2_System.MEMCPY(
-	destAddr := ADR(readDeclaration),
-	srcAddr := value.Address + size + size,
-	n := SIZEOF(readDeclaration)
-);]]></ST>
-      </Implementation>
-    </Method>
     <Method Name="BindPlcVariable" Id="{9f6c2a07-1e5b-4d38-8a49-70c2e4b6d8f9}">
       <Declaration><![CDATA[(*
 Binds a named PLC variable reference in this scope.
@@ -683,7 +95,7 @@ name — Unique non-empty variable name.
 plcVariable — PLC variable descriptor to bind (instance field or global variable).
 plcVariableIsObject — TRUE if the variable is an FB instance implementing IObject.
 busy — TRUE if the owning scope or workflow is currently busy.
-ownerKind — Diagnostic owner kind ('activity', 'workflow', or 'condition').
+ownerKind — Diagnostic owner kind ('activity' or 'workflow').
 busyOwnerKind — Diagnostic busy owner kind ('activity' or 'workflow').
 ownerName — Diagnostic display name of the owning element.
 sourceClassName — Diagnostic class name of the caller.
@@ -812,9 +224,431 @@ variableKey.Reset();
 BindPlcVariable := TRUE;]]></ST>
       </Implementation>
     </Method>
+    <Method Name="CopyInitialElement" Id="{6e3b9f74-8d2a-4c05-9f16-47b9d1a3c5e6}">
+      <Declaration><![CDATA[(*
+Copies the initial value of an owned local variable into caller-owned storage.
+
+Reads the reset image even after the live value changes. The writable destination must have the exact
+IEC type and storage size of the variable. Invalid names and incompatible destinations raise before copying.
+name — Local variable name.
+destination — Writable live PLC variable of the declared type and size.
+*)
+METHOD CopyInitialElement
+VAR_INPUT
+	name : STRING;
+	destination : __SYSTEM.AnyType;
+END_VAR
+VAR
+	initialElement : TOF_Core.GENERIC_VALUE;
+	destinationClass : TOF_Core.GENERIC_TYPE_CLASS;
+	destinationIsKnown : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[initialElement := getOwnedElement(name := name, initial := TRUE);
+
+destinationIsKnown := TOF_Core.GenericTypeClassConvertor.TryGetGenericTypeClassBySystemAnyType(
+	systemAnyType := destination,
+	isObject := FALSE,
+	genericTypeClass => destinationClass
+);
+
+IF destination.pValue = 0
+	OR_ELSE NOT destinationIsKnown
+	OR_ELSE destinationClass <> initialElement.TypeClass
+	OR_ELSE destination.diSize <> TO_DINT(initialElement.Size)
+THEN
+	WorkflowExceptions.ThrowWorkflowConfiguration(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "Initial value destination type or storage size does not match"
+	);
+END_IF
+
+Tc2_System.MEMCPY(destAddr := destination.pValue, srcAddr := initialElement.Address, n := TO_UDINT(initialElement.Size));]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="CreateLocalVariable" Id="{0c7f3d18-2b6e-4a49-9d50-81f3b5e7a9c0}">
+      <Declaration><![CDATA[(*
+Creates a writable local scalar and copies its initial value into this scope.
+name — Case-sensitive local name.
+initialValue — Typed initial contents descriptor.
+busy — Whether configuration is currently disallowed.
+*)
+METHOD CreateLocalVariable
+VAR_INPUT
+	name : STRING;
+	initialValue : __SYSTEM.AnyType;
+	busy : BOOL;
+END_VAR
+VAR
+	category : TOF_Core.GENERIC_TYPE_CLASS;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[category := getElementaryCategory(typeClass := initialValue.TypeClass, dataSize := initialValue.diSize);
+
+storeVariable(
+	busy := busy,
+	name := name,
+	category := category,
+	size := TO_UDINT(initialValue.diSize),
+	initialData := initialValue.pValue
+);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="CreateLocalVariableFromBuffer" Id="{8a5d1b96-0f4c-4e27-9b38-69d1f3c5e7a8}">
+      <Declaration><![CDATA[(*
+Creates a local scalar from decoded bytes, with a current value and a reset image.
+Validates inputs before allocation. Exceptions release untransferred storage.
+busy — Whether configuration is disallowed.
+name — Unique local name.
+typeName — Elementary IEC type name.
+initialData — Contiguous readable decoded bytes of the declared size.
+*)
+METHOD CreateLocalVariableFromBuffer
+VAR_INPUT
+	busy : BOOL;
+	name : STRING;
+	typeName : STRING;
+	initialData : PVOID;
+END_VAR
+VAR
+	describedType : __SYSTEM.AnyType;
+	category : TOF_Core.GENERIC_TYPE_CLASS;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[describedType := WorkflowConfiguration.ParseIecTypeName(typeName := typeName);
+category := getElementaryCategory(typeClass := describedType.TypeClass, dataSize := describedType.diSize);
+
+storeVariable(
+	busy := busy,
+	name := name,
+	category := category,
+	size := TO_UDINT(describedType.diSize),
+	initialData := initialData
+);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="GetOwnedVariableElement" Id="{1d8a4e29-3c7f-4b50-8e61-92a4c6f8b0d1}">
+      <Declaration><![CDATA[(*
+Borrows the writable current value of a local owned variable.
+
+Missing declarations and borrowed bindings raise. The element remains at the same address through reset. Use in the
+owning task only while the variable exists.
+name — Local variable name.
+*)
+METHOD GetOwnedVariableElement : TOF_Core.GENERIC_VALUE
+VAR_INPUT
+	name : STRING;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[GetOwnedVariableElement := getOwnedElement(name := name, initial := FALSE);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="getElementaryCategory" Id="{c3e8f1a4-5b7d-4e29-9a61-8d2f0b4c7e15}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Maps an elementary IEC type to its generic category. Enumerations, subranges, non-positive sizes and types
+without an elementary category raise.
+typeClass — System type class of the declared type.
+dataSize — Declared storage size in bytes.
+*)
+METHOD PRIVATE getElementaryCategory : TOF_Core.GENERIC_TYPE_CLASS
+VAR_INPUT
+	typeClass : __SYSTEM.TYPE_CLASS;
+	dataSize : DINT;
+END_VAR
+VAR
+	category : TOF_Core.GENERIC_TYPE_CLASS;
+	supported : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF typeClass = __SYSTEM.TYPE_CLASS.TYPE_ENUM
+	OR_ELSE typeClass = __SYSTEM.TYPE_CLASS.TYPE_SUBRANGE
+	OR_ELSE dataSize <= 0
+THEN
+	WorkflowExceptions.ThrowWorkflowConfiguration(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "A declaration requires an elementary IEC element type"
+	);
+END_IF
+
+supported := TOF_Core.GenericTypeClassConvertor.TryGetGenericTypeClassBySystemTypeClass(
+	typeClass := typeClass,
+	dataSize := dataSize,
+	genericTypeClass => category
+);
+
+IF NOT supported
+	OR_ELSE category = TOF_Core.GENERIC_TYPE_CLASS.UNSPECIFIED
+	OR_ELSE category = TOF_Core.GENERIC_TYPE_CLASS.USER_DEFINED
+	OR_ELSE category = TOF_Core.GENERIC_TYPE_CLASS.POINTER_TO
+THEN
+	WorkflowExceptions.ThrowWorkflowConfiguration(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "A declaration requires an elementary IEC element type"
+	);
+END_IF
+
+getElementaryCategory := category;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="getOwnedElement" Id="{2e9b5f30-4d8a-4c61-9f72-03b5d7a9c1e2}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Borrows the live or reset-image storage of an owned local variable without ownership.
+Missing or borrowed bindings raise before pointer arithmetic. The owner task keeps the storage live.
+name — Local name.
+initial — TRUE selects the reset image.
+*)
+METHOD PRIVATE getOwnedElement : TOF_Core.GENERIC_VALUE
+VAR_INPUT
+	name : STRING;
+	initial : BOOL;
+END_VAR
+VAR
+	position : DINT;
+	address : POINTER TO BYTE;
+	entry : REFERENCE TO TOF_Core.GENERIC_KEY_VALUE_PAIR;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[position := _Variables.GetKeyPosition(key := name);
+
+IF position < 0 THEN
+	WorkflowExceptions.ThrowWorkflowConfiguration(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "Unknown local declaration"
+	);
+END_IF
+
+entry REF= _Variables.GetKeyValuePairByIndex(index := position);
+
+IF NOT entry.Value.IsMemoryOwner THEN
+	WorkflowExceptions.ThrowWorkflowConfiguration(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "A borrowed binding has no owned declaration"
+	);
+END_IF
+
+address := entry.Value.Address;
+
+IF initial THEN
+	address := address + TO_UDINT(entry.Value.Size);
+END_IF
+
+getOwnedElement := TOF_Core.GenericValueFactory.FromParts(
+	genericTypeClass := entry.Value.TypeClass,
+	address := address,
+	size := entry.Value.Size,
+	memoryManagementBehavior := TOF_Core.GENERIC_MEMORY_MANAGEMENT_BEHAVIOR.STORE_ORIGINAL_REFERENCE_AND_NOT_OWNS_MEMORY
+);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="ReadNextVariableDeclaration" Id="{7d4a0e85-9c3f-4b16-8e27-58a0c2f4b6d7}">
+      <Declaration><![CDATA[(*
+Enumerates owned variables local to this node.
+
+Start position at zero. TRUE supplies one variable and advances the position; FALSE marks the end.
+Borrowed PLC bindings are skipped. The scope must stay live and unchanged for the enumeration.
+A negative position raises. Order follows dictionary storage and is not a serialization guarantee.
+position — Next dictionary slot to scan.
+name — Local name on TRUE.
+variable — Borrowed live descriptor with the stored category and size on TRUE.
+*)
+METHOD ReadNextVariableDeclaration : BOOL
+VAR_IN_OUT
+	position : DINT;
+END_VAR
+VAR_OUTPUT
+	name : STRING;
+	variable : TOF_Core.GENERIC_VALUE;
+END_VAR
+VAR
+	entry : REFERENCE TO TOF_Core.GENERIC_KEY_VALUE_PAIR;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF position < 0 THEN
+	WorkflowExceptions.ThrowWorkflowConfiguration(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "Declaration position must be nonnegative"
+	);
+END_IF
+
+WHILE position < _Variables.Length DO
+	entry REF= _Variables.GetKeyValuePairByIndex(index := position);
+	position := position + 1;
+
+	IF entry.Value.IsMemoryOwner THEN
+		name := entry.Key.AsStringReference();
+		variable := TOF_Core.GenericValueFactory.FromParts(
+			genericTypeClass := entry.Value.TypeClass,
+			address := entry.Value.Address,
+			size := entry.Value.Size,
+			memoryManagementBehavior := TOF_Core.GENERIC_MEMORY_MANAGEMENT_BEHAVIOR.STORE_ORIGINAL_REFERENCE_AND_NOT_OWNS_MEMORY
+		);
+		ReadNextVariableDeclaration := TRUE;
+		RETURN;
+	END_IF
+END_WHILE]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="storeVariable" Id="{9b6e2c07-1a5d-4f38-8c49-70e2a4d6f8b9}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Stores one local scalar with its live bytes and its reset image.
+
+Validates every input before allocation. The dictionary entry owns one allocation: the live payload followed by
+the reset image. Exceptions release untransferred storage.
+busy — Whether configuration is disallowed.
+name — Unique local name.
+category — Generic category of the stored element.
+size — Storage size of the element in bytes; must be positive.
+initialData — Readable bytes of the declared size.
+*)
+METHOD PRIVATE storeVariable
+VAR_INPUT
+	busy : BOOL;
+	name : STRING;
+	category : TOF_Core.GENERIC_TYPE_CLASS;
+	size : UDINT;
+	initialData : PVOID;
+END_VAR
+VAR
+	key : TOF_Core.GENERIC_VALUE;
+	value : TOF_Core.GENERIC_VALUE;
+	allocationSize : ULINT;
+	storage : POINTER TO BYTE;
+	exceptionCode : __SYSTEM.ExceptionCode;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
+IF busy OR_ELSE name = '' OR_ELSE _Variables.GetKeyPosition(key := name) >= 0 THEN
+	WorkflowExceptions.ThrowWorkflowConfiguration(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "Cannot declare a variable in a busy scope or with an empty or duplicate name"
+	);
+END_IF
+
+IF size = 0 OR_ELSE initialData = 0 THEN
+	WorkflowExceptions.ThrowWorkflowConfiguration(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "A declaration requires valid initial data and a nonzero size"
+	);
+END_IF
+
+allocationSize := TO_ULINT(size) * ULINT#2;
+
+IF allocationSize > TO_ULINT(TOF_Core.UnsignedInt32.MAX_VALUE) THEN
+	WorkflowExceptions.ThrowWorkflowConfiguration(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "Declared variable exceeds the allocation size limit"
+	);
+END_IF
+
+key := TOF_Core.GenericValueFactory.FromStringValue(value := name);
+
+__TRY
+	storage := __NEW(BYTE, TO_UDINT(allocationSize));
+
+	IF storage = 0 THEN
+		TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
+	END_IF
+
+	value := TOF_Core.GenericValueFactory.FromParts(
+		genericTypeClass := category,
+		address := storage,
+		size := size,
+		memoryManagementBehavior := TOF_Core.GENERIC_MEMORY_MANAGEMENT_BEHAVIOR.STORE_ORIGINAL_REFERENCE_AND_OWNS_MEMORY
+	);
+
+	Tc2_System.MEMCPY(destAddr := storage, srcAddr := initialData, n := size);
+	Tc2_System.MEMCPY(destAddr := storage + size, srcAddr := storage, n := size);
+	_Variables.SetGeneric(key := key, value := value);
+	key.Reset();
+	value.Reset();
+__CATCH(exceptionCode)
+	value.Release();
+	key.Release();
+
+	TOF_Core.ExceptionManager.ReThrowLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+__ENDTRY]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="TryGetLocalVariable" Id="{2c9f5d30-4b8e-4a61-9d72-03f5b7e9a1c2}">
+      <Declaration><![CDATA[(*
+Looks up a local binding and exposes only borrowed storage on success.
+
+Discards ownership in the returned descriptor so callers can never release declared storage. Returns FALSE
+and resets the output descriptor on absence, exception or terminal allocation failure. Use the output only on TRUE.
+
+name — Case-sensitive local binding name.
+variable — Borrowed current storage.
+*)
+METHOD TryGetLocalVariable : BOOL
+VAR_INPUT
+	name : STRING;
+END_VAR
+VAR_OUTPUT
+	variable : TOF_Core.GENERIC_VALUE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
+	RETURN;
+END_IF
+
+__TRY
+	TryGetLocalVariable := _Variables.TryGetValueByKey(key := name, value => variable);
+
+	IF TryGetLocalVariable AND_THEN variable.IsMemoryOwner THEN
+		variable := TOF_Core.GenericValueFactory.FromParts(
+			genericTypeClass := variable.TypeClass,
+			address := variable.Address,
+			size := variable.Size,
+			memoryManagementBehavior := TOF_Core.GENERIC_MEMORY_MANAGEMENT_BEHAVIOR.STORE_ORIGINAL_REFERENCE_AND_NOT_OWNS_MEMORY
+		);
+	END_IF
+__CATCH
+	variable.Reset();
+	TryGetLocalVariable := FALSE;
+__ENDTRY
+
+IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
+	variable.Reset();
+	TryGetLocalVariable := FALSE;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
     <Method Name="Restore" Id="{0a7d3b18-2f6c-4e49-9b50-81d3f5c7e9a0}">
       <Declaration><![CDATA[(*
-Restores complete scalar and array payloads in place from their reset images.
+Restores complete scalar payloads in place from their reset images.
 
 Performs no allocation or callbacks on values and preserves their addresses.
 *)
@@ -850,67 +684,6 @@ END_VAR]]></Declaration>
         <ST><![CDATA[WHILE _Variables.Length > initialLength DO
 	_Variables.RemoveAt(index := _Variables.Length - 1);
 END_WHILE]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="TryGetLocalVariable" Id="{2c9f5d30-4b8e-4a61-9d72-03f5b7e9a1c2}">
-      <Declaration><![CDATA[(*
-Looks up a local binding and exposes only borrowed storage on success.
-
-Discards ownership in the returned descriptor so callers can never release declared storage. Returns FALSE
-and resets the output descriptor on absence, exception or terminal allocation failure. Use the output only on TRUE.
-
-name — Case-sensitive local binding name.
-variable — Borrowed current storage.
-*)
-METHOD TryGetLocalVariable : BOOL
-VAR_INPUT
-	name : STRING;
-END_VAR
-VAR_OUTPUT
-	variable : TOF_Core.GENERIC_VALUE;
-END_VAR
-VAR
-	declaration : VARIABLE_DECLARATION;
-	category : TOF_Core.GENERIC_TYPE_CLASS;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-	RETURN;
-END_IF
-
-__TRY
-	TryGetLocalVariable := _Variables.TryGetValueByKey(key := name, value => variable);
-
-	IF TryGetLocalVariable AND_THEN variable.IsMemoryOwner THEN
-		category := variable.TypeClass;
-
-		IF category = TOF_Core.GENERIC_TYPE_CLASS.USER_DEFINED THEN
-			declaration := readDeclaration(value := variable);
-
-			IF NOT declaration.IsArray THEN
-				category := TOF_Core.GenericTypeClassConvertor.GetGenericTypeClassBySystemTypeClass(
-					typeClass := declaration.ElementType,
-					dataSize := TO_DINT(declaration.ElementSize)
-				);
-			END_IF
-		END_IF
-
-		variable := TOF_Core.GenericValueFactory.FromParts(
-			genericTypeClass := category,
-			address := variable.Address,
-			size := variable.Size,
-			memoryManagementBehavior := TOF_Core.GENERIC_MEMORY_MANAGEMENT_BEHAVIOR.STORE_ORIGINAL_REFERENCE_AND_NOT_OWNS_MEMORY
-		);
-	END_IF
-__CATCH
-	variable.Reset();
-	TryGetLocalVariable := FALSE;
-__ENDTRY
-
-IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-	variable.Reset();
-	TryGetLocalVariable := FALSE;
-END_IF]]></ST>
       </Implementation>
     </Method>
     <Method Name="TryRebindPlcVariable" Id="{47409e21-28b4-448d-b158-759b7a3a6b8a}">
@@ -979,44 +752,6 @@ FOR i := 0 TO _Variables.Length - 1 DO
 		RETURN;
 	END_IF
 END_FOR]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="TryGetOwnedArrayDeclaration" Id="{a0af921b-af38-4ca0-ba0e-571af38750d9}">
-      <Declaration><![CDATA[(* Looks up metadata for the exact borrowed payload of a standard owned array. *)
-METHOD TryGetOwnedArrayDeclaration : BOOL
-VAR_INPUT
-	name : STRING;
-	address : POINTER TO BYTE;
-	byteSize : ULINT;
-END_VAR
-VAR_OUTPUT
-	declaration : VARIABLE_DECLARATION;
-END_VAR
-VAR
-	entry : TOF_Core.GENERIC_VALUE;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-	RETURN;
-END_IF
-
-__TRY
-	IF _Variables.TryGetValueByKey(key := name, value => entry)
-		AND_THEN entry.IsMemoryOwner
-		AND_THEN entry.TypeClass = TOF_Core.GENERIC_TYPE_CLASS.USER_DEFINED
-		AND_THEN entry.Address = address
-		AND_THEN entry.Size = byteSize
-	THEN
-		declaration := readDeclaration(value := entry);
-		TryGetOwnedArrayDeclaration := declaration.IsArray;
-	END_IF
-__CATCH
-	TryGetOwnedArrayDeclaration := FALSE;
-__ENDTRY
-
-IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-	TryGetOwnedArrayDeclaration := FALSE;
-END_IF]]></ST>
       </Implementation>
     </Method>
   </POU>

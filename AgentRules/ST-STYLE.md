@@ -77,3 +77,7 @@
 - `INamed.Name` display names use `WSTRING` (80 chars) across the API, including constructor name inputs, backing
   storage, and per-test reporter name parameters (longer inputs truncate per IEC rules). Composed paths and diagnostic
   messages keep their separately documented capacities.
+- Use the project terms in names, comments and DocGen of ADS and workflow code: `workflow variable` for a named local
+  variable of a workflow (not `operand`), `expected type` for the element type, byte size and array length that an ADS request
+  must match (not `shape`), `symbol info` for the index group and offset read from a symbol (not `lookup`), and `request`
+  for one ADS command (not `transfer`). `Get` returns the value and raises when the variable is missing or unsupported.

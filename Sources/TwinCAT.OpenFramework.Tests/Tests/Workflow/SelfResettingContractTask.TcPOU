@@ -1,0 +1,317 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="SelfResettingContractTask" Id="{e2258948-27f7-4255-8d4c-29c1b952c5ef}" SpecialFunc="None">
+    <Declaration><![CDATA[(*
+SPDX-FileCopyrightText: © 2026 Oleksandr Tiutyk <trofimich@gmail.com>
+SPDX-License-Identifier: MIT
+License: https://opensource.org/license/mit
+*)
+
+(*
+Test-only ITask implementation that can transition back to READY during Execute.
+
+Used by InvokeTaskActivity lost-result tests without relying on Task.OnAfterStop. Non-relocatable:
+TaskState, TaskRunningSubstate and TaskStopReason rebinding is internal to TOF_Tasks.
+*)
+
+{attribute 'no_explicit_call' := 'do not call this function block directly'}
+{attribute 'no_assign'}
+FUNCTION_BLOCK SelfResettingContractTask EXTENDS TOF_Core.Object IMPLEMENTS TOF_Tasks.ITask
+VAR_INPUT
+	processingResult : TOF_Tasks.TASK_PROCESSING_STATE;
+	requiredStopCalls : DINT := 1;
+	resetAfterStop : BOOL;
+END_VAR
+VAR_OUTPUT
+	processingCount : DINT;
+	stopCount : DINT;
+	startCount : DINT;
+	cancelCount : DINT;
+	resetCount : DINT;
+END_VAR
+VAR_STAT
+	{attribute 'hide'}
+	_ClassName : STRING := __POUNAME();
+END_VAR
+VAR
+	{attribute 'hide'}
+	_Name : WSTRING;
+	{attribute 'hide'}
+	_State : TOF_Tasks.TASK_STATE;
+	{attribute 'hide'}
+	_StateChanged : BOOL;
+	{attribute 'hide'}
+	_Substate : TOF_Tasks.TASK_RUNNING_SUBSTATE := TOF_Tasks.TASK_RUNNING_SUBSTATE.PROCESSING;
+	{attribute 'hide'}
+	_StopReason : TOF_Tasks.TASK_STOP_REASON;
+	{attribute 'hide'}
+	_StopReasonMessage : TOF_Core.ERROR_MESSAGE;
+	{attribute 'hide'}
+	_Error : TOF_Core.ERROR;
+	{attribute 'hide'}
+	_StateView : TOF_Tasks.TaskState(_State, _StateChanged);
+	{attribute 'hide'}
+	_SubstateView : TOF_Tasks.TaskRunningSubstate(_Substate);
+	{attribute 'hide'}
+	_StopReasonView : TOF_Tasks.TaskStopReason(_StopReason, _StopReasonMessage);
+END_VAR]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[]]></ST>
+    </Implementation>
+    <Method Name="Cancel" Id="{6910f85d-2d23-4d6b-a7db-5b1a07407739}">
+      <Declaration><![CDATA[(* Transitions an active PROCESSING task to STOPPING with EXTERNAL_CANCEL. *)
+METHOD Cancel : BOOL
+VAR_OUTPUT
+	refuseReason : TOF_Core.ERROR_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _State <> TOF_Tasks.TASK_STATE.RUNNING OR_ELSE _Substate <> TOF_Tasks.TASK_RUNNING_SUBSTATE.PROCESSING THEN
+	refuseReason := "Fixture cannot accept cancellation in the current state";
+	RETURN;
+END_IF
+
+cancelCount := cancelCount + 1;
+_Substate := TOF_Tasks.TASK_RUNNING_SUBSTATE.STOPPING;
+_StopReason := TOF_Tasks.TASK_STOP_REASON.EXTERNAL_CANCEL;
+_StopReasonMessage := "Cancelled by external logic";
+Cancel := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="ClassName" Id="{c86cd3f0-8064-4b49-8e12-33aeb2e95c57}">
+      <Declaration><![CDATA[(* Returns the initialized static name of this concrete fixture. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{91d2aba1-188a-4f5e-945a-4409b1fcb1bb}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[ClassName REF= _ClassName;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="Error" Id="{2ca7473c-bb9e-4593-b72f-e5a717b6588b}">
+      <Declaration><![CDATA[(* Borrows the recorded diagnostic error. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY Error : REFERENCE TO TOF_Core.READ_ONLY_ERROR]]></Declaration>
+      <Get Name="Get" Id="{ad0a6db0-f19e-413e-a410-5ba62d5060a1}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[Error REF= _Error;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="Execute" Id="{012a7398-1765-4939-aa69-53533efd16fb}">
+      <Declaration><![CDATA[(* Advances processing and stopping, optionally self-resetting after stopping completes. *)
+METHOD Execute]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_StateChanged := FALSE;
+
+IF _State <> TOF_Tasks.TASK_STATE.RUNNING THEN
+	RETURN;
+END_IF
+
+IF _Substate = TOF_Tasks.TASK_RUNNING_SUBSTATE.PROCESSING THEN
+	processingCount := processingCount + 1;
+
+	IF processingResult = TOF_Tasks.TASK_PROCESSING_STATE.BUSY THEN
+		RETURN;
+	END_IF
+
+	CASE processingResult OF
+		TOF_Tasks.TASK_PROCESSING_STATE.DONE:
+			_StopReason := TOF_Tasks.TASK_STOP_REASON.WORK_DONE;
+			_StopReasonMessage := "Work done";
+
+		TOF_Tasks.TASK_PROCESSING_STATE.ABORTED:
+			_StopReason := TOF_Tasks.TASK_STOP_REASON.INTERNAL_ABORT;
+			_StopReasonMessage := "Controlled task internal abort";
+
+		TOF_Tasks.TASK_PROCESSING_STATE.ERROR:
+			_StopReason := TOF_Tasks.TASK_STOP_REASON.FAILURE;
+			_StopReasonMessage := "Controlled task processing failure";
+			_Error.SetSeverity(severity := TOF_Core.ERROR_SEVERITY.ERROR);
+			_Error.SetSource(
+				sourceNamespaceName := NamespaceName,
+				sourceClassName := ClassName,
+				sourcePOUName := __POUNAME()
+			);
+			_Error.SetMessage(message := _StopReasonMessage);
+	END_CASE
+
+	_Substate := TOF_Tasks.TASK_RUNNING_SUBSTATE.STOPPING;
+END_IF
+
+stopCount := stopCount + 1;
+
+IF stopCount < requiredStopCalls THEN
+	RETURN;
+END_IF
+
+_State := TOF_Tasks.TASK_STATE.STOPPED;
+_StateChanged := TRUE;
+
+IF resetAfterStop THEN
+	Reset();
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="HasError" Id="{e9cd1961-4471-4938-8b8a-a43a3f4fd2a9}">
+      <Declaration><![CDATA[(* Indicates whether the fixture has an active error diagnostic. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY HasError : BOOL]]></Declaration>
+      <Get Name="Get" Id="{99bd9ae4-4342-4955-bc4f-f7d35395da21}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[HasError := _Error.HasError;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="FB_init" Id="{2d02ef60-f3a4-478a-86ee-edda3b620474}">
+      <Declaration><![CDATA[(* Stores the diagnostic name during initial instantiation. *)
+METHOD FB_init : BOOL
+VAR_INPUT
+	bInitRetains : BOOL; // TRUE: the retain variables are initialized (reset warm / reset cold)
+	bInCopyCode : BOOL; // TRUE: the instance will be copied to the copy code afterward (online change)
+	name : WSTRING;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF NOT bInCopyCode THEN
+	IF name <> TOF_Core.WideStrings.Empty THEN
+		_Name := name;
+	ELSE
+		_Name := GetDefaultName();
+	END_IF
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="Name" Id="{698c26d3-e643-4bf3-b480-3493ac956d90}">
+      <Declaration><![CDATA[(* Borrows the fixture display name. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY Name : REFERENCE TO WSTRING]]></Declaration>
+      <Get Name="Get" Id="{cd8d6952-7e03-4e1c-8069-5f52a32d5282}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[Name REF= _Name;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="NamespaceName" Id="{1039906f-2ec4-465f-b308-b1e6bd5a0494}">
+      <Declaration><![CDATA[(* Borrows the test project namespace without changing it. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{89d9fd98-b1fc-404c-aeaf-08286071c532}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[NamespaceName REF= CurrentNamespace.Name;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="Reset" Id="{6275373d-bcd7-478f-bd98-1247de49506e}">
+      <Declaration><![CDATA[(* Returns a stopped task to READY and clears per-run counters. *)
+METHOD Reset : BOOL
+VAR_OUTPUT
+	refuseReason : TOF_Core.ERROR_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _State = TOF_Tasks.TASK_STATE.READY THEN
+	Reset := TRUE;
+	RETURN;
+END_IF
+
+IF _State <> TOF_Tasks.TASK_STATE.STOPPED THEN
+	refuseReason := "Fixture is still RUNNING";
+	RETURN;
+END_IF
+
+resetCount := resetCount + 1;
+processingCount := 0;
+stopCount := 0;
+_State := TOF_Tasks.TASK_STATE.READY;
+_Substate := TOF_Tasks.TASK_RUNNING_SUBSTATE.PROCESSING;
+_StateChanged := TRUE;
+_StopReason := TOF_Tasks.TASK_STOP_REASON.WORK_DONE;
+_StopReasonMessage := "";
+_Error.Clear();
+Reset := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="RunningSubstate" Id="{7a159e66-84ea-46fa-83ed-e0f0d16fd47a}">
+      <Declaration><![CDATA[(* Borrows the running substate view. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY RunningSubstate : REFERENCE TO TOF_Tasks.TaskRunningSubstate]]></Declaration>
+      <Get Name="Get" Id="{a36f3df2-7362-4076-a0ea-8b8061af600d}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[RunningSubstate REF= _SubstateView;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="SelfSize" Id="{a80da85a-54d0-4059-8518-caee3be091ba}">
+      <Declaration><![CDATA[(* Reports the size of this concrete fixture in bytes. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY SelfSize : ULINT]]></Declaration>
+      <Get Name="Get" Id="{171a59c3-7c66-40c4-bff7-a5efd0b7ff38}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[SelfSize := XSIZEOF(THIS^);]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="Start" Id="{f638d343-d0cc-4b1b-b7b3-a1978a6aa0bf}">
+      <Declaration><![CDATA[(* Starts a READY task. *)
+METHOD Start : BOOL
+VAR_OUTPUT
+	refuseReason : TOF_Core.ERROR_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _State <> TOF_Tasks.TASK_STATE.READY THEN
+	refuseReason := "Fixture is not READY";
+	RETURN;
+END_IF
+
+startCount := startCount + 1;
+_State := TOF_Tasks.TASK_STATE.RUNNING;
+_Substate := TOF_Tasks.TASK_RUNNING_SUBSTATE.PROCESSING;
+_StateChanged := TRUE;
+_StopReason := TOF_Tasks.TASK_STOP_REASON.WORK_DONE;
+_StopReasonMessage := "";
+_Error.Clear();
+Start := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="State" Id="{8c2d9a1e-9e8e-4c4b-84a1-c55f3808afdc}">
+      <Declaration><![CDATA[(* Borrows the lifecycle state view. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY State : REFERENCE TO TOF_Tasks.TaskState]]></Declaration>
+      <Get Name="Get" Id="{81d36646-06a8-4a50-a537-23dff452b008}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[State REF= _StateView;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="StopReason" Id="{44367fee-be24-4d3d-87cd-868ce1f83a2b}">
+      <Declaration><![CDATA[(* Borrows the stop reason view. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY StopReason : REFERENCE TO TOF_Tasks.TaskStopReason]]></Declaration>
+      <Get Name="Get" Id="{8098fabc-f5b2-4aa4-8a8f-da2f7497c8f3}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[StopReason REF= _StopReasonView;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="Succeeded" Id="{e41f25fd-25d6-44e1-b7fb-359dc619f5c7}">
+      <Declaration><![CDATA[(* Indicates whether the fixture stopped normally without an error. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY Succeeded : BOOL]]></Declaration>
+      <Get Name="Get" Id="{53a570ab-7002-44e9-8f58-ab6860dccb25}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[Succeeded := _State = TOF_Tasks.TASK_STATE.STOPPED
+	AND_THEN _StopReason = TOF_Tasks.TASK_STOP_REASON.WORK_DONE
+	AND_THEN _Error.Empty;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+  </POU>
+</TcPlcObject>

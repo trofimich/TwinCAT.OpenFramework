@@ -105,9 +105,10 @@ If `SimpleTextFileLogger` is wrapped inside `QueuedLogger`:
    do not expect `QueuedLogger`'s cross-task synchronization state to carry over
    unchanged across online change.
 
-Inside `SimpleTextFileLogger`, its internal file tasks send their own status logs directly
-to a private `AdsLogger` instead of going through `LogManager`, so logging its own file
-work cannot loop back into the same file logger. Any standalone `Task` normally sends
-status logs through `LogManager` unless you assign its optional `DiagnosticLogger` to
-bypass `LogManager` — if you do, keep that target logger alive and untouched until after
-the task stops and resets, and never point it back into `LogManager`.
+Inside `SimpleTextFileLogger`, directory creation and file writes run on private native Beckhoff
+function blocks (`FB_EnumFindFileEntry`, `FB_CreateDir`, `FB_FileOpen`, `FB_FileWrite`, `FB_FileClose`)
+rather than `TOF_FileSystem` tasks, and real operational `ERROR` diagnostics from `FileSystem`
+tasks go through `TOF_Core.LogManager`. If code invoked inside an active `LogManager` call (such
+as `SimpleTextFileLogger.Execute()` via `QueuedLogger`) re-enters `LogManager.TryLog*` on the same
+cyclic task, `LogManager` automatically redirects the diagnostic directly to that task's default
+`AdsLogger` so logging cannot loop back into the active logger.

@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1" ProductVersion="3.1.4026.21">
   <POU Name="TaskStoppingProbe" Id="{4e5922b3-4fc0-4824-ba95-5762e94466c9}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -10,7 +10,8 @@ License: https://opensource.org/license/mit
 (*
 Exercises the production Task lifecycle with delayed, interruptible stopping.
 
-The fixture records callback order and optionally injects a retryable exception or a terminal stopping error.
+The fixture records callback order and optionally injects processing, stopping, or lifecycle exceptions and
+terminal errors.
 *)
 
 {attribute 'no_explicit_call' := 'do not call this function block directly'}
@@ -22,18 +23,18 @@ VAR_INPUT
 	ThrowOnBeforeStart : BOOL;
 	// Throw when ordinary processing is called.
 	ThrowOnRunning : BOOL;
-	// Throw once in stopping before advancing cleanup.
-	ThrowOnFirstStopping : BOOL;
-	// Throw on every stopping call while enabled, before advancing cleanup.
-	ThrowOnEveryStopping : BOOL;
+	// Throw in stopping before advancing cleanup.
+	ThrowOnStopping : BOOL;
 	// Throw from reset before descendant state is cleared.
 	ThrowOnReset : BOOL;
 	// Injected exceptions throw again from GetMessage.
 	ThrowOnGetMessage : BOOL;
+	// Injected exceptions trigger fatal allocation failure inside GetMessage.
+	ThrowOomOnGetMessage : BOOL;
 	// Throw a StandardException whose GetMessage result is empty.
 	ThrowWithEmptyMessage : BOOL;
-	// Exercise the permitted Reset notification after termination.
-	ResetOnAfterStop : BOOL;
+	// Leave stopReasonMessage empty when returning ERROR from OnRunning or OnStopping.
+	UseEmptyErrorMessage : BOOL;
 	FailStopping : BOOL;
 	ExecuteNumber : UINT;
 END_VAR
@@ -44,13 +45,7 @@ VAR_OUTPUT
 	StoppingCalls : UINT;
 	// Successful stopping steps since the last Reset.
 	CompletedCleanupSteps : UINT;
-	// Total notifications after STOPPED has been recorded.
-	AfterStopCalls : UINT;
-	// Total accepted cancellation notifications.
-	CancelNotifications : UINT;
 	FirstStoppingExecute : UINT;
-	AfterStopExecute : UINT;
-	CancelSawOriginalReason : BOOL;
 END_VAR
 VAR CONSTANT
 	// Successful cleanup steps required before stopping completes.
@@ -58,10 +53,8 @@ VAR CONSTANT
 END_VAR
 VAR_STAT
 	// Class name shared by all instances of this function block.
+	{attribute 'hide'}
 	_ClassName : STRING := __POUNAME();
-END_VAR
-VAR
-	_StoppingExceptionRaised : BOOL;
 END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
@@ -88,11 +81,7 @@ METHOD INTERNAL ClearObservations]]></Declaration>
       <Implementation>
         <ST><![CDATA[RunningCalls := 0;
 StoppingCalls := 0;
-AfterStopCalls := 0;
-CancelNotifications := 0;
-FirstStoppingExecute := 0;
-AfterStopExecute := 0;
-CancelSawOriginalReason := FALSE;]]></ST>
+FirstStoppingExecute := 0;]]></ST>
       </Implementation>
     </Method>
     <Property Name="NamespaceName" Id="{d32ccf65-dbcc-455d-910f-9bcab73d5d17}">
@@ -106,37 +95,17 @@ PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
         </Implementation>
       </Get>
     </Property>
-    <Method Name="OnAfterStop" Id="{3beb56c7-ded4-4afc-9026-79e0def1e6ee}" FolderPath="Overriden methods\">
-      <Declaration><![CDATA[(*
-Counts finalization and optionally resets the stopped task.
-
-Reset is invoked only after STOPPED and final diagnostics have been published.
-*)
-METHOD PROTECTED OnAfterStop]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[AfterStopCalls := AfterStopCalls + 1;
-AfterStopExecute := ExecuteNumber;
-
-IF ResetOnAfterStop THEN
-	Reset();
-END_IF]]></ST>
-      </Implementation>
-    </Method>
     <Method Name="OnBeforeStart" Id="{42f11eb6-f2bb-4dba-bbbe-d0bc202bfe7e}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(* Optionally refuses start through an injected exception. *)
 METHOD PROTECTED OnBeforeStart]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF ThrowOnBeforeStart THEN
-	raiseConfiguredFailure(message := "Start failure");
+	raiseConfiguredFailure(
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "Start failure"
+	);
 END_IF]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="OnCancelRequest" Id="{c87816ab-1306-44ac-8f29-45823512d900}" FolderPath="Overriden methods\">
-      <Declaration><![CDATA[(* Counts accepted external cancellation notifications. *)
-METHOD PROTECTED OnCancelRequest]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[CancelNotifications := CancelNotifications + 1;
-CancelSawOriginalReason := RunningSubstate.Stopping AND_THEN OriginalStopReason.ExternalCancel;]]></ST>
       </Implementation>
     </Method>
     <Method Name="OnReset" Id="{ded75715-8c86-4040-bced-7496d56004f2}" FolderPath="Overriden methods\">
@@ -148,11 +117,14 @@ An injected exception refuses Reset before changing descendant state.
 METHOD PROTECTED OnReset]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF ThrowOnReset THEN
-	raiseConfiguredFailure(message := "Reset failure");
+	raiseConfiguredFailure(
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "Reset failure"
+	);
 END_IF
 
-CompletedCleanupSteps := 0;
-_StoppingExceptionRaised := FALSE;]]></ST>
+CompletedCleanupSteps := 0;]]></ST>
       </Implementation>
     </Method>
     <Method Name="OnRunning" Id="{9a2dcb9f-4f91-45be-8232-0869e1f5baf0}" FolderPath="Overriden methods\">
@@ -161,13 +133,9 @@ Returns the configured work result or injects a processing exception.
 
 One call records one unit of work; no resource operations are driven here.
 
-processingState — Configured result on normal return.
 stopReasonMessage — Receives diagnostic text for ERROR or ABORTED.
 *)
-METHOD PROTECTED OnRunning
-VAR_OUTPUT
-	processingState : TOF_Tasks.TASK_PROCESSING_STATE;
-END_VAR
+METHOD PROTECTED OnRunning : TOF_Tasks.TASK_PROCESSING_STATE
 VAR_IN_OUT
 	stopReasonMessage : TOF_Core.ERROR_MESSAGE;
 END_VAR]]></Declaration>
@@ -175,13 +143,17 @@ END_VAR]]></Declaration>
         <ST><![CDATA[RunningCalls := RunningCalls + 1;
 
 IF ThrowOnRunning THEN
-	raiseConfiguredFailure(message := "Work failure");
+	raiseConfiguredFailure(
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "Work failure"
+	);
 END_IF
 
-processingState := ProcessingResult;
+OnRunning := ProcessingResult;
 
-IF processingState = TOF_Tasks.TASK_PROCESSING_STATE.ERROR
-	OR_ELSE processingState = TOF_Tasks.TASK_PROCESSING_STATE.ABORTED
+IF (OnRunning = TOF_Tasks.TASK_PROCESSING_STATE.ERROR AND_THEN NOT UseEmptyErrorMessage)
+	OR_ELSE OnRunning = TOF_Tasks.TASK_PROCESSING_STATE.ABORTED
 THEN
 	stopReasonMessage := "Work result";
 END_IF]]></ST>
@@ -200,13 +172,12 @@ IF StoppingCalls = 1 THEN
 	FirstStoppingExecute := ExecuteNumber;
 END_IF
 
-IF ThrowOnFirstStopping AND_THEN NOT _StoppingExceptionRaised THEN
-	_StoppingExceptionRaised := TRUE;
-	raiseConfiguredFailure(message := "Stopping exception");
-END_IF
-
-IF ThrowOnEveryStopping THEN
-	raiseConfiguredFailure(message := "Stopping exception");
+IF ThrowOnStopping THEN
+	raiseConfiguredFailure(
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "Stopping exception"
+	);
 END_IF
 
 CompletedCleanupSteps := CompletedCleanupSteps + 1;
@@ -215,7 +186,10 @@ IF CompletedCleanupSteps < _CleanupSteps THEN
 END_IF
 
 IF FailStopping THEN
-	stopReasonMessage := "Terminal stopping failure";
+	IF NOT UseEmptyErrorMessage THEN
+		stopReasonMessage := "Terminal stopping failure";
+	END_IF
+
 	OnStopping := TOF_Tasks.TASK_STOPPING_RESULT.ERROR;
 ELSE
 	OnStopping := TOF_Tasks.TASK_STOPPING_RESULT.DONE;
@@ -233,6 +207,8 @@ message — Text copied into the injected exception.
 *)
 METHOD PRIVATE raiseConfiguredFailure
 VAR_INPUT
+	sourcePOUName : STRING;
+	sourcePosition : STRING;
 	message : WSTRING(255);
 END_VAR
 VAR
@@ -241,12 +217,13 @@ VAR
 	emptyMessage : TOF_Core.ERROR_MESSAGE;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF ThrowOnGetMessage THEN
+        <ST><![CDATA[IF ThrowOnGetMessage OR_ELSE ThrowOomOnGetMessage THEN
+	formattingFailure.ThrowOomOnGetMessage := ThrowOomOnGetMessage;
 	formattingFailure.Throw(
 		sourceNamespaceName := NamespaceName,
 		sourceClassName := ClassName,
-		sourcePOUName := __POUNAME(),
-		sourcePosition := __POSITION(),
+		sourcePOUName := sourcePOUName,
+		sourcePosition := sourcePosition,
 		message := message
 	);
 ELSIF ThrowWithEmptyMessage THEN
@@ -254,16 +231,16 @@ ELSIF ThrowWithEmptyMessage THEN
 	failure.Throw(
 		sourceNamespaceName := NamespaceName,
 		sourceClassName := ClassName,
-		sourcePOUName := __POUNAME(),
-		sourcePosition := __POSITION(),
+		sourcePOUName := sourcePOUName,
+		sourcePosition := sourcePosition,
 		message := emptyMessage
 	);
 ELSE
 	failure.Throw(
 		sourceNamespaceName := NamespaceName,
 		sourceClassName := ClassName,
-		sourcePOUName := __POUNAME(),
-		sourcePosition := __POSITION(),
+		sourcePOUName := sourcePOUName,
+		sourcePosition := sourcePosition,
 		message := message
 	);
 END_IF]]></ST>

@@ -1,0 +1,193 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="TimerRearmAfterStartFailureTest" Id="{f6919e24-1b32-4bfe-b7fe-0f946d204e68}" SpecialFunc="None">
+    <Declaration><![CDATA[(*
+SPDX-FileCopyrightText: © 2026 Oleksandr Tiutyk <trofimich@gmail.com>
+SPDX-License-Identifier: MIT
+License: https://opensource.org/license/mit
+*)
+
+(*
+Checks that a positive timer re-anchors TON after a refused start armed the base preparation.
+
+The injected failure happens after the base start hook, so the old TON anchor would otherwise survive. The
+case waits past the positive preset between the refused and the accepted Start, then verifies a fresh
+interval. OnAfterTest returns the timer to READY.
+*)
+
+{attribute 'no_assign'}
+{attribute 'no_explicit_call' := 'do not call this function block directly'}
+FUNCTION_BLOCK TimerRearmAfterStartFailureTest EXTENDS TOF_Testing.MultiCycleTest
+VAR_STAT
+	{attribute 'hide'}
+	_ClassName : STRING := __POUNAME();
+END_VAR
+VAR CONSTANT
+	// Positive preset exceeded while the refused start leaves TON armed.
+	_PositiveInterval : TIME := T#100MS;
+	// Task clock counts 100 ns per tick.
+	_TaskTimeTicksPerMillisecond : ULINT := 10000;
+	// Accounts for the millisecond precision of the TIME preset.
+	_TimingToleranceTicks : ULINT := 10000;
+END_VAR
+VAR
+	_Timer : TimerRestartProbe(name := "Rearm after refused start");
+	_RefusedAt : ULINT;
+END_VAR]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[]]></ST>
+    </Implementation>
+    <Folder Name="Overriden methods" Id="{9c2eb8c9-e22f-40dd-ba8b-3701ca1bd616}" />
+    <Method Name="ExecuteTest" Id="{3235d18f-47f4-4b68-bd66-ae9e5235713c}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(* Waits past the preset, then checks that the accepted Start begins a fresh interval. *)
+METHOD PROTECTED ExecuteTest : TOF_Testing.TEST_CYCLE_RESULT
+VAR
+	currentTaskTime : ULINT;
+	elapsedTicks : ULINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.DONE;
+currentTaskTime := Tc2_System.F_GetTaskTime();
+
+IF currentTaskTime < _RefusedAt THEN
+	RecordFailure(message := "Independent task time moved backwards");
+	RETURN;
+END_IF
+
+elapsedTicks := currentTaskTime - _RefusedAt;
+
+IF elapsedTicks < TO_ULINT(_PositiveInterval) * _TaskTimeTicksPerMillisecond + _TimingToleranceTicks THEN
+	ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.BUSY;
+	RETURN;
+END_IF
+
+IF Outcome = TOF_Testing.TEST_OUTCOME.FAILED THEN
+	RETURN;
+END_IF
+
+Assert.ThatBool(
+	actual := _Timer.State.Ready,
+	message := "The refused timer must stay READY while the old anchor ages"
+).IsTrue();
+Assert.ThatBool(
+	actual := _Timer.Elapsed,
+	message := "Getter reads must not evaluate the armed TON"
+).IsFalse();
+Assert.ThatBool(
+	actual := _Timer.ElapsedTime = TOF_Core.Times.MIN_VALUE,
+	message := "Getter reads must not advance the armed TON"
+).IsTrue();
+
+_Timer.ThrowAfterBaseOnBeforeStart := FALSE;
+
+IF NOT _Timer.Start() THEN
+	RecordFailure(message := "The prepared timer must accept Start after removing injection");
+	RETURN;
+END_IF
+
+Assert.ThatBool(
+	actual := _Timer.Elapsed,
+	message := "A fresh Start must not inherit the old TON expiry"
+).IsFalse();
+Assert.ThatBool(
+	actual := _Timer.ElapsedTime < _PositiveInterval,
+	message := "A fresh Start must re-anchor TON at zero"
+).IsTrue();
+
+_Timer.Execute();
+Assert.ThatBool(
+	actual := _Timer.State.Running,
+	message := "The first Execute after re-anchoring must keep timing"
+).IsTrue();
+Assert.ThatBool(
+	actual := _Timer.Triggered,
+	message := "A re-anchored interval must not trigger on the first Execute"
+).IsFalse();
+
+IF NOT _Timer.Cancel() THEN
+	RecordFailure(message := "The re-armed run must accept cancellation");
+	RETURN;
+END_IF
+
+_Timer.Execute();
+Assert.ThatBool(
+	actual := _Timer.State.Stopped AND_THEN _Timer.StopReason.ExternalCancel,
+	message := "The re-armed run must finish cancellation"
+).IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="OnBeforeTest" Id="{0f20c642-beba-40a5-a3ba-ab9f5ec6a6a4}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(* Arms TON through a base preparation that then throws. *)
+METHOD PROTECTED OnBeforeTest]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Timer.AllowStopping := TRUE;
+_Timer.ThrowOnBeforeStart := FALSE;
+_Timer.ThrowAfterBaseOnBeforeStart := TRUE;
+_Timer.ThrowOnReset := FALSE;
+_Timer.Interval := _PositiveInterval;
+_RefusedAt := Tc2_System.F_GetTaskTime();
+
+Assert.ThatBool(
+	actual := _Timer.Start(),
+	message := "Start must be refused after the base preparation throws"
+).IsFalse();
+Assert.ThatBool(
+	actual := _Timer.State.Ready,
+	message := "A refused Start must leave the timer READY"
+).IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="OnAfterTest" Id="{cab036ec-22cb-497e-9ab0-bc41d8023039}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(*
+Returns the owned timer to READY before reporting the result.
+
+Disables callback injections before cooperative cleanup.
+*)
+METHOD PROTECTED OnAfterTest]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Timer.AllowStopping := TRUE;
+_Timer.ThrowOnBeforeStart := FALSE;
+_Timer.ThrowAfterBaseOnBeforeStart := FALSE;
+_Timer.ThrowOnReset := FALSE;
+
+Assert.ThatBool(
+	actual := PrepareTimerTestForReuse(timer := _Timer),
+	message := "The timer must return to READY after cleanup"
+).IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="ClassName" Id="{63def0d9-da75-4624-91a9-20f1289956e5}">
+      <Declaration><![CDATA[// Borrows the concrete class name. Callers must not modify it.
+{attribute 'monitoring' := 'call'}
+PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{f6b369af-84cb-43dc-a529-9bc7d5eb4f05}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[ClassName REF= _ClassName;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="NamespaceName" Id="{b880e13f-2984-4f63-af34-1d3a7c64d68f}">
+      <Declaration><![CDATA[// Borrows the compiler-initialized namespace. Callers must not modify it.
+{attribute 'monitoring' := 'call'}
+PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{682d4854-c934-458e-8c13-7ab4164ad075}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[NamespaceName REF= CurrentNamespace.Name;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="SelfSize" Id="{61603ebf-4ac2-4904-bc33-31a4bce1d38f}">
+      <Declaration><![CDATA[// Reports the concrete instance size in bytes.
+{attribute 'monitoring' := 'call'}
+PROPERTY SelfSize : ULINT]]></Declaration>
+      <Get Name="Get" Id="{660a0f6f-fc12-447a-9721-9d7c7aa640c0}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[SelfSize := XSIZEOF(THIS^);]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+  </POU>
+</TcPlcObject>

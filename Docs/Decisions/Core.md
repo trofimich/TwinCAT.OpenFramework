@@ -30,6 +30,46 @@ in the [verification matrix](../../Audit/VALIDATION.md).
 - A shared backend is used through `QueuedLogger` with a single cyclic owner task. `LogManager` and `AdsLogger` contain
   no-throw fatal observations in `TryLog*` (prelatched or contained OOM → `FALSE`, the latch is not cleared).
 
+<a id="error-public-mutation-api-2026-12-09"></a>
+
+## 2026-12-09. Public ERROR snapshot mutation API
+
+With owner approval, `TOF_Core.ERROR` was extended with orthogonal public mutators so external libraries (such as
+`TOF_Tasks.Task`) can construct timestamped snapshots and update outer diagnostics without breaking `READ_ONLY_ERROR`
+encapsulation:
+
+- `ERROR.Fill` is public (moved out of `Service methods\`), enabling atomic initialization of all seven snapshot
+  fields with `VAR_IN_OUT CONSTANT` message references.
+- `ERROR.SetTimestamps(localTimestamp, utcTimestamp)` sets `LocalTimestamp` and `UtcTimestamp` without modifying
+  `Severity`, sources, or messages.
+- `ERROR.SetTop(topSource, topMessage, localTimestamp, utcTimestamp)` updates the outer diagnostic layer while
+  preserving `Severity`, `RootSource`, and `RootMessage` (adopted over separate `SetTopSource`/`SetTopMessage`
+  setters so outer source, message, and timestamps stay synchronized).
+- `IErrorProvider.Error` and `ILogger.TryLogError` (along with their implementations and diagnostic-propagation
+  consumers in `Core`, `Loggers`, `Automation`, `Devices.IO`, `Tasks`, and `Tests`) now return/accept
+  `REFERENCE TO READ_ONLY_ERROR` instead of `REFERENCE TO ERROR`, enforcing read-only access at compile time.
+- `ErrorMutationTest` was added to `ExceptionTestGroup` (`TestGroup<14>`). Build and tests on TwinCAT 3.1 Build 4026
+  have status **UNKNOWN**.
+
+<a id="logmanager-reentrancy-protection-2026-12-08"></a>
+
+## 2026-12-08. Per-task re-entry protection in LogManager
+
+With owner approval, `LogManager` owns per-task re-entry protection so loggers (such as `SimpleTextFileLogger`) and
+tasks no longer need private bypass loggers (`DiagnosticLogger`):
+
+- Per-task guards (`_ActiveCallDepth` and `_InDefaultLogger` arrays indexed by task index) wrap
+  `ExecuteCurrentTaskLogger` and the filter/backend path of `TryLogMessage`, `TryLogError`, and `TryLogException`
+  using exception-safe `__TRY`/`__CATCH` cleanup.
+- If `ILogFilter.ShouldLog`, `ILogger.TryLog*`, or `ExecuteCurrentTaskLogger` re-enters `LogManager.TryLog*` on the same
+  cyclic task, all categories bypass filters, `PassedFilter` counters, and `_TaskLoggers[taskIndex]` and route directly
+  to `_DefaultLoggers[taskIndex]` (`AdsLogger`) under `_InDefaultLogger`.
+- A nested re-entry already inside `_DefaultLoggers[taskIndex]` (for example from a `GetMessage` override) returns
+  `FALSE` immediately without recursing further. A re-entrant `ExecuteCurrentTaskLogger` on the same task is ignored.
+- `LogManagerReentrancyProbe` and `LogManagerReentrancyTest` were added in `LoggerContractTestGroup`. Implemented in
+  source code; build and tests on Build 4026 have status **UNKNOWN**.
+  ([validation.md](../../Audit/VALIDATION.md#logging-task-reentrancy-cleanup-2026-12-08))
+
 ## Object and memory
 
 - `Object.ReferenceEquals` — `FINAL`, identity comparison; `Objects.ReferenceEquals` for two `0` returns `TRUE`, for one

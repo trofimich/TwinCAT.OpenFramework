@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="InvokeTaskActivity" Id="{3b07755b-3665-4737-9ad2-6fdac9fdd07d}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -20,10 +20,10 @@ without this activity's control is rejected. A provider can expose <c>ITaskRunAd
 reuse until resource recovery is confirmed. This applies to direct and resolved external bindings.
 <h2>Drive and stop the task</h2>
 The first <c>Execute</c> after an accepted start acquires control, starts the task and advances it.
-Subsequent calls advance the task until it stops. <c>WORK_DONE</c> completes the
-activity, <c>INTERNAL_ABORT</c> halts it with the task message, and <c>FAILURE</c> raises a standard exception.
-<c>EXTERNAL_CANCEL</c> halts the activity during normal execution. During activity stopping it completes
-the requested stop.
+Subsequent calls advance the task until it stops. A task failure (<c>HasError</c> or <c>StopReason.Failure</c>)
+raises a standard exception with the task diagnostic. Otherwise <c>WORK_DONE</c> completes the activity,
+<c>INTERNAL_ABORT</c> halts it with the task message, and <c>EXTERNAL_CANCEL</c> halts the activity during normal
+execution or completes a requested stop during activity stopping.
 <note type="information">
 Cancellation requests task <c>Cancel</c> once. Suspension keeps advancing the task without requesting
 cancellation. If the task returns to <c>READY</c> before the activity can read its final result, the activity
@@ -50,7 +50,7 @@ VAR_STAT
 	_ActiveBorrowedTasks : ARRAY [1..TOF_Core.System.TASK_COUNT, 1..ACTIVE_BORROWED_TASK_CAPACITY] OF TOF_Tasks.ITask;
 END_VAR
 VAR
-	{attribute 'OPC.UA.DA' := '0'}
+	{attribute 'hide'}
 	_Task : TOF_Tasks.ITask;
 	{attribute 'hide'}
 	_BindingKind : DEPENDENCY_BINDING_KIND;
@@ -82,7 +82,10 @@ END_VAR]]></Declaration>
         <ST><![CDATA[taskIndex := TOF_Core.System.GetCurrentTaskIndex();
 
 IF taskIndex < 1 OR_ELSE taskIndex > TOF_Core.System.TASK_COUNT THEN
-	throwTaskConfigurationError(message := "Borrowed task execution requires a cyclic PLC task");
+	throwTaskConfigurationError(
+		sourcePOUName := __POUNAME(),
+		message := "Borrowed task execution requires a cyclic PLC task"
+	);
 	RETURN;
 END_IF
 
@@ -90,7 +93,10 @@ FOR i := 1 TO ACTIVE_BORROWED_TASK_CAPACITY DO
 	registeredTask := _ActiveBorrowedTasks[taskIndex, i];
 
 	IF registeredTask = _Task THEN
-		throwTaskConfigurationError(message := "Another activity already controls this task");
+		throwTaskConfigurationError(
+			sourcePOUName := __POUNAME(),
+			message := "Another activity already controls this task"
+		);
 		RETURN;
 	END_IF
 
@@ -100,18 +106,24 @@ FOR i := 1 TO ACTIVE_BORROWED_TASK_CAPACITY DO
 END_FOR
 
 IF freeSlot = 0 THEN
-	throwTaskConfigurationError(message := "Active borrowed task registry is full");
+	throwTaskConfigurationError(
+		sourcePOUName := __POUNAME(),
+		message := "Active borrowed task registry is full"
+	);
 	RETURN;
 END_IF
 
 IF __QUERYINTERFACE(_Task, admission) AND_THEN NOT admission.CanStartRun(refuseReason => refuseReason) THEN
 	message := TOF_Core.WideStrings.Concat255("Task run admission refused: ", refuseReason);
-	throwTaskConfigurationError(message := message);
+	throwTaskConfigurationError(sourcePOUName := __POUNAME(), message := message);
 	RETURN;
 END_IF
 
 IF _Task.State.Running THEN
-	throwTaskConfigurationError(message := "Borrowed task is already running");
+	throwTaskConfigurationError(
+		sourcePOUName := __POUNAME(),
+		message := "Borrowed task is already running"
+	);
 	RETURN;
 END_IF
 
@@ -147,27 +159,42 @@ END_VAR]]></Declaration>
 IF State <> WORKFLOW_ELEMENT_STATE.PASSIVE_READY
 	OR_ELSE (ownerWorkflow <> 0 AND_THEN ownerWorkflow.Busy)
 THEN
-	throwTaskConfigurationError(message := "Cannot change the binding during execution");
+	throwTaskConfigurationError(
+		sourcePOUName := __POUNAME(),
+		message := "Cannot change the binding during execution"
+	);
 END_IF
 
 CASE kind OF
 	DEPENDENCY_BINDING_KIND.EMBEDDED:
 		IF key <> '' THEN
-			throwTaskConfigurationError(message := "Embedded binding requires an empty key");
+			throwTaskConfigurationError(
+				sourcePOUName := __POUNAME(),
+				message := "Embedded binding requires an empty key"
+			);
 		END_IF
 
 		IF ownerWorkflow = 0 THEN
-			throwTaskConfigurationError(message := "Workflow does not accept embedded dependencies");
+			throwTaskConfigurationError(
+				sourcePOUName := __POUNAME(),
+				message := "Workflow does not accept embedded dependencies"
+			);
 		END_IF
 
 		ownerWorkflow.AttachEmbeddedDependency(dependency := task, node := THIS^);
 
 	DEPENDENCY_BINDING_KIND.EXTERNAL_KEY:
 		IF task = 0 OR_ELSE key = '' THEN
-			throwTaskConfigurationError(message := "External binding requires a live dependency and a key");
+			throwTaskConfigurationError(
+				sourcePOUName := __POUNAME(),
+				message := "External binding requires a live dependency and a key"
+			);
 		END_IF
 ELSE
-	throwTaskConfigurationError(message := "Expected an embedded or externally keyed task binding");
+	throwTaskConfigurationError(
+		sourcePOUName := __POUNAME(),
+		message := "Expected an embedded or externally keyed task binding"
+	);
 END_CASE
 
 _Task := task;
@@ -219,11 +246,8 @@ END_VAR]]></Declaration>
 END_IF
 
 IF State <> WORKFLOW_ELEMENT_STATE.PASSIVE_READY THEN
-	WorkflowExceptions.ThrowWorkflowConfiguration(
-		sourceNamespaceName := NamespaceName,
-		sourceClassName := ClassName,
+	throwTaskConfigurationError(
 		sourcePOUName := __POUNAME(),
-		sourcePosition := __POSITION(),
 		message := "Cannot configure InvokeTaskActivity outside PASSIVE_READY"
 	);
 END_IF
@@ -272,7 +296,8 @@ VAR_INPUT
 	bInCopyCode: BOOL; // TRUE: the instance will be copied to the copy code afterward (online change)
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF NOT bInCopyCode THEN
+        <ST><![CDATA[(* A relocating exit during online change preserves the copied control slot. *)
+IF NOT bInCopyCode THEN
 	releaseBorrowedTaskControl();
 END_IF
 
@@ -280,10 +305,17 @@ FB_exit := TRUE;]]></ST>
       </Implementation>
     </Method>
     <Method Name="hasTaskControl" Id="{0dcba805-6c71-47db-b2e1-9fa98cf29fff}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(* The nonzero slot belongs exclusively to this running borrowed activity. *)
+      <Declaration><![CDATA[(* An embedded task is owned exclusively; a borrowed task requires an active registry slot. *)
 METHOD PRIVATE hasTaskControl : BOOL]]></Declaration>
       <Implementation>
-        <ST><![CDATA[hasTaskControl := _BindingKind = DEPENDENCY_BINDING_KIND.EMBEDDED OR_ELSE _ControlSlot <> 0;]]></ST>
+        <ST><![CDATA[hasTaskControl := NOT isBorrowedTask() OR_ELSE _ControlSlot <> 0;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="isBorrowedTask" Id="{6256b09e-fed8-4cdc-a698-7aa5ddd49be2}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Direct Configure and external-key bindings share a borrowed task; embedded tasks are owned exclusively. *)
+METHOD PRIVATE isBorrowedTask : BOOL]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[isBorrowedTask := _BindingKind <> DEPENDENCY_BINDING_KIND.EMBEDDED;]]></ST>
       </Implementation>
     </Method>
     <Property Name="NamespaceName" Id="{2139b150-41de-4351-bbcc-e69724ff224a}">
@@ -309,7 +341,7 @@ PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
 <description>
 When an owned task is still Running on failure, requests Cancel once and drives Execute until STOPPED.
 A borrowed task is touched only while this activity holds its registry slot. Raises if the task itself
-finishes stopping with FAILURE, preserving any initial FailError diagnostic text.
+finishes stopping with an error, preserving any initial FailError diagnostic text.
 </description>
 <param name="startFailing">TRUE on the initial failure call; FALSE on cyclic Execute calls in ACTIVE_FAILING.</param>
 *)
@@ -319,8 +351,7 @@ VAR_INPUT
 END_VAR
 VAR
 	taskRefuseReason : TOF_Core.ERROR_MESSAGE;
-	formattedExceptionMessage : TOF_Core.ERROR_MESSAGE;
-	initialMessage : TOF_Core.ERROR_MESSAGE;
+	failedWhileStopping : BOOL;
 	exceptionCode : __SYSTEM.ExceptionCode;
 END_VAR]]></Declaration>
       <Implementation>
@@ -346,6 +377,7 @@ __TRY
 __CATCH(exceptionCode)
 	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 
+	// Do not leak the borrowed slot if the task already left RUNNING before throwing.
 	IF NOT _Task.State.Running THEN
 		releaseBorrowedTaskControl();
 	END_IF
@@ -358,45 +390,24 @@ __CATCH(exceptionCode)
 	);
 __ENDTRY
 
-IF _Task.State.Stopped THEN
-	IF _Task.FinalStopReason.Value = TOF_Tasks.TASK_STOP_REASON.FAILURE THEN
-		formattedExceptionMessage := TOF_Core.WideStrings.Concat255(
-			"Task '",
-			_Task.Name,
-			"' failed while stopping: ",
-			_Task.FinalStopReason.Message
-		);
-
-		IF FailError.HasError THEN
-			initialMessage := FailError.TopMessage;
-			TOF_Core.WideStrings.TryAppendFit(
-				targetString := formattedExceptionMessage,
-				sourceString := "; initial error: "
-			);
-			TOF_Core.WideStrings.TryAppendFit(
-				targetString := formattedExceptionMessage,
-				sourceString := initialMessage
-			);
-		END_IF
-
-		releaseBorrowedTaskControl();
-		TOF_Core.Exceptions.ThrowStandard(
-			sourceNamespaceName := NamespaceName,
-			sourceClassName := ClassName,
-			sourcePOUName := __POUNAME(),
-			sourcePosition := __POSITION(),
-			message := formattedExceptionMessage
-		);
-	END_IF
-
-	releaseBorrowedTaskControl();
-	OnFailing := ACTIVITY_FAILING_STATE.WORK_FAILED;
-ELSIF _Task.State.Ready THEN
-	releaseBorrowedTaskControl();
-	OnFailing := ACTIVITY_FAILING_STATE.WORK_FAILED;
-ELSE
+IF _Task.State.Running THEN
 	OnFailing := ACTIVITY_FAILING_STATE.WORK_IN_PROGRESS;
-END_IF]]></ST>
+	RETURN;
+END_IF
+
+failedWhileStopping := _Task.State.Stopped
+	AND_THEN (_Task.HasError OR_ELSE _Task.StopReason.Failure);
+releaseBorrowedTaskControl();
+
+IF failedWhileStopping THEN
+	throwTaskFailure(
+		sourcePOUName := __POUNAME(),
+		failureDescription := "failed while stopping",
+		includeInitialFailError := TRUE
+	);
+END_IF
+
+OnFailing := ACTIVITY_FAILING_STATE.WORK_FAILED;]]></ST>
       </Implementation>
     </Method>
     <Method Name="OnResetting" Id="{fc8824f6-0635-4038-8338-6908a83b9dda}" FolderPath="Overriden methods\">
@@ -417,7 +428,7 @@ END_VAR]]></Declaration>
 	RETURN;
 END_IF
 
-IF _BindingKind <> DEPENDENCY_BINDING_KIND.EMBEDDED THEN
+IF isBorrowedTask() THEN
 	// A retained slot after a failed drain remains exclusive while the task is still running.
 	IF _ControlSlot <> 0 AND_THEN _Task.State.Running THEN
 		OnResetting := ACTIVITY_RESETTING_STATE.WORK_IN_PROGRESS;
@@ -429,19 +440,17 @@ IF _BindingKind <> DEPENDENCY_BINDING_KIND.EMBEDDED THEN
 	RETURN;
 END_IF
 
+IF _Task.State.Running THEN
+	_Task.Cancel(refuseReason => refuseReason);
+	_Task.Execute();
+END_IF
+
 IF _Task.State.Stopped THEN
 	IF _Task.Reset(refuseReason => refuseReason) THEN
 		OnResetting := ACTIVITY_RESETTING_STATE.WORK_RESET;
 	END_IF
 ELSIF _Task.State.Ready THEN
 	OnResetting := ACTIVITY_RESETTING_STATE.WORK_RESET;
-ELSIF _Task.State.Running THEN
-	_Task.Cancel(refuseReason => refuseReason);
-	_Task.Execute();
-
-	IF _Task.State.Stopped AND_THEN _Task.Reset(refuseReason => refuseReason) THEN
-		OnResetting := ACTIVITY_RESETTING_STATE.WORK_RESET;
-	END_IF
 END_IF]]></ST>
       </Implementation>
     </Method>
@@ -461,114 +470,47 @@ VAR_OUTPUT
 	haltReason : WSTRING(255);
 END_VAR
 VAR
-	taskRefuseReason : TOF_Core.ERROR_MESSAGE;
-	formattedExceptionMessage : TOF_Core.ERROR_MESSAGE;
+	outcome : ACTIVITY_STOPPING_STATE;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF _Task = 0 THEN
-	WorkflowExceptions.ThrowWorkflowConfiguration(
-		sourceNamespaceName := NamespaceName,
-		sourceClassName := ClassName,
-		sourcePOUName := __POUNAME(),
-		sourcePosition := __POSITION(),
-		message := "Activity is not configured"
-	);
+	throwTaskConfigurationError(sourcePOUName := __POUNAME(), message := "Activity is not configured");
 END_IF
 
-IF startRunning AND_THEN _BindingKind <> DEPENDENCY_BINDING_KIND.EMBEDDED THEN
+IF startRunning AND_THEN isBorrowedTask() THEN
 	acquireBorrowedTaskControl();
 END_IF
 
+// Guards resumed or cyclic steps if control was never acquired or has already been released.
 IF NOT hasTaskControl() THEN
-	throwTaskConfigurationError(message := "Activity does not control the configured task");
+	throwTaskConfigurationError(
+		sourcePOUName := __POUNAME(),
+		message := "Activity does not control the configured task"
+	);
 	RETURN;
 END_IF
 
 IF startRunning THEN
-	IF _Task.State.Ready THEN
-		IF NOT _Task.Start(refuseReason => taskRefuseReason) THEN
-			formattedExceptionMessage := TOF_Core.WideStrings.Concat255(
-				"Failed to start task '",
-				_Task.Name,
-				"': ",
-				taskRefuseReason
-			);
-			WorkflowExceptions.ThrowWorkflowConfiguration(
-				sourceNamespaceName := NamespaceName,
-				sourceClassName := ClassName,
-				sourcePOUName := __POUNAME(),
-				sourcePosition := __POSITION(),
-				message := formattedExceptionMessage
-			);
-		END_IF
-	ELSIF _Task.State.Stopped THEN
-		IF NOT _Task.Reset(refuseReason => taskRefuseReason) THEN
-			formattedExceptionMessage := TOF_Core.WideStrings.Concat255(
-				"Failed to reset task '",
-				_Task.Name,
-				"': ",
-				taskRefuseReason
-			);
-			WorkflowExceptions.ThrowWorkflowConfiguration(
-				sourceNamespaceName := NamespaceName,
-				sourceClassName := ClassName,
-				sourcePOUName := __POUNAME(),
-				sourcePosition := __POSITION(),
-				message := formattedExceptionMessage
-			);
-		END_IF
-
-		IF NOT _Task.Start(refuseReason => taskRefuseReason) THEN
-			formattedExceptionMessage := TOF_Core.WideStrings.Concat255(
-				"Failed to start task '",
-				_Task.Name,
-				"': ",
-				taskRefuseReason
-			);
-			WorkflowExceptions.ThrowWorkflowConfiguration(
-				sourceNamespaceName := NamespaceName,
-				sourceClassName := ClassName,
-				sourcePOUName := __POUNAME(),
-				sourcePosition := __POSITION(),
-				message := formattedExceptionMessage
-			);
-		END_IF
-	END_IF
+	startTask();
 END_IF
 
 _Task.Execute();
 
-IF _Task.State.Ready THEN
-	throwLostTaskResult();
-ELSIF _Task.State.Stopped THEN
-	CASE _Task.FinalStopReason.Value OF
-		TOF_Tasks.TASK_STOP_REASON.WORK_DONE:
-			OnRunning := ACTIVITY_RUNNING_STATE.WORK_COMPLETED;
+outcome := readTaskStepOutcome(
+	sourcePOUName := __POUNAME(),
+	allowExternalCancelStop := FALSE,
+	haltReason => haltReason
+);
 
-		TOF_Tasks.TASK_STOP_REASON.INTERNAL_ABORT,
-		TOF_Tasks.TASK_STOP_REASON.EXTERNAL_CANCEL:
-			haltReason := _Task.FinalStopReason.Message;
-			OnRunning := ACTIVITY_RUNNING_STATE.WORK_HALTED;
+CASE outcome OF
+	ACTIVITY_STOPPING_STATE.WORK_COMPLETED:
+		OnRunning := ACTIVITY_RUNNING_STATE.WORK_COMPLETED;
 
-		TOF_Tasks.TASK_STOP_REASON.FAILURE:
-			formattedExceptionMessage := TOF_Core.WideStrings.Concat255(
-				"Task '",
-				_Task.Name,
-				"' failed: ",
-				_Task.FinalStopReason.Message
-			);
-			releaseBorrowedTaskControl();
-			TOF_Core.Exceptions.ThrowStandard(
-				sourceNamespaceName := NamespaceName,
-				sourceClassName := ClassName,
-				sourcePOUName := __POUNAME(),
-				sourcePosition := __POSITION(),
-				message := formattedExceptionMessage
-			);
-	END_CASE
-
-	releaseBorrowedTaskControl();
-END_IF]]></ST>
+	ACTIVITY_STOPPING_STATE.WORK_HALTED:
+		OnRunning := ACTIVITY_RUNNING_STATE.WORK_HALTED;
+ELSE
+	OnRunning := ACTIVITY_RUNNING_STATE.WORK_IN_PROGRESS;
+END_CASE]]></ST>
       </Implementation>
     </Method>
     <Method Name="OnStopping" Id="{4046a63a-9467-4603-b5c9-9c196f6321b4}" FolderPath="Overriden methods\">
@@ -577,10 +519,10 @@ END_IF]]></ST>
 <description>
 Cancellation requests Cancel once. If the task is already stopping, a refusal still requires cyclic Execute.
 Suspension keeps advancing the task without requesting cancellation.
-WORK_DONE completes the activity, INTERNAL_ABORT halts it with the task message, EXTERNAL_CANCEL completes
-the requested stop, and FAILURE propagates a StandardException to activity failure handling. If the task
-returns to READY before the result can be read, propagates a failure for the lost result. Releases borrowed
-control after the last task access and before starting activity failure handling.
+HasError or StopReason.Failure propagates a StandardException to activity failure handling. Otherwise WORK_DONE
+completes the activity, INTERNAL_ABORT halts it with the task message, and EXTERNAL_CANCEL completes the
+requested stop. If the task returns to READY before the result can be read, propagates a failure for the lost
+result. Releases borrowed control after the last task access and before starting activity failure handling.
 </description>
 <param name="startCancelling">TRUE when stopping due to cancellation.</param>
 <param name="startSuspending">TRUE when stopping due to suspension.</param>
@@ -596,10 +538,10 @@ VAR_OUTPUT
 END_VAR
 VAR
 	taskRefuseReason : TOF_Core.ERROR_MESSAGE;
-	formattedExceptionMessage : TOF_Core.ERROR_MESSAGE;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF _FreshRunPending OR_ELSE _Task = 0 OR_ELSE NOT hasTaskControl() THEN
+        <ST><![CDATA[// A run cancelled or suspended before its first work step never started the task.
+IF _FreshRunPending OR_ELSE _Task = 0 OR_ELSE NOT hasTaskControl() THEN
 	OnStopping := ACTIVITY_STOPPING_STATE.WORK_STOPPED;
 	RETURN;
 END_IF
@@ -612,40 +554,61 @@ IF _Task.State.Running THEN
 	_Task.Execute();
 END_IF
 
-IF _Task.State.Ready THEN
-	throwLostTaskResult();
-ELSIF _Task.State.Stopped THEN
-	CASE _Task.FinalStopReason.Value OF
-		TOF_Tasks.TASK_STOP_REASON.WORK_DONE:
-			OnStopping := ACTIVITY_STOPPING_STATE.WORK_COMPLETED;
+OnStopping := readTaskStepOutcome(
+	sourcePOUName := __POUNAME(),
+	allowExternalCancelStop := TRUE,
+	haltReason => haltReason
+);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="readTaskStepOutcome" Id="{8e788127-4e40-4e27-b745-b8e76d3f9fba}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Translates post-Execute task state into an activity outcome and releases borrowed control on finish. *)
+METHOD PRIVATE readTaskStepOutcome : ACTIVITY_STOPPING_STATE
+VAR_INPUT
+	sourcePOUName : STRING(255);
+	allowExternalCancelStop : BOOL;
+END_VAR
+VAR_OUTPUT
+	haltReason : WSTRING(255);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _Task.State.Ready THEN
+	throwLostTaskResult(sourcePOUName := sourcePOUName);
+	RETURN;
+END_IF
 
-		TOF_Tasks.TASK_STOP_REASON.INTERNAL_ABORT:
-			haltReason := _Task.FinalStopReason.Message;
-			OnStopping := ACTIVITY_STOPPING_STATE.WORK_HALTED;
+IF NOT _Task.State.Stopped THEN
+	readTaskStepOutcome := ACTIVITY_STOPPING_STATE.WORK_IN_PROGRESS;
+	RETURN;
+END_IF
 
-		TOF_Tasks.TASK_STOP_REASON.EXTERNAL_CANCEL:
-			OnStopping := ACTIVITY_STOPPING_STATE.WORK_STOPPED;
-
-		TOF_Tasks.TASK_STOP_REASON.FAILURE:
-			formattedExceptionMessage := TOF_Core.WideStrings.Concat255(
-				"Task '",
-				_Task.Name,
-				"' failed: ",
-				_Task.FinalStopReason.Message
-			);
-
-			releaseBorrowedTaskControl();
-			TOF_Core.Exceptions.ThrowStandard(
-				sourceNamespaceName := NamespaceName,
-				sourceClassName := ClassName,
-				sourcePOUName := __POUNAME(),
-				sourcePosition := __POSITION(),
-				message := formattedExceptionMessage
-			);
-	END_CASE
-
+IF _Task.HasError OR_ELSE _Task.StopReason.Failure THEN
 	releaseBorrowedTaskControl();
-END_IF]]></ST>
+	throwTaskFailure(
+		sourcePOUName := sourcePOUName,
+		failureDescription := "failed",
+		includeInitialFailError := FALSE
+	);
+END_IF
+
+CASE _Task.StopReason.Value OF
+	TOF_Tasks.TASK_STOP_REASON.WORK_DONE:
+		readTaskStepOutcome := ACTIVITY_STOPPING_STATE.WORK_COMPLETED;
+
+	TOF_Tasks.TASK_STOP_REASON.INTERNAL_ABORT:
+		haltReason := _Task.StopReason.Message;
+		readTaskStepOutcome := ACTIVITY_STOPPING_STATE.WORK_HALTED;
+
+	TOF_Tasks.TASK_STOP_REASON.EXTERNAL_CANCEL:
+		IF allowExternalCancelStop THEN
+			readTaskStepOutcome := ACTIVITY_STOPPING_STATE.WORK_STOPPED;
+		ELSE
+			haltReason := _Task.StopReason.Message;
+			readTaskStepOutcome := ACTIVITY_STOPPING_STATE.WORK_HALTED;
+		END_IF
+END_CASE
+
+releaseBorrowedTaskControl();]]></ST>
       </Implementation>
     </Method>
     <Method Name="releaseBorrowedTaskControl" Id="{4c926193-29ef-4a6a-b63b-b7fd1abe15fb}" FolderPath="Service methods\">
@@ -697,6 +660,31 @@ WorkflowConfiguration.WriteDependencyBinding(
 );]]></ST>
       </Implementation>
     </Method>
+    <Method Name="startTask" Id="{d06935d8-048b-462c-853a-9fbca4ea7dc8}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Resets a stopped task if needed and starts it for the current activity run. *)
+METHOD PRIVATE startTask
+VAR
+	refuseReason : TOF_Core.ERROR_MESSAGE;
+	errorMessage : TOF_Core.ERROR_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _Task.State.Stopped AND_THEN NOT _Task.Reset(refuseReason => refuseReason) THEN
+	errorMessage := "Failed to reset task '";
+	TOF_Core.WideStrings.TryAppendFit(targetString := errorMessage, sourceString := _Task.Name);
+	TOF_Core.WideStrings.TryAppendFit(targetString := errorMessage, sourceString := "': ");
+	TOF_Core.WideStrings.TryAppendFit(targetString := errorMessage, sourceString := refuseReason);
+	throwTaskConfigurationError(sourcePOUName := __POUNAME(), message := errorMessage);
+END_IF
+
+IF NOT _Task.State.Running AND_THEN NOT _Task.Start(refuseReason => refuseReason) THEN
+	errorMessage := "Failed to start task '";
+	TOF_Core.WideStrings.TryAppendFit(targetString := errorMessage, sourceString := _Task.Name);
+	TOF_Core.WideStrings.TryAppendFit(targetString := errorMessage, sourceString := "': ");
+	TOF_Core.WideStrings.TryAppendFit(targetString := errorMessage, sourceString := refuseReason);
+	throwTaskConfigurationError(sourcePOUName := __POUNAME(), message := errorMessage);
+END_IF]]></ST>
+      </Implementation>
+    </Method>
     <Property Name="Task" Id="{f4475b16-41ef-4101-803e-4db5ae6d2efc}">
       <Declaration><![CDATA[(*!
 <summary>Returns the configured task instance, or 0 before configuration.</summary>
@@ -713,6 +701,9 @@ PROPERTY Task : TOF_Tasks.ITask]]></Declaration>
     <Method Name="throwLostTaskResult" Id="{55038e8e-f3db-4703-8db6-8cad057c68ac}" FolderPath="Service methods\">
       <Declaration><![CDATA[(* Copies the last task metadata and releases borrowed control before entering failure handling. *)
 METHOD PRIVATE throwLostTaskResult
+VAR_INPUT
+	sourcePOUName : STRING(255);
+END_VAR
 VAR
 	message : TOF_Core.ERROR_MESSAGE;
 END_VAR]]></Declaration>
@@ -727,23 +718,66 @@ releaseBorrowedTaskControl();
 TOF_Core.Exceptions.ThrowStandard(
 	sourceNamespaceName := NamespaceName,
 	sourceClassName := ClassName,
-	sourcePOUName := __POUNAME(),
+	sourcePOUName := sourcePOUName,
 	sourcePosition := __POSITION(),
 	message := message
 );]]></ST>
       </Implementation>
     </Method>
     <Method Name="throwTaskConfigurationError" Id="{c0433d0e-7eac-42e7-855c-5e15d4eee350}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(* Reports a task configuration or control failure. *)
+      <Declaration><![CDATA[(* Reports a task configuration, admission or control-ownership failure. *)
 METHOD PRIVATE throwTaskConfigurationError
 VAR_INPUT
+	sourcePOUName : STRING(255);
 	message : WSTRING(255);
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[WorkflowExceptions.ThrowWorkflowConfiguration(
 	sourceNamespaceName := NamespaceName,
 	sourceClassName := ClassName,
-	sourcePOUName := __POUNAME(),
+	sourcePOUName := sourcePOUName,
+	sourcePosition := __POSITION(),
+	message := message
+);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="throwTaskFailure" Id="{8f4f9a27-10ba-4285-80e7-87abeb12f74b}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Formats a terminal task failure message, optionally preserving initial FailError context, and raises. *)
+METHOD PRIVATE throwTaskFailure
+VAR_INPUT
+	sourcePOUName : STRING(255);
+	failureDescription : WSTRING(255);
+	includeInitialFailError : BOOL;
+END_VAR
+VAR
+	taskDiagnostic : TOF_Core.ERROR_MESSAGE;
+	message : TOF_Core.ERROR_MESSAGE;
+	initialMessage : TOF_Core.ERROR_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _Task.HasError THEN
+	taskDiagnostic := _Task.Error.ToString();
+ELSE
+	taskDiagnostic := _Task.StopReason.Message;
+END_IF
+
+message := "Task '";
+TOF_Core.WideStrings.TryAppendFit(targetString := message, sourceString := _Task.Name);
+TOF_Core.WideStrings.TryAppendFit(targetString := message, sourceString := "' ");
+TOF_Core.WideStrings.TryAppendFit(targetString := message, sourceString := failureDescription);
+TOF_Core.WideStrings.TryAppendFit(targetString := message, sourceString := ": ");
+TOF_Core.WideStrings.TryAppendFit(targetString := message, sourceString := taskDiagnostic);
+
+IF includeInitialFailError AND_THEN FailError.HasError THEN
+	initialMessage := FailError.TopMessage;
+	TOF_Core.WideStrings.TryAppendFit(targetString := message, sourceString := "; initial error: ");
+	TOF_Core.WideStrings.TryAppendFit(targetString := message, sourceString := initialMessage);
+END_IF
+
+TOF_Core.Exceptions.ThrowStandard(
+	sourceNamespaceName := NamespaceName,
+	sourceClassName := ClassName,
+	sourcePOUName := sourcePOUName,
 	sourcePosition := __POSITION(),
 	message := message
 );]]></ST>

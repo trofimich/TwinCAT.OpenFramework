@@ -1,0 +1,212 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1" ProductVersion="3.1.4026.21">
+  <POU Name="LogManagerReentrancyTest" Id="{1f26f3f4-6d19-444e-8392-b80de2c0162b}" SpecialFunc="None">
+    <Declaration><![CDATA[(*
+SPDX-FileCopyrightText: © 2026 Oleksandr Tiutyk <trofimich@gmail.com>
+SPDX-License-Identifier: MIT
+License: https://opensource.org/license/mit
+*)
+
+(*
+Checks that reentrant LogManager calls during filtering, backend TryLog, Execute, and AdsLogger formatting
+do not recurse into CurrentTaskLogger or the active filter.
+
+The runner task owns the fixtures and restores CurrentTaskLogger and Filter within the same synchronous call.
+*)
+
+{attribute 'no_assign'}
+{attribute 'no_explicit_call' := 'do not call this function block directly'}
+FUNCTION_BLOCK LogManagerReentrancyTest EXTENDS TOF_Testing.SingleCycleTest
+VAR_STAT
+	{attribute 'hide'}
+	_ClassName : STRING := __POUNAME();
+END_VAR
+VAR
+	_Probe : LogManagerReentrancyProbe;
+	_Backend : LoggerCaptureBackend;
+	_Queue : TOF_Loggers.QueuedLogger;
+	_QueueConfigured : BOOL;
+END_VAR]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[]]></ST>
+    </Implementation>
+    <Folder Name="Overriden methods" Id="{667be98a-46b2-49e0-977e-21b1e66d36c1}" />
+    <Property Name="ClassName" Id="{48cef0e0-003a-4ab8-857e-54b42a5311b2}">
+      <Declaration><![CDATA[// Borrows the concrete class name for the instance lifetime. Callers must not modify it.
+{attribute 'monitoring' := 'call'}
+PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{63630d21-0baf-4fd5-b328-528a335c1f92}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[ClassName REF= _ClassName;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="ExecuteTest" Id="{8989696f-8065-44fe-add6-42c50ac60d12}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(* Exercises reentrancy during TryLogMessage, ExecuteCurrentTaskLogger, ShouldLog, and AdsLogger GetMessage. *)
+METHOD PROTECTED ExecuteTest
+VAR
+	savedLogger : TOF_Core.ILogger;
+	savedFilter : TOF_Core.ILogFilter;
+	outerMessage : TOF_Core.ERROR_MESSAGE := "Outer log manager message";
+	queuedMessage : TOF_Core.ERROR_MESSAGE := "Queued outer message";
+	escaped : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF NOT _QueueConfigured THEN
+	_QueueConfigured := _Queue.Configure(backend := _Probe);
+END_IF
+
+Assert.ThatBool(actual := _QueueConfigured, message := "Queue must bind to the reentrancy probe").IsTrue();
+
+IF NOT _QueueConfigured THEN
+	RETURN;
+END_IF
+
+savedLogger := TOF_Core.LogManager.CurrentTaskLogger;
+savedFilter := TOF_Core.LogManager.Filter;
+
+__TRY
+	// 1. Reentrant call inside backend TryLogMessage redirects to built-in AdsLogger without reentering backend.
+	_Probe.ResetProbe();
+	_Probe.ReenterOnTryLog := TRUE;
+	TOF_Core.LogManager.Filter := 0;
+	TOF_Core.LogManager.CurrentTaskLogger := _Probe;
+
+	Assert.ThatBool(
+		actual := TOF_Core.LogManager.TryLogMessage(
+			message := outerMessage,
+			category := TOF_Core.LOG_CATEGORY.INFORMATION
+		),
+		message := "Outer TryLogMessage must succeed when backend triggers reentrant logging"
+	).IsTrue();
+	Assert.ThatUInt(
+		actual := _Probe.TryLogCount,
+		message := "Reentrant TryLogMessage must not reenter CurrentTaskLogger"
+	).ToBe(expected := 1);
+	Assert.ThatBool(
+		actual := _Probe.ReentryLogResult,
+		message := "Reentrant TryLogMessage must fall back to built-in AdsLogger for all categories"
+	).IsTrue();
+
+	// 2. Reentrant TryLogMessage and ExecuteCurrentTaskLogger inside queued backend Execute stay isolated.
+	_Probe.ResetProbe();
+	_Probe.ReenterOnExecute := TRUE;
+	TOF_Core.LogManager.CurrentTaskLogger := _Queue;
+	Assert.ThatBool(
+		actual := TOF_Core.LogManager.TryLogMessage(
+			message := queuedMessage,
+			category := TOF_Core.LOG_CATEGORY.INFORMATION
+		),
+		message := "Outer message must enter the queue before ExecuteCurrentTaskLogger"
+	).IsTrue();
+
+	TOF_Core.LogManager.ExecuteCurrentTaskLogger();
+	Assert.ThatUInt(
+		actual := _Probe.ExecuteCount,
+		message := "Reentrant ExecuteCurrentTaskLogger must not execute the backend a second time"
+	).ToBe(expected := 1);
+	Assert.ThatUInt(
+		actual := _Probe.TryLogCount,
+		message := "Reentrant TryLogMessage from Execute must not reenter the queued backend"
+	).ToBe(expected := 1);
+	Assert.ThatDInt(
+		actual := _Queue.PendingMessageCount,
+		message := "Reentrant TryLogMessage from Execute must not enqueue back into QueuedLogger"
+	).ToBe(expected := 0);
+	Assert.ThatBool(
+		actual := _Probe.ReentryLogResult,
+		message := "Reentrant TryLogMessage from Execute must fall back to built-in AdsLogger"
+	).IsTrue();
+
+	// 3. Reentrant TryLogMessage inside ILogFilter.ShouldLog bypasses filter and CurrentTaskLogger.
+	_Probe.ResetProbe();
+	_Backend.ResetCapture();
+	_Probe.ReenterOnFilter := TRUE;
+	_Probe.AllowFilterResult := TRUE;
+	TOF_Core.LogManager.CurrentTaskLogger := _Backend;
+	TOF_Core.LogManager.Filter := _Probe;
+
+	Assert.ThatBool(
+		actual := TOF_Core.LogManager.TryLogMessage(
+			message := outerMessage,
+			category := TOF_Core.LOG_CATEGORY.INFORMATION
+		),
+		message := "Outer TryLogMessage must proceed after reentrant filter check"
+	).IsTrue();
+	Assert.ThatUInt(
+		actual := _Probe.FilterCount,
+		message := "Reentrant logging inside ShouldLog must bypass the filter"
+	).ToBe(expected := 1);
+	Assert.ThatUInt(
+		actual := _Backend.CapturedCount,
+		message := "Reentrant logging inside ShouldLog must not be forwarded to CurrentTaskLogger"
+	).ToBe(expected := 1);
+	Assert.ThatBool(
+		actual := _Probe.ReentryLogResult,
+		message := "Reentrant logging inside ShouldLog must fall back to built-in AdsLogger"
+	).IsTrue();
+
+	// 4. Reentrant logging already inside built-in AdsLogger formatting returns FALSE without recursion.
+	_Probe.ResetProbe();
+	_Probe.ReenterOnGetMessage := TRUE;
+	TOF_Core.LogManager.Filter := 0;
+	TOF_Core.LogManager.CurrentTaskLogger := 0;
+
+	Assert.ThatBool(
+		actual := TOF_Core.LogManager.TryLogException(
+			exception := _Probe,
+			severity := TOF_Core.ERROR_SEVERITY.ERROR
+		),
+		message := "Built-in AdsLogger must complete formatting after rejecting nested reentrant logging"
+	).IsTrue();
+	Assert.ThatUInt(
+		actual := _Probe.GetMessageCount,
+		message := "Built-in AdsLogger must format the exception exactly once"
+	).ToBe(expected := 1);
+	Assert.ThatBool(
+		actual := _Probe.ReentryLogResult,
+		message := "Reentrant logging inside built-in AdsLogger must return FALSE immediately"
+	).IsFalse();
+__CATCH
+	escaped := TRUE;
+__ENDTRY
+
+_Probe.ResetProbe();
+TOF_Core.LogManager.Filter := savedFilter;
+TOF_Core.LogManager.CurrentTaskLogger := savedLogger;
+Assert.ThatBool(actual := escaped, message := "LogManager reentrancy checks must return normally").IsFalse();]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="NamespaceName" Id="{f37b6f44-078d-420a-9882-ea517fd06d71}">
+      <Declaration><![CDATA[// Borrows the compiler-initialized namespace. Callers must not modify it.
+{attribute 'monitoring' := 'call'}
+PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{fc7cfc88-a8b4-45bf-be51-5b2ae8e08eff}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[NamespaceName REF= CurrentNamespace.Name;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="OnBeforeTest" Id="{73f5c6a6-5bfc-4cbc-b4d2-e7e83db5e575}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(* Clears observations before each run. *)
+METHOD PROTECTED OnBeforeTest]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Probe.ResetProbe();
+_Backend.ResetCapture();]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="SelfSize" Id="{e53644d5-3a09-4f61-8f9d-495886a0fea9}">
+      <Declaration><![CDATA[// Reports the complete instance size in bytes, excluding separately allocated storage.
+{attribute 'monitoring' := 'call'}
+PROPERTY SelfSize : ULINT]]></Declaration>
+      <Get Name="Get" Id="{69f04f6b-9fdf-4663-8a55-78163ddd4785}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[SelfSize := XSIZEOF(THIS^);]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+  </POU>
+</TcPlcObject>

@@ -59,6 +59,7 @@ VAR
 
 	// Owns the ADS summary and JUnit document for the main runner.
 	_MainTestReporter : MainTestReporter;
+	_MainAbortLogged : BOOL;
 END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
@@ -461,6 +462,69 @@ END_CASE
 _RunLock.Leave();]]></ST>
       </Implementation>
     </Method>
+    <Method Name="logMainRunnerAbort" Id="{f4d4ee57-1db8-48b4-9157-700cf6bdfa75}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Logs an aborted main runner exception and full diagnostic message in ADS-sized chunks. *)
+METHOD PRIVATE logMainRunnerAbort
+VAR CONSTANT
+	MAX_CHUNK_CHARS : UDINT := 240;
+END_VAR
+VAR
+	messageControlMask : DWORD;
+	exceptionText : STRING(253);
+	callbackMessage : TOF_Core.ERROR_MESSAGE;
+	totalLength : UDINT;
+	offset : UDINT;
+	chunkLength : UDINT;
+	byteCount : UDINT;
+	source : POINTER TO BYTE;
+	// 240 UTF-16 code units fit below ADSLOGSTR's 253-byte limit plus the trailing null terminator.
+	chunkWords : ARRAY [0..240] OF WORD;
+	chunkText : POINTER TO WSTRING(240);
+	logChunk : STRING(253);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[messageControlMask := Tc2_System.Global_Variables.ADSLOG_MSGTYPE_ERROR
+	OR Tc2_System.Global_Variables.ADSLOG_MSGTYPE_LOG;
+exceptionText := TO_STRING(_JsonConfigurationRunner.CallbackException);
+
+Tc2_System.ADSLOGSTR(
+	msgCtrlMask := messageControlMask,
+	msgFmtStr := 'CRITICAL: _JsonConfigurationRunner aborted (exception: %s)',
+	strArg := exceptionText
+);
+
+callbackMessage := _JsonConfigurationRunner.CallbackMessage;
+totalLength := TOF_Core.WideStrings.GetLength(value := callbackMessage);
+source := ADR(callbackMessage);
+offset := 0;
+
+WHILE offset < totalLength DO
+	chunkLength := MIN(totalLength - offset, MAX_CHUNK_CHARS);
+	byteCount := chunkLength * TO_UDINT(TOF_Core.WideStrings.CharSize);
+
+	IF Tc2_System.MEMCPY(
+		destAddr := ADR(chunkWords),
+		srcAddr := source + (offset * TO_UDINT(TOF_Core.WideStrings.CharSize)),
+		n := byteCount
+	) <> byteCount
+	THEN
+		EXIT;
+	END_IF
+
+	chunkWords[chunkLength] := 0;
+	chunkText := ADR(chunkWords);
+	logChunk := TO_STRING(chunkText^);
+
+	Tc2_System.ADSLOGSTR(
+		msgCtrlMask := messageControlMask,
+		msgFmtStr := '%s',
+		strArg := logChunk
+	);
+
+	offset := offset + chunkLength;
+END_WHILE]]></ST>
+      </Implementation>
+    </Method>
     <Method Name="FB_exit" Id="{b23b40d7-1755-464f-9117-c69dfceb7023}">
       <Declaration><![CDATA[(* Releases the independent suite during non-relocating teardown of the stopped test application. *)
 METHOD FB_exit : BOOL
@@ -531,6 +595,7 @@ IF startFullRun THEN
 END_IF
 
 IF startFullRun OR_ELSE startDiagnosticRepeat THEN
+	_MainAbortLogged := FALSE;
 	_JsonConfigurationRunner.Reset();
 END_IF
 
@@ -546,6 +611,24 @@ END_IF
 
 __TRY
 	_JsonConfigurationRunner.Execute(cleanupTaskMemory := FALSE);
+
+	IF _JsonConfigurationRunner.IsFinished AND_THEN NOT _MainAbortLogged THEN
+		_MainAbortLogged := TRUE;
+
+		IF _JsonConfigurationRunner.ExitCode < TOF_Core.SignedInt32.ZERO THEN
+			logMainRunnerAbort();
+		END_IF
+	END_IF
+
+
+	IF _JsonConfigurationRunner.IsFinished AND_THEN NOT _MainAbortLogged THEN
+		_MainAbortLogged := TRUE;
+
+		IF _JsonConfigurationRunner.ExitCode < TOF_Core.SignedInt32.ZERO THEN
+			logMainRunnerAbort();
+		END_IF
+	END_IF
+
 	IF TestsFinished THEN
 		completeRun();
 	END_IF

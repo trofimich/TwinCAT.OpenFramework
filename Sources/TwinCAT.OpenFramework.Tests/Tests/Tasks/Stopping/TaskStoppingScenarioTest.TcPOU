@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="TaskStoppingScenarioTest" Id="{8c3e43e8-9e92-4119-b542-0982ecbe4ab2}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -23,22 +23,21 @@ VAR_STAT
 END_VAR
 VAR CONSTANT
 	_MaxScenarioCalls : UINT := 12;
-	_RepeatedStoppingFailures : UINT := 3;
 END_VAR
 VAR
 	_Scenario : TASK_STOPPING_TEST_SCENARIO;
 	_Task : TaskStoppingProbe(name := "TaskStoppingProbe");
-	{attribute 'no_copy'}
-	_Log : REFERENCE TO LoggerCaptureBackend;
 
 	_ExpectedReason : TOF_Tasks.TASK_STOP_REASON;
 	_ExpectedMessage : TOF_Core.ERROR_MESSAGE;
+	_ExpectedProcessingError : BOOL;
+	_ExpectedHasError : BOOL;
+	_ExpectedTopErrorMessage : TOF_Core.ERROR_MESSAGE;
+	_ExpectedRootErrorMessage : TOF_Core.ERROR_MESSAGE;
 	_ExpectedFirstStopping : UINT;
 	_ExpectedWorkCalls : UINT;
 	_ExpectedStoppingCalls : UINT;
-	_ExpectedCancelNotifications : UINT;
 	_ExecuteNumber : UINT;
-	_StoppingLogAttempts : UINT;
 	_Reused : BOOL;
 END_VAR]]></Declaration>
     <Implementation>
@@ -60,11 +59,9 @@ VAR_INPUT
 	name : WSTRING;
 	parent : TOF_Testing.ITestElement;
 	scenario : TASK_STOPPING_TEST_SCENARIO;
-	diagnosticLogger : REFERENCE TO LoggerCaptureBackend;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[_Log REF= diagnosticLogger;
-_Scenario := scenario;
+        <ST><![CDATA[_Scenario := scenario;
 _Timeout := TOF_Core.Times.MIN_VALUE;
 FB_init := TRUE;]]></ST>
       </Implementation>
@@ -80,9 +77,6 @@ END_IF
 
 _Reused := FALSE;
 _ExecuteNumber := 0;
-_StoppingLogAttempts := 0;
-_Log.ResetCapture();
-_Task.DiagnosticLogger := _Log;
 _Task.ClearObservations();
 configureScenario();
 
@@ -98,8 +92,16 @@ END_IF
 Assert.ThatBool(actual := _Task.RunningSubstate.Processing, message := "Start must enter PROCESSING").IsTrue();
 Assert.ThatUInt(actual := _Task.RunningCalls, message := "Start must defer work to Execute").ToBe(expected := 0);
 
-IF _Scenario = TASK_STOPPING_TEST_SCENARIO.CANCEL_BEFORE_EXECUTE THEN
+IF _Scenario = TASK_STOPPING_TEST_SCENARIO.CANCEL_BEFORE_EXECUTE
+	OR_ELSE _Scenario = TASK_STOPPING_TEST_SCENARIO.CANCEL_WITH_STOPPING_ERROR
+THEN
 	Assert.ThatBool(actual := _Task.Cancel(), message := "Cancel before Execute must be accepted").IsTrue();
+	Assert.ThatBool(
+		actual := _Task.RunningSubstate.Stopping
+			AND_THEN _Task.StopReason.ExternalCancel
+			AND_THEN NOT _Task.HasError,
+		message := "Cancel before Execute must freeze EXTERNAL_CANCEL immediately without error"
+	).IsTrue();
 END_IF]]></ST>
       </Implementation>
     </Method>
@@ -108,19 +110,39 @@ END_IF]]></ST>
 METHOD PRIVATE configureScenario]]></Declaration>
       <Implementation>
         <ST><![CDATA[_ExpectedReason := TOF_Tasks.TASK_STOP_REASON.WORK_DONE;
-_ExpectedMessage := "";
+_ExpectedMessage := "Work done";
+_ExpectedProcessingError := FALSE;
+_ExpectedHasError := FALSE;
+_ExpectedTopErrorMessage := "";
+_ExpectedRootErrorMessage := "";
 _ExpectedFirstStopping := 1;
 _ExpectedWorkCalls := 1;
 _ExpectedStoppingCalls := 2;
-_ExpectedCancelNotifications := 0;
 
 CASE _Scenario OF
 	TASK_STOPPING_TEST_SCENARIO.WORK_ERROR,
-	TASK_STOPPING_TEST_SCENARIO.TERMINAL_STOPPING_ERROR:
+	TASK_STOPPING_TEST_SCENARIO.EMPTY_WORK_ERROR_MESSAGE,
+	TASK_STOPPING_TEST_SCENARIO.DOUBLE_FAILURE_ERROR_AND_STOPPING_ERROR:
 		_Task.ProcessingResult := TOF_Tasks.TASK_PROCESSING_STATE.ERROR;
-		_Task.FailStopping := _Scenario = TASK_STOPPING_TEST_SCENARIO.TERMINAL_STOPPING_ERROR;
+		_Task.FailStopping := _Scenario = TASK_STOPPING_TEST_SCENARIO.DOUBLE_FAILURE_ERROR_AND_STOPPING_ERROR;
+		_Task.UseEmptyErrorMessage := _Scenario = TASK_STOPPING_TEST_SCENARIO.EMPTY_WORK_ERROR_MESSAGE;
 		_ExpectedReason := TOF_Tasks.TASK_STOP_REASON.FAILURE;
-		_ExpectedMessage := "Work result";
+		_ExpectedProcessingError := TRUE;
+		_ExpectedHasError := TRUE;
+
+		IF _Task.UseEmptyErrorMessage THEN
+			_ExpectedMessage := "Task 'TaskStoppingProbe' processing failed";
+		ELSE
+			_ExpectedMessage := "Work result";
+		END_IF
+
+		_ExpectedRootErrorMessage := _ExpectedMessage;
+
+		IF _Task.FailStopping THEN
+			_ExpectedTopErrorMessage := "Terminal stopping failure";
+		ELSE
+			_ExpectedTopErrorMessage := _ExpectedMessage;
+		END_IF
 
 	TASK_STOPPING_TEST_SCENARIO.WORK_ABORT:
 		_Task.ProcessingResult := TOF_Tasks.TASK_PROCESSING_STATE.ABORTED;
@@ -129,36 +151,40 @@ CASE _Scenario OF
 
 	TASK_STOPPING_TEST_SCENARIO.WORK_EXCEPTION,
 	TASK_STOPPING_TEST_SCENARIO.WORK_FORMATTER_EXCEPTION,
-	TASK_STOPPING_TEST_SCENARIO.FIRST_STOPPING_EXCEPTION,
-	TASK_STOPPING_TEST_SCENARIO.EMPTY_WORK_EXCEPTION_MESSAGE:
+	TASK_STOPPING_TEST_SCENARIO.EMPTY_WORK_EXCEPTION_MESSAGE,
+	TASK_STOPPING_TEST_SCENARIO.DOUBLE_FAILURE_EXCEPTION_AND_STOPPING_EXCEPTION:
 		_Task.ThrowOnRunning := TRUE;
 		_ExpectedReason := TOF_Tasks.TASK_STOP_REASON.FAILURE;
 		_ExpectedFirstStopping := 2;
 		_ExpectedMessage := "Work failure";
+		_ExpectedProcessingError := TRUE;
+		_ExpectedHasError := TRUE;
+		_ExpectedRootErrorMessage := "Work failure";
+		_ExpectedTopErrorMessage := "Work failure";
 
 		CASE _Scenario OF
 			TASK_STOPPING_TEST_SCENARIO.WORK_FORMATTER_EXCEPTION:
 				_Task.ThrowOnGetMessage := TRUE;
 				_ExpectedMessage := "Task 'TaskStoppingProbe' processing failed";
-
-			TASK_STOPPING_TEST_SCENARIO.FIRST_STOPPING_EXCEPTION:
-				_Task.ThrowOnFirstStopping := TRUE;
-				_ExpectedStoppingCalls := 3;
+				_ExpectedRootErrorMessage := _ExpectedMessage;
+				_ExpectedTopErrorMessage := _ExpectedMessage;
 
 			TASK_STOPPING_TEST_SCENARIO.EMPTY_WORK_EXCEPTION_MESSAGE:
 				_Task.ThrowWithEmptyMessage := TRUE;
 				_ExpectedMessage := "Task 'TaskStoppingProbe' processing failed";
-		END_CASE
+				_ExpectedRootErrorMessage := _ExpectedMessage;
+				_ExpectedTopErrorMessage := _ExpectedMessage;
 
-	TASK_STOPPING_TEST_SCENARIO.REPEATED_STOPPING_EXCEPTIONS:
-		_Task.ThrowOnEveryStopping := TRUE;
-		_ExpectedStoppingCalls := 2 + _RepeatedStoppingFailures;
+			TASK_STOPPING_TEST_SCENARIO.DOUBLE_FAILURE_EXCEPTION_AND_STOPPING_EXCEPTION:
+				_Task.ThrowOnStopping := TRUE;
+				_ExpectedStoppingCalls := 1;
+				_ExpectedTopErrorMessage := "Stopping exception";
+		END_CASE
 
 	TASK_STOPPING_TEST_SCENARIO.CANCEL_DURING_WORK,
 	TASK_STOPPING_TEST_SCENARIO.CANCEL_BEFORE_EXECUTE:
 		_ExpectedReason := TOF_Tasks.TASK_STOP_REASON.EXTERNAL_CANCEL;
 		_ExpectedMessage := "Cancelled by external logic";
-		_ExpectedCancelNotifications := 1;
 
 		IF _Scenario = TASK_STOPPING_TEST_SCENARIO.CANCEL_DURING_WORK THEN
 			_Task.ProcessingResult := TOF_Tasks.TASK_PROCESSING_STATE.BUSY;
@@ -167,8 +193,48 @@ CASE _Scenario OF
 			_ExpectedWorkCalls := 0;
 		END_IF
 
-	TASK_STOPPING_TEST_SCENARIO.RESET_IN_NOTIFICATION:
-		_Task.ResetOnAfterStop := TRUE;
+	TASK_STOPPING_TEST_SCENARIO.WORK_DONE_WITH_STOPPING_ERROR,
+	TASK_STOPPING_TEST_SCENARIO.EMPTY_STOPPING_ERROR_MESSAGE:
+		_Task.FailStopping := TRUE;
+		_Task.UseEmptyErrorMessage := _Scenario = TASK_STOPPING_TEST_SCENARIO.EMPTY_STOPPING_ERROR_MESSAGE;
+		_ExpectedReason := TOF_Tasks.TASK_STOP_REASON.WORK_DONE;
+		_ExpectedMessage := "Work done";
+		_ExpectedHasError := TRUE;
+
+		IF _Task.UseEmptyErrorMessage THEN
+			_ExpectedTopErrorMessage := "Task 'TaskStoppingProbe' stopping failed";
+		ELSE
+			_ExpectedTopErrorMessage := "Terminal stopping failure";
+		END_IF
+
+		_ExpectedRootErrorMessage := _ExpectedTopErrorMessage;
+
+	TASK_STOPPING_TEST_SCENARIO.CANCEL_WITH_STOPPING_ERROR:
+		_Task.FailStopping := TRUE;
+		_ExpectedReason := TOF_Tasks.TASK_STOP_REASON.EXTERNAL_CANCEL;
+		_ExpectedMessage := "Cancelled by external logic";
+		_ExpectedWorkCalls := 0;
+		_ExpectedHasError := TRUE;
+		_ExpectedTopErrorMessage := "Terminal stopping failure";
+		_ExpectedRootErrorMessage := "Terminal stopping failure";
+
+	TASK_STOPPING_TEST_SCENARIO.ABORT_WITH_STOPPING_EXCEPTION,
+	TASK_STOPPING_TEST_SCENARIO.STOPPING_FORMATTER_EXCEPTION:
+		_Task.ProcessingResult := TOF_Tasks.TASK_PROCESSING_STATE.ABORTED;
+		_Task.ThrowOnStopping := TRUE;
+		_ExpectedReason := TOF_Tasks.TASK_STOP_REASON.INTERNAL_ABORT;
+		_ExpectedMessage := "Work result";
+		_ExpectedStoppingCalls := 1;
+		_ExpectedHasError := TRUE;
+
+		IF _Scenario = TASK_STOPPING_TEST_SCENARIO.STOPPING_FORMATTER_EXCEPTION THEN
+			_Task.ThrowOnGetMessage := TRUE;
+			_ExpectedTopErrorMessage := "Task 'TaskStoppingProbe' stopping failed";
+		ELSE
+			_ExpectedTopErrorMessage := "Stopping exception";
+		END_IF
+
+		_ExpectedRootErrorMessage := _ExpectedTopErrorMessage;
 END_CASE]]></ST>
       </Implementation>
     </Method>
@@ -204,11 +270,10 @@ _Task.ThrowOnGetMessage := FALSE;]]></ST>
       </Implementation>
     </Method>
     <Method Name="ExecuteTest" Id="{c94db4a5-3db5-4e16-bc80-9955e8e455b2}" FolderPath="Overriden methods\">
-      <Declaration><![CDATA[(* Drives one numbered Execute and observes phase, logging and callback order. *)
+      <Declaration><![CDATA[(* Drives one numbered Execute and observes phase and callback order. *)
 METHOD PROTECTED ExecuteTest : TOF_Testing.TEST_CYCLE_RESULT
 VAR
 	stopCallsBefore : UINT;
-	attemptsBefore : UINT;
 	refuseReason : TOF_Core.ERROR_MESSAGE;
 END_VAR]]></Declaration>
       <Implementation>
@@ -222,7 +287,6 @@ END_IF
 
 _Task.ExecuteNumber := _ExecuteNumber;
 stopCallsBefore := _Task.StoppingCalls;
-attemptsBefore := _Log.AttemptCount;
 _Task.Execute();
 
 IF _Scenario = TASK_STOPPING_TEST_SCENARIO.CANCEL_DURING_WORK AND_THEN _ExecuteNumber = 1 THEN
@@ -232,7 +296,6 @@ END_IF
 
 IF _Task.State.Running THEN
 	Assert.ThatBool(actual := _Task.RunningSubstate.Stopping, message := "The task must be stopping").IsTrue();
-	Assert.ThatUInt(actual := _Task.AfterStopCalls, message := "No notification while stopping").ToBe(expected := 0);
 	Assert.ThatBool(actual := _Task.Reset(), message := "Reset must refuse a running task").IsFalse();
 	Assert.ThatBool(
 		actual := _Task.Cancel(refuseReason => refuseReason),
@@ -240,30 +303,29 @@ IF _Task.State.Running THEN
 	).IsFalse();
 	Assert.ThatBool(actual := refuseReason <> "", message := "Cancel refusal must explain the phase").IsTrue();
 	Assert.ThatBool(
-		actual := _Task.OriginalStopReason.Value = _ExpectedReason,
-		message := "Late cancellation must preserve the initial reason"
+		actual := _Task.StopReason.Value = _ExpectedReason,
+		message := "Late cancellation and refused Reset must preserve StopReason"
 	).IsTrue();
 	Assert.ThatWideString(
-		actual := _Task.OriginalStopReason.Message,
-		message := "Late cancellation must preserve the initial diagnostic"
+		actual := _Task.StopReason.Message,
+		message := "Late cancellation and refused Reset must preserve StopReason.Message"
 	).ToBe(expected := _ExpectedMessage);
+	Assert.ThatBool(
+		actual := _Task.HasError = _ExpectedProcessingError,
+		message := "HasError during STOPPING must match processing outcome and survive refused commands"
+	).IsTrue();
+	Assert.ThatBool(actual := _Task.Succeeded, message := "Running task must report Succeeded FALSE").IsFalse();
 
-	IF _Scenario = TASK_STOPPING_TEST_SCENARIO.REPEATED_STOPPING_EXCEPTIONS
-		AND_THEN _Task.ThrowOnEveryStopping
-	THEN
-		Assert.ThatUInt(
-			actual := _Task.CompletedCleanupSteps,
-			message := "A thrown stopping hook must not complete a step"
-		).ToBe(expected := 0);
-		_StoppingLogAttempts := _StoppingLogAttempts + (_Log.AttemptCount - attemptsBefore);
-
-		IF _Task.StoppingCalls = _RepeatedStoppingFailures THEN
-			Assert.ThatUInt(
-				actual := _StoppingLogAttempts,
-				message := "Only the first stopping exception may attempt a log"
-			).ToBe(expected := 1);
-			_Task.ThrowOnEveryStopping := FALSE;
-		END_IF
+	IF _ExpectedProcessingError THEN
+		Assert.ThatWideString(
+			actual := _Task.Error.TopMessage,
+			message := "Processing Error must be populated already on entry to STOPPING"
+		).ToBe(expected := _ExpectedRootErrorMessage);
+	ELSE
+		Assert.ThatBool(
+			actual := _Task.Error.Empty,
+			message := "Stopping without processing error must keep Error empty until stopping fails"
+		).IsTrue();
 	END_IF
 END_IF
 
@@ -287,8 +349,10 @@ ELSIF _Scenario = TASK_STOPPING_TEST_SCENARIO.WORK_DONE AND_THEN NOT _Reused THE
 		RETURN;
 	END_IF
 
-	Assert.ThatWideString(actual := _Task.FinalStopReason.Message, message := "Reset clears the final diagnostic")
+	Assert.ThatWideString(actual := _Task.StopReason.Message, message := "Reset clears StopReason.Message")
 		.ToBe(expected := "");
+	Assert.ThatBool(actual := _Task.HasError, message := "Reset clears HasError").IsFalse();
+	Assert.ThatBool(actual := _Task.Succeeded, message := "READY task must report Succeeded FALSE").IsFalse();
 	_Task.ClearObservations();
 	_ExecuteNumber := 0;
 	_Reused := TRUE;
@@ -298,14 +362,17 @@ ELSIF _Scenario = TASK_STOPPING_TEST_SCENARIO.WORK_DONE AND_THEN NOT _Reused THE
 	ELSE
 		RecordFailure(message := "The same task must start again after Reset");
 	END_IF
+ELSIF _Scenario = TASK_STOPPING_TEST_SCENARIO.WORK_ERROR THEN
+	checkErrorClearedOnReset();
 END_IF]]></ST>
       </Implementation>
     </Method>
     <Method Name="checkFinalObservations" Id="{1b6ea751-8e8c-40f1-b034-85bf0dfce9b7}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(* Observes the final state and confirms that an idle Execute cannot retry stopping. *)
+      <Declaration><![CDATA[(* Observes STOPPED state, StopReason, Error, Succeeded, and confirms refused commands do not mutate Error. *)
 METHOD PRIVATE checkFinalObservations
 VAR
-	expectedFinalMessage : TOF_Core.ERROR_MESSAGE;
+	expectedSucceeded : BOOL;
+	refuseReason : TOF_Core.ERROR_MESSAGE;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[Assert.ThatUInt(actual := _Task.RunningCalls, message := "Number of ordinary work callbacks")
@@ -314,50 +381,76 @@ Assert.ThatUInt(actual := _Task.FirstStoppingExecute, message := "Execute number
 	.ToBe(expected := _ExpectedFirstStopping);
 Assert.ThatUInt(actual := _Task.StoppingCalls, message := "Number of stopping callbacks, including throws")
 	.ToBe(expected := _ExpectedStoppingCalls);
-Assert.ThatUInt(actual := _Task.AfterStopExecute, message := "OnAfterStop must run on the terminal Execute")
-	.ToBe(expected := _ExpectedFirstStopping + _ExpectedStoppingCalls - 1);
-Assert.ThatUInt(actual := _Task.CancelNotifications, message := "Number of accepted cancellation callbacks")
-	.ToBe(expected := _ExpectedCancelNotifications);
+
+Assert.ThatBool(actual := _Task.State.Stopped, message := "Stopping must finish in STOPPED").IsTrue();
 Assert.ThatBool(
-	actual := _Task.CancelSawOriginalReason = (_ExpectedCancelNotifications > 0),
-	message := "OnCancelRequest must observe the frozen original cancellation"
+	actual := _Task.StopReason.Value = _ExpectedReason,
+	message := "StopReason must remain the cause recorded on entry to STOPPING"
 ).IsTrue();
+Assert.ThatWideString(actual := _Task.StopReason.Message, message := "StopReason.Message")
+	.ToBe(expected := _ExpectedMessage);
+Assert.ThatBool(actual := _Task.HasError = _ExpectedHasError, message := "HasError must match failure outcome")
+	.IsTrue();
+Assert.ThatBool(actual := _Task.Error.HasError = _ExpectedHasError, message := "Error.HasError must match HasError")
+	.IsTrue();
 
-IF _Task.ResetOnAfterStop THEN
-	Assert.ThatBool(actual := _Task.State.Ready, message := "OnAfterStop can reset the completed task").IsTrue();
-ELSE
-	Assert.ThatBool(actual := _Task.State.Stopped, message := "Stopping must finish in STOPPED").IsTrue();
+expectedSucceeded := _ExpectedReason = TOF_Tasks.TASK_STOP_REASON.WORK_DONE AND_THEN NOT _ExpectedHasError;
+Assert.ThatBool(actual := _Task.Succeeded = expectedSucceeded, message := "Succeeded must reflect clean WORK_DONE")
+	.IsTrue();
+
+IF _ExpectedHasError THEN
 	Assert.ThatBool(
-		actual := _Task.OriginalStopReason.Value = _ExpectedReason,
-		message := "Terminal stopping must preserve the original reason"
+		actual := _Task.Error.Severity = TOF_Core.ERROR_SEVERITY.ERROR,
+		message := "Task errors must use ERROR severity"
 	).IsTrue();
-	Assert.ThatWideString(actual := _Task.OriginalStopReason.Message, message := "Original diagnostic")
-		.ToBe(expected := _ExpectedMessage);
+	Assert.ThatWideString(actual := _Task.Error.TopMessage, message := "Error.TopMessage")
+		.ToBe(expected := _ExpectedTopErrorMessage);
+	Assert.ThatWideString(actual := _Task.Error.RootMessage, message := "Error.RootMessage")
+		.ToBe(expected := _ExpectedRootErrorMessage);
 
-	IF _Scenario = TASK_STOPPING_TEST_SCENARIO.TERMINAL_STOPPING_ERROR THEN
-		Assert.ThatBool(actual := _Task.FinalStopReason.Failure, message := "Terminal stopping error must fail").IsTrue();
-		expectedFinalMessage := "Terminal stopping failure";
-	ELSE
+	IF _Scenario = TASK_STOPPING_TEST_SCENARIO.DOUBLE_FAILURE_ERROR_AND_STOPPING_ERROR
+		OR_ELSE _Scenario = TASK_STOPPING_TEST_SCENARIO.DOUBLE_FAILURE_EXCEPTION_AND_STOPPING_EXCEPTION
+	THEN
 		Assert.ThatBool(
-			actual := _Task.FinalStopReason.Value = _ExpectedReason,
-			message := "Completed stopping must publish the original result"
+			actual := _Task.Error.TopSource <> _Task.Error.RootSource,
+			message := "Double failure must distinguish TopSource and RootSource"
 		).IsTrue();
-		expectedFinalMessage := _ExpectedMessage;
-
-		IF _ExpectedReason = TOF_Tasks.TASK_STOP_REASON.WORK_DONE THEN
-			expectedFinalMessage := "Work done";
-		END_IF
 	END_IF
-
-	Assert.ThatWideString(actual := _Task.FinalStopReason.Message, message := "Final diagnostic")
-		.ToBe(expected := expectedFinalMessage);
+ELSE
+	Assert.ThatBool(actual := _Task.Error.Empty, message := "Non-error stop must leave Error empty").IsTrue();
 END_IF
 
-Assert.ThatBool(actual := _Task.Cancel(), message := "Cancellation cannot be accepted after termination").IsFalse();
+Assert.ThatBool(
+	actual := _Task.Cancel(refuseReason => refuseReason),
+	message := "Cancellation cannot be accepted after termination"
+).IsFalse();
+Assert.ThatBool(
+	actual := _Task.Start(refuseReason => refuseReason),
+	message := "Start cannot be accepted in STOPPED"
+).IsFalse();
+Assert.ThatBool(
+	actual := _Task.HasError = _ExpectedHasError AND_THEN _Task.StopReason.Value = _ExpectedReason,
+	message := "Refused Cancel and Start must not alter HasError or StopReason"
+).IsTrue();
+Assert.ThatWideString(actual := _Task.Error.TopMessage, message := "Refused commands must preserve Error.TopMessage")
+	.ToBe(expected := _ExpectedTopErrorMessage);
+
 _Task.Execute();
 Assert.ThatUInt(actual := _Task.StoppingCalls, message := "Idle Execute must not retry stopping")
-	.ToBe(expected := _ExpectedStoppingCalls);
-Assert.ThatUInt(actual := _Task.AfterStopCalls, message := "OnAfterStop fires once per run").ToBe(expected := 1);]]></ST>
+	.ToBe(expected := _ExpectedStoppingCalls);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="checkErrorClearedOnReset" Id="{92be6376-55e5-45b9-b07e-7747b7f6a699}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Verifies that Reset clears Error and StopReason after a failed run. *)
+METHOD PRIVATE checkErrorClearedOnReset]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[Assert.ThatBool(actual := _Task.Reset(), message := "Failed stopped task must accept Reset").IsTrue();
+Assert.ThatBool(actual := _Task.State.Ready, message := "Reset must return task to READY").IsTrue();
+Assert.ThatBool(actual := _Task.StopReason.WorkDone, message := "Reset must restore default WORK_DONE").IsTrue();
+Assert.ThatWideString(actual := _Task.StopReason.Message, message := "Reset must clear StopReason.Message")
+	.ToBe(expected := "");
+Assert.ThatBool(actual := _Task.HasError, message := "Reset must clear HasError").IsFalse();
+Assert.ThatBool(actual := _Task.Error.Empty, message := "Reset must clear Error").IsTrue();]]></ST>
       </Implementation>
     </Method>
     <Method Name="checkResetRefusal" Id="{547a8327-2ba8-406a-80ed-320dc752eae5}" FolderPath="Service methods\">
@@ -406,12 +499,11 @@ END_VAR]]></Declaration>
         <ST><![CDATA[_Task.ProcessingResult := TOF_Tasks.TASK_PROCESSING_STATE.DONE;
 _Task.ThrowOnBeforeStart := FALSE;
 _Task.ThrowOnRunning := FALSE;
-_Task.ThrowOnFirstStopping := FALSE;
-_Task.ThrowOnEveryStopping := FALSE;
+_Task.ThrowOnStopping := FALSE;
 _Task.ThrowOnReset := FALSE;
 _Task.ThrowOnGetMessage := FALSE;
 _Task.ThrowWithEmptyMessage := FALSE;
-_Task.ResetOnAfterStop := FALSE;
+_Task.UseEmptyErrorMessage := FALSE;
 _Task.FailStopping := FALSE;
 
 __TRY
@@ -447,9 +539,7 @@ END_IF
 IF NOT _Task.State.Ready THEN
 	reportCleanupFailure(message := "The probe must return to READY after cleanup");
 	RETURN;
-END_IF
-
-_Task.DiagnosticLogger := 0;]]></ST>
+END_IF]]></ST>
       </Implementation>
     </Method>
     <Method Name="reportCleanupFailure" Id="{20b7b4fa-9f12-4ff5-904f-922f35f4b3c7}" FolderPath="Service methods\">

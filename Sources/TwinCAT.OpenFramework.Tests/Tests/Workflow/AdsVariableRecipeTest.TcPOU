@@ -28,12 +28,17 @@ VAR
 	_WriteWorkflow : TOF_Workflow.Workflow;
 	_Read : TOF_Workflow.ReadAdsVariableActivity(workflow := _ReadWorkflow);
 	_Write : TOF_Workflow.WriteAdsVariableActivity(workflow := _WriteWorkflow);
+	_ReadWriteWorkflow : TOF_Workflow.Workflow;
+	_ReadWrite : TOF_Workflow.ReadWriteAdsVariableActivity(workflow := _ReadWriteWorkflow);
+	_StringWorkflow : TOF_Workflow.Workflow;
+	_StringRead : TOF_Workflow.ReadAdsVariableActivity(workflow := _StringWorkflow);
 	_Reader : TOF_JSON.JsonConfigurationReader;
 	_Writer : TOF_JSON.JsonConfigurationWriter;
 	_Loader : TOF_Workflow.WorkflowLoader;
 	_Document : TOF_Core.JSON_DOCUMENT;
-	_InitialReadArray : ARRAY [0..2] OF DINT := [5, -12, 640];
+	_InitialReadValue : DINT := 640;
 	_InitialValue : DINT;
+	_InitialStringValue : STRING(32) := 'RecipeText';
 	_Configured : BOOL;
 END_VAR]]></Declaration>
     <Implementation>
@@ -135,9 +140,12 @@ PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF NOT _Configured THEN
 	_ReadWorkflow.CreateLocalVariableFromBuffer(
-		name := 'Buffer', typeName := 'DINT', initialData := ADR(_InitialReadArray), elementCount := 3
+		name := 'Buffer', typeName := 'DINT', initialData := ADR(_InitialReadValue)
 	);
 	_WriteWorkflow.CreateLocalVariable(name := 'Value', initialValue := _InitialValue);
+	_ReadWriteWorkflow.CreateLocalVariable(name := 'Outgoing', initialValue := _InitialValue);
+	_ReadWriteWorkflow.CreateLocalVariable(name := 'Incoming', initialValue := _InitialValue);
+	_StringWorkflow.CreateLocalVariable(name := 'Text', initialValue := _InitialStringValue);
 	_Read.ConfigureBySymbolPath(
 		amsNetId := _RemoteNetId, amsPort := _Port, symbolPath := _RemoteSymbol,
 		targetVariableName := 'Buffer', adsTimeout := _Timeout
@@ -146,14 +154,26 @@ PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
 		amsNetId := '', amsPort := _Port, indexGroup := _Group, indexOffset := 0,
 		sourceVariableName := 'Value', adsTimeout := _Timeout
 	);
+	_ReadWrite.ConfigureBySymbolPath(
+		amsNetId := _RemoteNetId, amsPort := _Port, symbolPath := _RemoteSymbol,
+		sourceVariableName := 'Outgoing', targetVariableName := 'Incoming', adsTimeout := _Timeout
+	);
+	_StringRead.ConfigureBySymbolPath(
+		amsNetId := _RemoteNetId, amsPort := _Port, symbolPath := _RemoteSymbol,
+		targetVariableName := 'Text', adsTimeout := _Timeout
+	);
 	_ReadWorkflow.SetRootActivity(rootActivity := _Read);
 	_WriteWorkflow.SetRootActivity(rootActivity := _Write);
+	_ReadWriteWorkflow.SetRootActivity(rootActivity := _ReadWrite);
+	_StringWorkflow.SetRootActivity(rootActivity := _StringRead);
 	_Configured := TRUE;
 END_IF
 
 rejectEmptyPath();
 verifyRoundTrip(source := _ReadWorkflow, readsValue := TRUE);
-verifyRoundTrip(source := _WriteWorkflow, readsValue := FALSE);]]></ST>
+verifyRoundTrip(source := _WriteWorkflow, readsValue := FALSE);
+verifyReadWriteRoundTrip(source := _ReadWriteWorkflow);
+verifyStringRoundTrip(source := _StringWorkflow);]]></ST>
       </Implementation>
     </Method>
     <Property Name="NamespaceName" Id="{3c54aefe-7fb5-4f5b-b475-0f5705aa700c}">
@@ -219,7 +239,7 @@ VAR
 	readRole : TOF_Workflow.IReadAdsVariableActivity;
 	writeRole : TOF_Workflow.IWriteAdsVariableActivity;
 	ownedScope : TOF_Workflow.IOwnedVariableScope;
-	arrayValue : TOF_Core.GENERIC_VALUE;
+	bufferValue : TOF_Core.GENERIC_VALUE;
 	loadedConfiguration : TOF_Core.IConfigurationSerializable;
 	owned : TOF_Core.IObject;
 	exceptionCode : __SYSTEM.ExceptionCode;
@@ -248,10 +268,10 @@ __TRY
 		).IsTrue();
 
 		IF __QUERYINTERFACE(loaded, ownedScope) THEN
-			arrayValue := ownedScope.GetOwnedVariableElement(name := 'Buffer', index := 2);
-			Assert.ThatBool(actual := arrayValue.AsDInt() = 640, message := "Recipe restores the array payload").IsTrue();
+			bufferValue := ownedScope.GetOwnedVariableElement(name := 'Buffer');
+			Assert.ThatBool(actual := bufferValue.AsDInt() = 640, message := "Recipe restores the scalar payload").IsTrue();
 		ELSE
-			RecordFailure(message := "The loaded workflow must expose its owned array");
+			RecordFailure(message := "The loaded workflow must expose its owned variable");
 		END_IF
 	ELSE
 		Assert.ThatBool(
@@ -280,6 +300,136 @@ __ENDTRY
 Assert.ThatBool(
 	actual := TOF_Core.Memory.TryReleaseDynamicObject(instance := owned),
 	message := "Release the dynamically loaded ADS recipe"
+).IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="verifyReadWriteRoundTrip" Id="{6dc2860a-1b52-425f-a771-f2990819ba96}">
+      <Declaration><![CDATA[METHOD PRIVATE verifyReadWriteRoundTrip
+VAR_INPUT
+	source : TOF_Core.IConfigurationSerializable;
+END_VAR
+VAR
+	loaded : TOF_Workflow.IWorkflow;
+	root : TOF_Workflow.IActivity;
+	readWriteRole : TOF_Workflow.IReadWriteAdsVariableActivity;
+	loadedConfiguration : TOF_Core.IConfigurationSerializable;
+	owned : TOF_Core.IObject;
+	exceptionCode : __SYSTEM.ExceptionCode;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Writer.Serialize(source := source, document := _Document);
+loaded := _Loader.Load(reader := _Reader, root := _Reader.Parse(document := _Document));
+Assert.ThatBool(
+	actual := loaded <> 0 AND_THEN loaded.Configured,
+	message := "ADS read-write recipe must load a configured workflow"
+).IsTrue();
+
+IF loaded = 0 THEN
+	RETURN;
+END_IF
+
+owned := loaded;
+
+__TRY
+	root := loaded.RootActivity;
+
+	Assert.ThatBool(
+		actual := __QUERYINTERFACE(root, readWriteRole)
+			AND_THEN readWriteRole.SourceVariableName = 'Outgoing'
+			AND_THEN readWriteRole.TargetVariableName = 'Incoming',
+		message := "Read-write recipe must restore the role and both workflow variables"
+	).IsTrue();
+
+	IF __QUERYINTERFACE(loaded, loadedConfiguration) THEN
+		_Writer.Serialize(source := loadedConfiguration, document := _Document);
+		checkFields(readsValue := TRUE);
+	ELSE
+		RecordFailure(message := "Loaded ADS read-write workflow is not serializable");
+	END_IF
+__CATCH(exceptionCode)
+	TOF_Core.Memory.TryReleaseDynamicObject(instance := owned);
+	TOF_Core.ExceptionManager.ReThrowLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	RETURN;
+__ENDTRY
+
+Assert.ThatBool(
+	actual := TOF_Core.Memory.TryReleaseDynamicObject(instance := owned),
+	message := "Release the dynamically loaded ADS read-write recipe"
+).IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="verifyStringRoundTrip" Id="{237c94ad-34d3-48e9-924c-6c711027a2e6}">
+      <Declaration><![CDATA[METHOD PRIVATE verifyStringRoundTrip
+VAR_INPUT
+	source : TOF_Core.IConfigurationSerializable;
+END_VAR
+VAR
+	loaded : TOF_Workflow.IWorkflow;
+	root : TOF_Workflow.IActivity;
+	readRole : TOF_Workflow.IReadAdsVariableActivity;
+	ownedScope : TOF_Workflow.IOwnedVariableScope;
+	textValue : TOF_Core.GENERIC_VALUE;
+	loadedConfiguration : TOF_Core.IConfigurationSerializable;
+	owned : TOF_Core.IObject;
+	exceptionCode : __SYSTEM.ExceptionCode;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Writer.Serialize(source := source, document := _Document);
+loaded := _Loader.Load(reader := _Reader, root := _Reader.Parse(document := _Document));
+Assert.ThatBool(
+	actual := loaded <> 0 AND_THEN loaded.Configured,
+	message := "ADS string recipe must load a configured workflow"
+).IsTrue();
+
+IF loaded = 0 THEN
+	RETURN;
+END_IF
+
+owned := loaded;
+
+__TRY
+	root := loaded.RootActivity;
+
+	Assert.ThatBool(
+		actual := __QUERYINTERFACE(root, readRole) AND_THEN readRole.TargetVariableName = 'Text',
+		message := "String recipe must restore the read role and target workflow variable"
+	).IsTrue();
+
+	IF __QUERYINTERFACE(loaded, ownedScope) THEN
+		textValue := ownedScope.GetOwnedVariableElement(name := 'Text');
+		Assert.ThatBool(
+			actual := textValue.Size = SIZEOF(_InitialStringValue) AND_THEN textValue.AsString255() = _InitialStringValue,
+			message := "Recipe restores the STRING capacity and payload"
+		).IsTrue();
+	ELSE
+		RecordFailure(message := "The loaded ADS string workflow must expose its owned variable");
+	END_IF
+
+	IF __QUERYINTERFACE(loaded, loadedConfiguration) THEN
+		_Writer.Serialize(source := loadedConfiguration, document := _Document);
+		checkFields(readsValue := TRUE);
+	ELSE
+		RecordFailure(message := "Loaded ADS string workflow is not serializable");
+	END_IF
+__CATCH(exceptionCode)
+	TOF_Core.Memory.TryReleaseDynamicObject(instance := owned);
+	TOF_Core.ExceptionManager.ReThrowLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	RETURN;
+__ENDTRY
+
+Assert.ThatBool(
+	actual := TOF_Core.Memory.TryReleaseDynamicObject(instance := owned),
+	message := "Release the dynamically loaded ADS string recipe"
 ).IsTrue();]]></ST>
       </Implementation>
     </Method>

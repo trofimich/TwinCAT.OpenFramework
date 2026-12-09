@@ -1,0 +1,279 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="AdsPhaseBoundaryTest" Id="{c4626516-16a1-4e26-92fb-0220443a3056}" SpecialFunc="None">
+    <Declaration><![CDATA[(*
+SPDX-FileCopyrightText: © 2026 Oleksandr Tiutyk <trofimich@gmail.com>
+SPDX-License-Identifier: MIT
+License: https://opensource.org/license/mit
+*)
+
+(* Verifies cancel, suspend/resume, and timeout between READING_SYMBOL_INFO and EXCHANGING_DATA. *)
+
+{attribute 'no_assign'}
+{attribute 'no_explicit_call' := 'do not call this function block directly'}
+FUNCTION_BLOCK AdsPhaseBoundaryTest EXTENDS TOF_Testing.MultiCycleTest
+VAR_STAT
+	{attribute 'hide'}
+	_ClassName : STRING := __POUNAME();
+END_VAR
+VAR CONSTANT
+	_SymbolPath : STRING(255) := 'AdsVariableTestGlobals.Value';
+	_AdsTimeout : TIME := T#1S;
+	_TestBudget : ULINT := 200000000; // 20 seconds in F_GetTaskTime units of 100 ns.
+	_ExecutionLimit : TIME := T#100MS;
+	_TimeoutWaitTicks : ULINT := 1500000; // 150 milliseconds in F_GetTaskTime units of 100 ns.
+	_StepCancel : USINT := 0;
+	_StepSuspendWait : USINT := 1;
+	_StepResumeFinish : USINT := 2;
+	_StepTimeoutReachExchange : USINT := 3;
+	_StepTimeoutWaitExpiry : USINT := 4;
+END_VAR
+VAR
+	{attribute 'hide'}
+	_Workflow : TOF_Workflow.Workflow;
+	{attribute 'hide'}
+	_Probe : AdsPhaseBoundaryProbe(workflow := _Workflow);
+	{attribute 'hide'}
+	_Port : Tc2_System.T_AmsPort;
+	{attribute 'hide'}
+	_Deadline : ULINT;
+	{attribute 'hide'}
+	_PhaseEnteredAt : ULINT;
+	{attribute 'hide'}
+	_Step : USINT;
+	{attribute 'hide'}
+	_ProbeStarted : BOOL;
+END_VAR]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[]]></ST>
+    </Implementation>
+    <Folder Name="Overriden methods" Id="{ab02f98b-b8ea-4d23-9594-c476840c21da}" />
+    <Folder Name="Service methods" Id="{0466cbc8-5c18-44a6-9c01-c88918dfd054}" />
+    <Method Name="advanceUntilExchangePhase" Id="{6791e26b-bff2-4cea-8132-dd19f0979323}" FolderPath="Service methods\">
+      <Declaration><![CDATA[METHOD PRIVATE advanceUntilExchangePhase : BOOL]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Probe.Execute();
+
+IF _Probe.ObservedPhase = TOF_Workflow.ADS_REQUEST_PHASE.EXCHANGING_DATA THEN
+	Assert.ThatBool(
+		actual := _Probe.SendRequestCalls = 0
+			AND_THEN _Probe.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING,
+		message := "Entering EXCHANGING_DATA must leave the data request unstarted until the next scan"
+	).IsTrue();
+	advanceUntilExchangePhase := TRUE;
+	RETURN;
+END_IF
+
+IF NOT _Probe.Busy THEN
+	RecordFailure(message := "ADS probe stopped before reaching the data exchange phase boundary");
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="ClassName" Id="{d0ec3dbb-16cb-4406-9c89-e949da5c014c}">
+      <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
+PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{2a74f5e2-a997-4bc7-a562-94bc0e3d190e}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[ClassName REF= _ClassName;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="ExecuteTest" Id="{73e00681-30b5-435d-8b24-3e3179fede96}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[METHOD PROTECTED ExecuteTest : TOF_Testing.TEST_CYCLE_RESULT
+VAR
+	now : ULINT;
+	exceptionCode : __SYSTEM.ExceptionCode;
+	exception : TOF_Core.IException;
+	timeout : TOF_Core.ITimeoutException;
+	timeoutRaised : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.BUSY;
+now := Tc2_System.F_GetTaskTime();
+
+IF now >= _Deadline THEN
+	RecordFailure(message := "ADS phase boundary test exceeded its deadline");
+	ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.DONE;
+	RETURN;
+END_IF
+
+CASE _Step OF
+	_StepCancel:
+		IF NOT _ProbeStarted THEN
+			startScenario(executionLimit := TOF_Core.Times.MIN_VALUE);
+		END_IF
+
+		IF NOT advanceUntilExchangePhase() THEN
+			RETURN;
+		END_IF
+
+		Assert.ThatBool(
+			actual := _Probe.RequestCancel(reason := "Cancel between ADS phases"),
+			message := "Probe must accept cancel between READING_SYMBOL_INFO and EXCHANGING_DATA"
+		).IsTrue();
+		_Probe.Execute();
+		Assert.ThatBool(
+			actual := _Probe.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_CANCELLED
+				AND_THEN _Probe.ObservedPhase = TOF_Workflow.ADS_REQUEST_PHASE.IDLE
+				AND_THEN _Probe.SendRequestCalls = 0 AND_THEN _Probe.PublishCount = 0,
+			message := "Cancel before first data request must settle without calling SendRequest or PublishResult"
+		).IsTrue();
+		resetProbe();
+		_Step := _StepSuspendWait;
+
+	_StepSuspendWait:
+		IF NOT _ProbeStarted THEN
+			startScenario(executionLimit := TOF_Core.Times.MIN_VALUE);
+		END_IF
+
+		IF NOT advanceUntilExchangePhase() THEN
+			RETURN;
+		END_IF
+
+		Assert.ThatBool(
+			actual := _Probe.RequestSuspend(),
+			message := "Probe must accept suspend between READING_SYMBOL_INFO and EXCHANGING_DATA"
+		).IsTrue();
+		_Probe.Execute();
+		Assert.ThatBool(
+			actual := _Probe.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_SUSPENDED
+				AND_THEN _Probe.ObservedPhase = TOF_Workflow.ADS_REQUEST_PHASE.IDLE
+				AND_THEN _Probe.SendRequestCalls = 0 AND_THEN _Probe.PublishCount = 0,
+			message := "Suspend before first data request must settle without calling SendRequest"
+		).IsTrue();
+		Assert.ThatBool(
+			actual := _Probe.RequestStart(),
+			message := "Suspended probe must accept resume"
+		).IsTrue();
+		_Step := _StepResumeFinish;
+
+	_StepResumeFinish:
+		_Probe.Execute();
+
+		IF _Probe.Busy THEN
+			RETURN;
+		END_IF
+
+		Assert.ThatBool(
+			actual := _Probe.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED
+				AND_THEN _Probe.ObservedPhase = TOF_Workflow.ADS_REQUEST_PHASE.IDLE
+				AND_THEN _Probe.SendRequestCalls = 1 AND_THEN _Probe.PublishCount = 1,
+			message := "Resumed probe must re-run symbol lookup cleanly and complete one data request"
+		).IsTrue();
+		resetProbe();
+		_Step := _StepTimeoutReachExchange;
+
+	_StepTimeoutReachExchange:
+		IF NOT _ProbeStarted THEN
+			startScenario(executionLimit := _ExecutionLimit);
+		END_IF
+
+		IF NOT advanceUntilExchangePhase() THEN
+			RETURN;
+		END_IF
+
+		_PhaseEnteredAt := now;
+		_Step := _StepTimeoutWaitExpiry;
+
+	_StepTimeoutWaitExpiry:
+		IF now - _PhaseEnteredAt < _TimeoutWaitTicks THEN
+			RETURN;
+		END_IF
+
+		__TRY
+			_Probe.Execute();
+		__CATCH(exceptionCode)
+			TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+			exception := TOF_Core.ExceptionManager.GetLastException(
+				exceptionCode := exceptionCode,
+				catchPointNamespaceName := NamespaceName,
+				catchPointPOUName := __POUNAME(),
+				catchPointPosition := __POSITION()
+			);
+			timeoutRaised := exception <> 0 AND_THEN __QUERYINTERFACE(exception, timeout);
+		__ENDTRY
+
+		Assert.ThatBool(
+			actual := timeoutRaised
+				AND_THEN _Probe.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED
+				AND_THEN _Probe.ObservedPhase = TOF_Workflow.ADS_REQUEST_PHASE.IDLE
+				AND_THEN _Probe.SendRequestCalls = 0 AND_THEN _Probe.PublishCount = 0,
+			message := "Timeout between ADS phases must fail without calling SendRequest or PublishResult"
+		).IsTrue();
+		resetProbe();
+		ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.DONE;
+END_CASE]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="NamespaceName" Id="{aaf4f453-0a71-4ff7-af8b-7edfda5d52e3}">
+      <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
+PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{e7699f75-8339-4518-869a-1ff581150d10}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[NamespaceName REF= CurrentNamespace.Name;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="OnAfterTest" Id="{b455108a-922c-4df3-a7c0-8caadcad662e}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[METHOD PROTECTED OnAfterTest]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _Probe.Busy AND_THEN _Probe.CancellingAllowed THEN
+	_Probe.RequestCancel(reason := "ADS phase boundary test teardown");
+	_Probe.Execute();
+END_IF
+
+IF _Probe.ResettingAllowed THEN
+	_Probe.RequestReset();
+	_Probe.Execute();
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="OnBeforeTest" Id="{d2e2bdcf-8644-4f7e-9d0c-d6bbe47986f7}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[METHOD PROTECTED OnBeforeTest]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Timeout := T#0S;
+_Port := TO_UINT(TwinCAT_SystemInfoVarList._AppInfo.AdsPort);
+_Deadline := Tc2_System.F_GetTaskTime() + _TestBudget;
+_Step := _StepCancel;
+_ProbeStarted := FALSE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="resetProbe" Id="{a9c4b07a-e467-4050-9909-a55999c53268}" FolderPath="Service methods\">
+      <Declaration><![CDATA[METHOD PRIVATE resetProbe]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[Assert.ThatBool(actual := _Probe.RequestReset(), message := "Settled probe must accept reset").IsTrue();
+_Probe.Execute();
+Assert.ThatBool(
+	actual := _Probe.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY,
+	message := "Probe must return to PASSIVE_READY after reset"
+).IsTrue();
+_ProbeStarted := FALSE;]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="SelfSize" Id="{659cb8aa-631b-4711-8791-b8dd7819f09b}">
+      <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
+PROPERTY SelfSize : ULINT]]></Declaration>
+      <Get Name="Get" Id="{eaada9d2-4445-43a9-a054-ab3b382fdf6f}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[SelfSize := XSIZEOF(THIS^);]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="startScenario" Id="{f6b571ad-e9b6-4966-809c-47964753b02e}" FolderPath="Service methods\">
+      <Declaration><![CDATA[METHOD PRIVATE startScenario
+VAR_INPUT
+	executionLimit : TIME;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Probe.ResetCounters();
+_Probe.ExecutionTimeout := executionLimit;
+_Probe.ConfigureSymbol(amsPort := _Port, symbolPath := _SymbolPath, adsTimeout := _AdsTimeout);
+_ProbeStarted := _Probe.RequestStart();
+Assert.ThatBool(actual := _ProbeStarted, message := "Configured ADS probe must accept Start").IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+  </POU>
+</TcPlcObject>
