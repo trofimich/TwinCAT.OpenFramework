@@ -119,9 +119,9 @@ If you create your own custom exception class with extra fields, override `Clone
 A simple way to think about the difference:
 
 * **`Exception` is an event.** It happens at a specific moment to stop the current operation and jump to a `__CATCH` block. It is temporary and lives only until end-of-cycle cleanup (`DynamicMemoryManager.CleanupMemory()`). Do not store `IException` references across cycles or pass them to another PLC task.
-* **`ERROR` is a state.** `TOF_Core.ERROR` (a data function block extending `READ_ONLY_ERROR`) stores copied error details — `Severity`, `TopMessage`, `RootMessage`, `TopSource`, `RootSource`, `LocalTimestamp`, and `UtcTimestamp` (along with `HasError`, `Empty`, `ToString()`, and `Clear()`) — with no reference back to the original exception object. It stays valid across PLC cycles until your code clears or replaces it, making it suitable for component fault state, HMI display, and long-term diagnostics.
+* **`ERROR` is a state.** `TOF_Core.ERROR` (a data function block extending `READ_ONLY_ERROR`) stores copied error details — `Severity`, `TopMessage`, `RootMessage`, `TopSource`, `RootSource`, `LocalTimestamp`, and `UtcTimestamp` (along with `HasError`, `Empty`, `ToString()`, `FillSingle()`, `Fill()`, `CopyFrom()`, `Merge()`, `SetTop()`, `SetSeverity()`, and `Clear()`) — with no reference back to the original exception object. It stays valid across PLC cycles until your code clears or replaces it, making it suitable for component fault state, HMI display, and long-term diagnostics.
 
-In short: throw an **`Exception`** when something goes wrong right now; catch it and call `caughtException.ToError(...)` when you want to keep that failure as an **`ERROR`** state across future PLC cycles.
+In short: throw an **`Exception`** when something goes wrong right now; catch it and call `caughtException.ToError(...)` when you want to keep that failure as an **`ERROR`** state across future PLC cycles. To build or wrap a diagnostic snapshot directly without throwing, use `FillSingle` for an initial single-layer failure, `CopyFrom` or `Fill` to copy a full snapshot, `Merge` to record an initial failure or wrap only the outer layer when one is already present, and `SetTop` to replace only the outer layer while keeping `RootSource` and `RootMessage`.
 
 ---
 

@@ -274,8 +274,17 @@ and their integration with `Loggers`. [Tasks and Timers checks](../../Audit/VALI
   `RemoveEmptyDirectory`, `CheckDirectoryExists`, `CreateDirectoryIfNotExists`, `RemoveEmptyDirectoryIfExists`) drain
   the pending native FB in `OnStopping` until `NOT bBusy` (with a one-shot abort edge for enumeration where needed)
   without starting new I/O.
-- `SetFileHandleResource` allows setting/clearing the binding only in `READY`; for a detached `STOPPED` child the
-  caller must perform `Reset`.
+- `IFileHandleResourceBindingTarget.SetFileHandleResource` (internal, used by `FileContentManager.Enqueue`) and
+  `IFileContentTask.ClearFileBinding` allow setting/clearing the binding only in `READY` (raising
+  `InvalidStateException` otherwise); for a detached `STOPPED` child the caller must perform `Reset`.
+- `FileContentManager.Enqueue` validates the child (`ArgumentNotSpecifiedException`, `InvalidStateException` if not
+  `READY`, `ArgumentTypeNotSupportedException`) before inserting into the queue and binds `FileHandleResource` only
+  after insertion succeeds.
+- Configuration property setters on `FileContentManager` and all `FileSystem` tasks require `State.Ready` (raising
+  `InvalidStateException` otherwise); `FileContentManager.Reset` clears the queue while preserving all configured
+  inputs (`FilePath`, `ModeFlags`, `PathType`, `AmsNetId`, `Timeout`), matching all standalone tasks.
+- `IFileSystemTask.AmsNetId` is read-only at the interface level: standalone file/directory tasks expose a writable
+  `AmsNetId` property on their concrete FBs, while `FileContentTask` reads `AmsNetId` from its bound `FileHandleResource`.
 - `WriteBytes` checks `cbWrite = cbWriteLen`; a short write without `bError` produces `ERROR`/`FAILURE` diagnostics
   without automatic completion of the write.
 - **Preparation for online change**: active file tasks, `FileContentManager`, `SimpleTextFileLogger` and `QueuedLogger`

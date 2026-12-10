@@ -111,7 +111,7 @@ For example, while `outerSerializer` is inside `WritePrefix`:
 | --- | --- |
 | Write the prefix through the supplied SAX writer | Supported |
 | Call Serialize/TrySerialize or Deserialize/TryDeserialize on `outerSerializer` | Not allowed (the same serializer is already busy) |
-| Read or change `outerSerializer.DecimalPlaces` | Not allowed while serialization is running |
+| Read `outerSerializer.DecimalPlaces` or call `SetDecimalPlaces` | Not allowed while serialization is running |
 | Convert an independent structure with `nestedSerializer` and a separate buffer | Supported if that serializer is idle and belongs to this task |
 
 Keep the outer input data and output buffer unchanged and untouched by other code

@@ -53,8 +53,7 @@ online change. If you follow the steps above, files are already closed long befo
 ## Resume safely after online change
 
 Keep new file requests paused until your tasks are ready again. Save any results you
-still need before resetting. Reset a stopped `FileContentManager`, restore its settings
-(including `FilePath`, which `Reset()` clears), prepare its child tasks, and add them
+still need before resetting. Reset a stopped `FileContentManager`, check or update its settings, prepare its child tasks, and add them
 back to the queue before calling `Start()`. Note that resetting the manager clears the
 queue — it does **not** reset the child tasks themselves. Set `StopWhenNoPendingTasks`
 back to your normal operating value before restarting.

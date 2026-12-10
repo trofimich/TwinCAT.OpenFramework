@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="ErrorMutationTest" Id="{10aa415e-d1c9-4451-a5f3-c39a5efb14b0}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -8,9 +8,10 @@ License: https://opensource.org/license/mit
 *)
 
 (*
-Checks public ERROR snapshot mutations: Fill, SetTimestamps, SetTop, SetSource, SetSeverity, SetMessage, and Clear.
+Checks public ERROR snapshot mutations: Fill, FillSingle, CopyFrom, Merge, SetTop, SetSeverity, and Clear.
 
-Uses local ERROR instances and deterministic timestamps with no hardware or dynamic allocations.
+Uses local ERROR instances and deterministic timestamps with no hardware. The invalid-reference CopyFrom and Merge
+checks exercise ArgumentNotSpecifiedException via ExceptionManager within the same task cycle.
 *)
 
 {attribute 'no_assign'}
@@ -25,29 +26,40 @@ END_VAR]]></Declaration>
     </Implementation>
     <Folder Name="Overriden methods" Id="{aff6bbc7-9235-47cc-a422-6b1dd8dddb9b}" />
     <Method Name="ExecuteTest" Id="{cb389452-4132-4c38-b181-6c241ceb461a}" FolderPath="Overriden methods\">
-      <Declaration><![CDATA[// Verifies atomic Fill, SetTimestamps, SetTop preservation of Root* and Severity, and Clear restoration.
+      <Declaration><![CDATA[// Verifies Fill, FillSingle, CopyFrom, Merge, SetTop, SetSeverity, and Clear contracts.
 METHOD PROTECTED ExecuteTest
 VAR CONSTANT
 	INITIAL_LOCAL : LDATE_AND_TIME := LDT#2026-12-09-10:00:00;
 	INITIAL_UTC : LDATE_AND_TIME := LDT#2026-12-09-09:00:00;
-	UPDATED_LOCAL : LDATE_AND_TIME := LDT#2026-12-09-11:15:30;
-	UPDATED_UTC : LDATE_AND_TIME := LDT#2026-12-09-10:15:30;
+	SINGLE_LOCAL : LDATE_AND_TIME := LDT#2026-12-09-11:15:30;
+	SINGLE_UTC : LDATE_AND_TIME := LDT#2026-12-09-10:15:30;
 	TOP_LOCAL : LDATE_AND_TIME := LDT#2026-12-09-12:30:45;
 	TOP_UTC : LDATE_AND_TIME := LDT#2026-12-09-11:30:45;
 END_VAR
 VAR
 	snapshot : TOF_Core.ERROR;
-	builtError : TOF_Core.ERROR;
+	singleError : TOF_Core.ERROR;
+	copiedError : TOF_Core.ERROR;
+	mergedError : TOF_Core.ERROR;
+	emptySource : TOF_Core.ERROR;
+	emptyTopError : TOF_Core.ERROR;
 	initialTopMessage : TOF_Core.ERROR_MESSAGE := "Initial outer failure";
 	initialRootMessage : TOF_Core.ERROR_MESSAGE := "Initial root cause";
-	longTopMessage : TOF_Core.ERROR_MESSAGE;
-	builtMessage : TOF_Core.ERROR_MESSAGE := "Built failure";
+	longMessage : TOF_Core.ERROR_MESSAGE;
+	singleMessage : TOF_Core.ERROR_MESSAGE := "Single-layer failure";
+	wrappedMessage : TOF_Core.ERROR_MESSAGE := "Outer wrap failure";
+	sourceFormattingError : TOF_Core.ERROR;
+	nullErrorPtr : POINTER TO TOF_Core.ERROR;
+	exceptionCode : __SYSTEM.ExceptionCode;
+	caught : TOF_Core.IException;
+	argumentException : TOF_Core.IArgumentNotSpecifiedException;
+	rejectedInvalidRef : BOOL;
 	messageWords : POINTER TO WORD;
 	i : UDINT;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[// Build a 300-character message to confirm SetTop handles ERROR_MESSAGE beyond 255 characters.
-messageWords := ADR(longTopMessage);
+        <ST><![CDATA[// Build a 300-character message to confirm ERROR_MESSAGE operations preserve length beyond 255 characters.
+messageWords := ADR(longMessage);
 
 FOR i := 0 TO 299 DO
 	messageWords[i] := WORD#16#0041;
@@ -55,6 +67,7 @@ END_FOR
 
 messageWords[300] := 0;
 
+// 1. Fill populates all seven fields atomically.
 snapshot.Fill(
 	severity := TOF_Core.ERROR_SEVERITY.CRITICAL,
 	topSource := 'Outer.Source',
@@ -81,70 +94,325 @@ Assert.ThatLongDateTime(actual := snapshot.LocalTimestamp, message := "Fill must
 Assert.ThatLongDateTime(actual := snapshot.UtcTimestamp, message := "Fill must store UtcTimestamp")
 	.ToBe(expected := INITIAL_UTC);
 
-snapshot.SetTimestamps(localTimestamp := UPDATED_LOCAL, utcTimestamp := UPDATED_UTC);
+// 2. SetSeverity updates only Severity and leaves all other fields and timestamps intact.
+snapshot.SetSeverity(severity := TOF_Core.ERROR_SEVERITY.ERROR);
 
-Assert.ThatLongDateTime(actual := snapshot.LocalTimestamp, message := "SetTimestamps must update LocalTimestamp")
-	.ToBe(expected := UPDATED_LOCAL);
-Assert.ThatLongDateTime(actual := snapshot.UtcTimestamp, message := "SetTimestamps must update UtcTimestamp")
-	.ToBe(expected := UPDATED_UTC);
 Assert.ThatBool(
-	actual := snapshot.Severity = TOF_Core.ERROR_SEVERITY.CRITICAL
-		AND_THEN snapshot.TopSource = 'Outer.Source'
+	actual := snapshot.Severity = TOF_Core.ERROR_SEVERITY.ERROR,
+	message := "SetSeverity must update Severity"
+).IsTrue();
+Assert.ThatBool(
+	actual := snapshot.TopSource = 'Outer.Source'
 		AND_THEN snapshot.RootSource = 'Root.Source'
 		AND_THEN snapshot.TopMessage = "Initial outer failure"
-		AND_THEN snapshot.RootMessage = "Initial root cause",
-	message := "SetTimestamps must preserve Severity, sources, and messages"
+		AND_THEN snapshot.RootMessage = "Initial root cause"
+		AND_THEN snapshot.LocalTimestamp = INITIAL_LOCAL
+		AND_THEN snapshot.UtcTimestamp = INITIAL_UTC,
+	message := "SetSeverity must preserve sources, messages, and timestamps"
 ).IsTrue();
 
+// 3. SetTop replaces the outer layer while preserving Root* and Severity.
 snapshot.SetTop(
 	topSource := 'Secondary.Source',
-	topMessage := longTopMessage,
+	topMessage := longMessage,
 	localTimestamp := TOP_LOCAL,
 	utcTimestamp := TOP_UTC
 );
 
 Assert.ThatString(actual := snapshot.TopSource, message := "SetTop must update TopSource")
 	.ToBe(expected := 'Secondary.Source');
-Assert.ThatBool(actual := snapshot.TopMessage = longTopMessage, message := "SetTop must preserve full 300-char TopMessage")
+Assert.ThatBool(actual := snapshot.TopMessage = longMessage, message := "SetTop must preserve full 300-char TopMessage")
 	.IsTrue();
 Assert.ThatLongDateTime(actual := snapshot.LocalTimestamp, message := "SetTop must update LocalTimestamp")
 	.ToBe(expected := TOP_LOCAL);
 Assert.ThatLongDateTime(actual := snapshot.UtcTimestamp, message := "SetTop must update UtcTimestamp")
 	.ToBe(expected := TOP_UTC);
 Assert.ThatBool(
-	actual := snapshot.Severity = TOF_Core.ERROR_SEVERITY.CRITICAL
+	actual := snapshot.Severity = TOF_Core.ERROR_SEVERITY.ERROR
 		AND_THEN snapshot.RootSource = 'Root.Source'
 		AND_THEN snapshot.RootMessage = "Initial root cause",
 	message := "SetTop must preserve Severity, RootSource, and RootMessage"
 ).IsTrue();
 
-builtError.SetSource(sourceNamespaceName := 'TestNs', sourceClassName := 'TestClass', sourcePOUName := 'TestPOU');
-builtError.SetSeverity(severity := TOF_Core.ERROR_SEVERITY.CRITICAL);
-builtError.SetMessage(message := builtMessage);
-builtError.SetTimestamps(localTimestamp := INITIAL_LOCAL, utcTimestamp := INITIAL_UTC);
+// 4. SetTop on an empty ERROR keeps RootSource and RootMessage empty.
+emptyTopError.SetTop(
+	topSource := 'OnlyTop.Source',
+	topMessage := wrappedMessage,
+	localTimestamp := TOP_LOCAL,
+	utcTimestamp := TOP_UTC
+);
 
 Assert.ThatBool(
-	actual := builtError.HasError
-		AND_THEN builtError.Severity = TOF_Core.ERROR_SEVERITY.CRITICAL
-		AND_THEN builtError.TopSource = 'TestNs.TestClass.TestPOU'
-		AND_THEN builtError.RootSource = 'TestNs.TestClass.TestPOU'
-		AND_THEN builtError.TopMessage = "Built failure"
-		AND_THEN builtError.RootMessage = "Built failure"
-		AND_THEN builtError.LocalTimestamp = INITIAL_LOCAL
-		AND_THEN builtError.UtcTimestamp = INITIAL_UTC,
-	message := "Set* methods must compose a complete ERROR snapshot"
+	actual := emptyTopError.HasError
+		AND_THEN emptyTopError.TopSource = 'OnlyTop.Source'
+		AND_THEN emptyTopError.TopMessage = "Outer wrap failure"
+		AND_THEN emptyTopError.RootSource = ''
+		AND_THEN emptyTopError.RootMessage = ""
+		AND_THEN emptyTopError.Severity = TOF_Core.ERROR_SEVERITY.ERROR,
+	message := "SetTop on an empty ERROR must leave Root fields empty and preserve Severity"
 ).IsTrue();
 
-builtError.Clear();
+// 5. FillSingle sets identical Top and Root diagnostics and overwrites any prior layered state.
+singleError.Fill(
+	severity := TOF_Core.ERROR_SEVERITY.CRITICAL,
+	topSource := 'Old.Top',
+	rootSource := 'Old.Root',
+	topMessage := initialTopMessage,
+	rootMessage := initialRootMessage,
+	localTimestamp := INITIAL_LOCAL,
+	utcTimestamp := INITIAL_UTC
+);
+
+singleError.FillSingle(
+	severity := TOF_Core.ERROR_SEVERITY.ERROR,
+	sourceNamespaceName := 'TestNs',
+	sourceClassName := 'TestClass',
+	sourcePOUName := 'TestPOU',
+	message := longMessage,
+	localTimestamp := SINGLE_LOCAL,
+	utcTimestamp := SINGLE_UTC
+);
+
 Assert.ThatBool(
-	actual := builtError.Empty
-		AND_THEN NOT builtError.HasError
-		AND_THEN builtError.Severity = TOF_Core.ERROR_SEVERITY.ERROR
-		AND_THEN builtError.TopSource = ''
-		AND_THEN builtError.RootSource = ''
-		AND_THEN builtError.RootMessage = ""
-		AND_THEN builtError.LocalTimestamp = TOF_Core.LongDateAndTimes.EPOCH
-		AND_THEN builtError.UtcTimestamp = TOF_Core.LongDateAndTimes.EPOCH,
+	actual := singleError.HasError
+		AND_THEN singleError.Severity = TOF_Core.ERROR_SEVERITY.ERROR
+		AND_THEN singleError.TopSource = 'TestNs.TestClass.TestPOU'
+		AND_THEN singleError.RootSource = 'TestNs.TestClass.TestPOU'
+		AND_THEN singleError.TopMessage = longMessage
+		AND_THEN singleError.RootMessage = longMessage
+		AND_THEN singleError.LocalTimestamp = SINGLE_LOCAL
+		AND_THEN singleError.UtcTimestamp = SINGLE_UTC,
+	message := "FillSingle must set Top = Root, preserve >255 chars, and overwrite prior layered state"
+).IsTrue();
+
+// 6. FillSingle formats sources cleanly when some or all components are empty.
+sourceFormattingError.FillSingle(
+	severity := TOF_Core.ERROR_SEVERITY.ERROR,
+	sourceNamespaceName := '',
+	sourceClassName := 'OnlyClass',
+	sourcePOUName := 'OnlyPOU',
+	message := singleMessage,
+	localTimestamp := SINGLE_LOCAL,
+	utcTimestamp := SINGLE_UTC
+);
+Assert.ThatString(
+	actual := sourceFormattingError.TopSource,
+	message := "FillSingle must omit an empty namespace without leading dots"
+).ToBe(expected := 'OnlyClass.OnlyPOU');
+
+sourceFormattingError.FillSingle(
+	severity := TOF_Core.ERROR_SEVERITY.ERROR,
+	sourceNamespaceName := 'OnlyNs',
+	sourceClassName := '',
+	sourcePOUName := 'OnlyPOU',
+	message := singleMessage,
+	localTimestamp := SINGLE_LOCAL,
+	utcTimestamp := SINGLE_UTC
+);
+Assert.ThatString(
+	actual := sourceFormattingError.TopSource,
+	message := "FillSingle must omit an empty class name without double dots"
+).ToBe(expected := 'OnlyNs.OnlyPOU');
+
+sourceFormattingError.FillSingle(
+	severity := TOF_Core.ERROR_SEVERITY.ERROR,
+	sourceNamespaceName := '',
+	sourceClassName := '',
+	sourcePOUName := '',
+	message := singleMessage,
+	localTimestamp := SINGLE_LOCAL,
+	utcTimestamp := SINGLE_UTC
+);
+Assert.ThatBool(
+	actual := sourceFormattingError.TopSource = '' AND_THEN sourceFormattingError.RootSource = '',
+	message := "FillSingle with empty source components must clear TopSource and RootSource"
+).IsTrue();
+
+// 7. FillSingle followed by SetTop preserves the single-layer root while replacing the outer layer.
+singleError.FillSingle(
+	severity := TOF_Core.ERROR_SEVERITY.CRITICAL,
+	sourceNamespaceName := 'RootNs',
+	sourceClassName := 'RootClass',
+	sourcePOUName := 'RootPOU',
+	message := singleMessage,
+	localTimestamp := SINGLE_LOCAL,
+	utcTimestamp := SINGLE_UTC
+);
+singleError.SetTop(
+	topSource := 'Outer.Caller',
+	topMessage := wrappedMessage,
+	localTimestamp := TOP_LOCAL,
+	utcTimestamp := TOP_UTC
+);
+
+Assert.ThatBool(
+	actual := singleError.Severity = TOF_Core.ERROR_SEVERITY.CRITICAL
+		AND_THEN singleError.TopSource = 'Outer.Caller'
+		AND_THEN singleError.TopMessage = "Outer wrap failure"
+		AND_THEN singleError.RootSource = 'RootNs.RootClass.RootPOU'
+		AND_THEN singleError.RootMessage = "Single-layer failure"
+		AND_THEN singleError.LocalTimestamp = TOP_LOCAL
+		AND_THEN singleError.UtcTimestamp = TOP_UTC,
+	message := "SetTop after FillSingle must keep the root cause and severity while replacing the outer layer"
+).IsTrue();
+
+// 8. CopyFrom copies all fields independently, handles >255 chars, and supports self-copy.
+copiedError.CopyFrom(source := snapshot);
+snapshot.Clear();
+
+Assert.ThatBool(
+	actual := copiedError.HasError
+		AND_THEN copiedError.Severity = TOF_Core.ERROR_SEVERITY.ERROR
+		AND_THEN copiedError.TopSource = 'Secondary.Source'
+		AND_THEN copiedError.RootSource = 'Root.Source'
+		AND_THEN copiedError.TopMessage = longMessage
+		AND_THEN copiedError.RootMessage = "Initial root cause"
+		AND_THEN copiedError.LocalTimestamp = TOP_LOCAL
+		AND_THEN copiedError.UtcTimestamp = TOP_UTC,
+	message := "CopyFrom must copy all 7 fields independently of subsequent source mutations"
+).IsTrue();
+
+copiedError.CopyFrom(source := copiedError);
+Assert.ThatBool(
+	actual := copiedError.TopMessage = longMessage AND_THEN copiedError.RootSource = 'Root.Source',
+	message := "Self-copy in CopyFrom must preserve all fields"
+).IsTrue();
+
+// 9. CopyFrom rejects an invalid reference with ArgumentNotSpecifiedException without mutating the target.
+nullErrorPtr := 0;
+rejectedInvalidRef := FALSE;
+
+__TRY
+	copiedError.CopyFrom(source := nullErrorPtr^);
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejectedInvalidRef := caught <> 0 AND_THEN __QUERYINTERFACE(caught, argumentException);
+__ENDTRY
+
+caught := 0;
+argumentException := 0;
+
+Assert.ThatBool(
+	actual := rejectedInvalidRef,
+	message := "CopyFrom must reject an invalid reference with ArgumentNotSpecifiedException"
+).IsTrue();
+Assert.ThatBool(
+	actual := copiedError.Severity = TOF_Core.ERROR_SEVERITY.ERROR
+		AND_THEN copiedError.TopSource = 'Secondary.Source'
+		AND_THEN copiedError.RootSource = 'Root.Source'
+		AND_THEN copiedError.TopMessage = longMessage
+		AND_THEN copiedError.RootMessage = "Initial root cause"
+		AND_THEN copiedError.LocalTimestamp = TOP_LOCAL
+		AND_THEN copiedError.UtcTimestamp = TOP_UTC,
+	message := "Rejected CopyFrom must leave target fields untouched"
+).IsTrue();
+
+// 10. Merge into an empty ERROR copies all fields; merging an empty source is a no-op.
+mergedError.Merge(source := emptySource);
+Assert.ThatBool(
+	actual := mergedError.Empty,
+	message := "Merging an empty source into an empty ERROR must leave it empty"
+).IsTrue();
+
+mergedError.Merge(source := copiedError);
+Assert.ThatBool(
+	actual := mergedError.HasError
+		AND_THEN mergedError.Severity = TOF_Core.ERROR_SEVERITY.ERROR
+		AND_THEN mergedError.TopSource = 'Secondary.Source'
+		AND_THEN mergedError.RootSource = 'Root.Source'
+		AND_THEN mergedError.TopMessage = longMessage
+		AND_THEN mergedError.RootMessage = "Initial root cause"
+		AND_THEN mergedError.LocalTimestamp = TOP_LOCAL
+		AND_THEN mergedError.UtcTimestamp = TOP_UTC,
+	message := "Merge into an empty ERROR must copy all 7 fields from source"
+).IsTrue();
+
+// 11. Merge into a nonempty ERROR replaces only Top* and timestamps while keeping Root* and Severity.
+singleError.FillSingle(
+	severity := TOF_Core.ERROR_SEVERITY.CRITICAL,
+	sourceNamespaceName := 'WrapNs',
+	sourceClassName := 'WrapClass',
+	sourcePOUName := 'WrapPOU',
+	message := singleMessage,
+	localTimestamp := SINGLE_LOCAL,
+	utcTimestamp := SINGLE_UTC
+);
+mergedError.Merge(source := singleError);
+Assert.ThatBool(
+	actual := mergedError.Severity = TOF_Core.ERROR_SEVERITY.ERROR
+		AND_THEN mergedError.TopSource = 'WrapNs.WrapClass.WrapPOU'
+		AND_THEN mergedError.TopMessage = "Single-layer failure"
+		AND_THEN mergedError.RootSource = 'Root.Source'
+		AND_THEN mergedError.RootMessage = "Initial root cause"
+		AND_THEN mergedError.LocalTimestamp = SINGLE_LOCAL
+		AND_THEN mergedError.UtcTimestamp = SINGLE_UTC,
+	message := "Merge into a nonempty ERROR must preserve Root* and Severity while updating Top* and timestamps"
+).IsTrue();
+
+mergedError.Merge(source := emptySource);
+Assert.ThatBool(
+	actual := mergedError.TopSource = 'WrapNs.WrapClass.WrapPOU'
+		AND_THEN mergedError.TopMessage = "Single-layer failure"
+		AND_THEN mergedError.RootSource = 'Root.Source',
+	message := "Merging an empty source into a nonempty ERROR must leave all fields intact"
+).IsTrue();
+
+mergedError.Merge(source := mergedError);
+Assert.ThatBool(
+	actual := mergedError.TopSource = 'WrapNs.WrapClass.WrapPOU'
+		AND_THEN mergedError.RootSource = 'Root.Source'
+		AND_THEN mergedError.Severity = TOF_Core.ERROR_SEVERITY.ERROR,
+	message := "Self-merge must preserve all fields"
+).IsTrue();
+
+rejectedInvalidRef := FALSE;
+
+__TRY
+	mergedError.Merge(source := nullErrorPtr^);
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejectedInvalidRef := caught <> 0 AND_THEN __QUERYINTERFACE(caught, argumentException);
+__ENDTRY
+
+caught := 0;
+argumentException := 0;
+
+Assert.ThatBool(
+	actual := rejectedInvalidRef,
+	message := "Merge must reject an invalid reference with ArgumentNotSpecifiedException"
+).IsTrue();
+Assert.ThatBool(
+	actual := mergedError.TopSource = 'WrapNs.WrapClass.WrapPOU'
+		AND_THEN mergedError.TopMessage = "Single-layer failure"
+		AND_THEN mergedError.RootSource = 'Root.Source'
+		AND_THEN mergedError.RootMessage = "Initial root cause"
+		AND_THEN mergedError.LocalTimestamp = SINGLE_LOCAL
+		AND_THEN mergedError.UtcTimestamp = SINGLE_UTC
+		AND_THEN mergedError.Severity = TOF_Core.ERROR_SEVERITY.ERROR,
+	message := "Rejected Merge must leave target fields untouched"
+).IsTrue();
+
+// 12. Clear resets all fields and restores ERROR severity and EPOCH timestamps.
+copiedError.Clear();
+Assert.ThatBool(
+	actual := copiedError.Empty
+		AND_THEN NOT copiedError.HasError
+		AND_THEN copiedError.Severity = TOF_Core.ERROR_SEVERITY.ERROR
+		AND_THEN copiedError.TopSource = ''
+		AND_THEN copiedError.RootSource = ''
+		AND_THEN copiedError.RootMessage = ""
+		AND_THEN copiedError.LocalTimestamp = TOF_Core.LongDateAndTimes.EPOCH
+		AND_THEN copiedError.UtcTimestamp = TOF_Core.LongDateAndTimes.EPOCH,
 	message := "Clear must reset all ERROR fields and timestamps to defaults"
 ).IsTrue();]]></ST>
       </Implementation>

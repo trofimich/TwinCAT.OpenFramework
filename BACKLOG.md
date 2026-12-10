@@ -177,3 +177,7 @@ Status of LightsStateName P3 — STRING(32) is implemented for full phase names 
   A reader of the public guide gets a dead link. Update both paths and re-check the remaining guide links after the move.
   The `#L301` suffix in the local `Audit/Reports/loggers-audit-2026-11-04.md` reference is not a resolvable anchor on GitHub;
   it stays acceptable as a local working reference.
+
+## Automation API review · 2026-12-10
+
+- [x] **P2 — `IAutomationRunner` missing diagnostics and `InitializationErrorMessage` representation.** Resolved on owner decision (2026-12-10): removed `ReadUnhandledException` and `VAR_OUTPUT InitializationErrorMessage`, implemented `TOF_Core.IErrorProvider` (`HasError`, `Error`) on `AutomationRunner` and `IAutomationRunner`, added `SystemDataWaitTime` to `IAutomationRunner`, and switched `AutomationRunner.Execute` to contain all non-OOM cycle/cleanup errors into terminal `INVALID` while preserving terminal OOM propagation. [Runner](Sources/TwinCAT.OpenFramework.Automation/AutomationRunner/AutomationRunner.TcPOU) · [Interface](Sources/TwinCAT.OpenFramework.Automation/AutomationRunner/IAutomationRunner.TcIO) · [Decision](Docs/Decisions/Exceptions.md#automation-runner-invalid-containment-2026-12-10)

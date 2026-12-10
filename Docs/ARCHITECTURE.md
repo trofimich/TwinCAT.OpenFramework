@@ -20,9 +20,12 @@ boundaries between subsystems; detailed contracts live beside the declarations i
     forbidden), a hash backend in `Dictionary`/`UniqueDataSet`, `HasAllocationFailed` checks in Try methods, an
     optional default `CompareTo` in `List.Sort`, and `IEnumerable.CreateEnumerator` cursors with explicit release.
 - **`Automation` (`TOF_Automation`)**: `MAIN → AutomationRunner → AutomationController<N> / CompositeAutomationComponent<N> / LeafAutomationComponent`.
-  - `AutomationRunner` takes the root array in `FB_init`, has `INITIALIZING`, `RUNNING`, `INVALID` states, runs
+  - `AutomationRunner` (`IAutomationRunner` extending `TOF_Core.IExecutable` and `TOF_Core.IErrorProvider`) takes the
+    root array in `FB_init`, has `WAITING_FOR_SYSTEM_DATA`, `INITIALIZING`, `RUNNING`, and `INVALID` states, runs
     without nesting in one task, and on every `Execute()` services `System.Execute()`,
-    `LogManager.ExecuteCurrentTaskLogger()`, `DynamicMemoryManager.RaiseIfAllocationFailed()` and task cleanup.
+    `LogManager.ExecuteCurrentTaskLogger()`, `DynamicMemoryManager.RaiseIfAllocationFailed()`, and task cleanup.
+    Non-OOM root failures and uncaught non-OOM cycle/cleanup exceptions are contained by transitioning permanently
+    to `INVALID` and recording a `CRITICAL` snapshot in `Error`; only terminal OOM escapes `Execute()`.
   - The fixed tree is validated before initialization hooks (mandatory constructor-bound `Parent`, non-zero and
     unique `Children` slots).
   - Controller cycle-service hooks (`OnCycleStart` / `OnCycleEnd` for `IAutomationControllerPlugin` /

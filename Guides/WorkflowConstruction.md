@@ -508,7 +508,7 @@ For a larger example with a custom activity and named variables, see
 
 Move the body of the former `OnConfigure()` override to the owner's explicit build
 method and invoke it before publishing the workflow for use. If the subclass uses
-`InitializeVariables` or the execution hooks, it may still use those overrides.
+`OnInitializeVariables` or the execution hooks, it may still use those overrides.
 
 Use `Workflows.IsTransitionAllowed` to query the workflow state table and
 `Workflows.FormatAllowedTargetStateNames` to include the permitted targets in diagnostics.

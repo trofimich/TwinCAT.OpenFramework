@@ -19,10 +19,10 @@
   invariants, and report the scenario and failed condition in diagnostics.
 - Finish cleanup before reporting test completion (or use an independent cleanup driver), report cleanup failures
   without masking the original failure, and verify physical native release independently when contracted.
-- Cover new behavior and fixed defects with tests in the same change (include them in the plan; plan approval
-  authorizes them). If the framework cannot cover a case, note the limitation in the plan and propose a manual check
-  for `Audit/VALIDATION.md`. Record notable coverage decisions and authorized isolated mutation-check results in
-  the thematic journal.
+- Cover new behavior and fixed defects with tests within the task (as a separate micro-step during incremental work;
+  include them in the plan, as plan approval authorizes them). If the framework cannot cover a case, note the
+  limitation in the plan and propose a manual check for `Audit/VALIDATION.md`. Record notable coverage decisions and
+  authorized isolated mutation-check results in the thematic journal.
 - Never call `FB_init` or `FB_exit` explicitly in ST tests (`FB_init` re-runs implicit compiler zero-initialization,
   and explicit `FB_exit` calls are unsupported); exercise `FB_reinit()` and explicit `Rebind`/`OnReinit*` paths in
   unit tests, and record `bInCopyCode = TRUE` copy-relocation checks in `Audit/VALIDATION.md`.

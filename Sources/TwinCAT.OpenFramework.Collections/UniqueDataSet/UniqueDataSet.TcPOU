@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="UniqueDataSet" Id="{2442738f-11d0-404d-bb8d-7d07fa17599f}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -213,16 +213,20 @@ PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
     </Property>
     <Method Name="Clear" Id="{0def1be0-078f-4e42-b9d9-bacd7c63976c}">
       <Declaration><![CDATA[(*!
-<summary>Removes all entries and releases dynamic entry and index storage.</summary>
+<summary>Removes all entries and optionally releases dynamic entry and index storage.</summary>
 <description>
 Owned payload cleanup is best effort. The collection is marked empty before disposal; cleanup callbacks must
-not reenter mutation. Static capacity and the lifetime comparer/validators are retained. Dynamic capacity
-becomes zero. Uses no allocation or equality/hash callbacks and leaves static buckets empty for reuse.
-Descendants cannot override this storage operation; capacity, indexing and disposal remain governed by this
-collection implementation.
+not reenter mutation. Static capacity and the lifetime comparer/validators are retained. The default retains
+dynamic storage and clears index buckets for reuse; releaseDynamicMemory = TRUE deletes dynamic entry and
+index storage and sets dynamic capacity to zero. Uses no allocation or equality/hash callbacks. Descendants
+cannot override this storage operation; capacity, indexing and disposal remain governed by this collection
+implementation.
 </description>
 *)
 METHOD FINAL Clear : IUniqueDataSet
+VAR_INPUT
+	releaseDynamicMemory : BOOL := FALSE;
+END_VAR
 VAR
 	index : DINT;
 	entryCount : DINT;
@@ -236,7 +240,7 @@ FOR index := 0 TO entryCount - 1 DO
 	_Array[index].Release();
 END_FOR
 
-IF Dynamic THEN
+IF releaseDynamicMemory AND_THEN Dynamic THEN
 	IF _Array <> 0 THEN
 		__DELETE(_Array);
 	END_IF
@@ -403,7 +407,7 @@ PROPERTY FINAL Empty : BOOL]]></Declaration>
       <Declaration><![CDATA[(*!
 <summary>Releases collection payload and dynamic entry/index storage during non-relocating destruction.</summary>
 <description>
-Calls the non-allocating Clear path without invoking equality/hash callbacks when bInCopyCode is FALSE. During
+Calls the non-allocating Clear(releaseDynamicMemory := TRUE) path without invoking equality/hash callbacks when bInCopyCode is FALSE. During
 online-change copy exit (bInCopyCode = TRUE), preserves stored elements and dynamic heap storage for the copied
 instance. Owned payload release is best effort and cannot guarantee successful deallocation; cleanup callbacks
 must not throw or reenter mutation.
@@ -419,7 +423,7 @@ END_VAR]]></Declaration>
 	RETURN;
 END_IF
 
-Clear();]]></ST>
+Clear(releaseDynamicMemory := TRUE);]]></ST>
       </Implementation>
     </Method>
     <Method Name="FB_init" Id="{e1f857c5-3b42-4120-8d16-dbd9cbb01e62}">
@@ -560,7 +564,7 @@ by this collection implementation.
 *)
 METHOD FINAL GetByIndex : REFERENCE TO TOF_Core.GENERIC_VALUE
 VAR_INPUT
-	index : DINT;
+	index : TOF_Core.DINT_INDEX;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF index < 0 OR_ELSE index >= _Length THEN
@@ -577,37 +581,43 @@ END_IF
 GetByIndex REF= _Array[index];]]></ST>
       </Implementation>
     </Method>
-    <Method Name="GetGenericValuePosition" Id="{080ff3a3-127e-451a-8f0f-949daec3002e}">
+    <Method Name="FindGenericValuePosition" Id="{080ff3a3-127e-451a-8f0f-949daec3002e}">
       <Declaration><![CDATA[(*!
-<summary>Returns the matching entry position, or a negative value when absent.</summary>
+<summary>Searches for a matching entry position using a borrowed or released generic value.</summary>
 <description>
-The query is borrowed by default. Explicit release requests disposal of owned query storage after lookup
-completes, including a missing result. Requested release is attempted after both successful lookup and lookup
-failure. Before cleanup, the original framework exception is retained and a borrowed static system exception
-is cloned to preserve its code, catch point and timestamps across cleanup callbacks. The captured exception is
-then propagated through ExceptionManager.Throw in the current cyclic task; native errors use the framework
-SystemException representation. If capturing the system exception fails with terminal OOM, query cleanup is
-still attempted and terminal OOM takes precedence. Terminal allocation state is never cleared. Release is best
-effort and does not prove successful deallocation. Cleanup callbacks must not reenter collection mutation.
-Release resets only the local descriptor copy; the caller must have disposal rights and must not reuse or
-release owning aliases afterwards. Borrowed payload is not freed. The position is a current storage slot with
-no sorted-rank guarantee; mutation may invalidate it. Descendants cannot override this storage operation;
-capacity, indexing and disposal remain governed by this collection implementation.
+Returns TRUE and sets index to the matching storage slot when found; returns FALSE without promising an index
+when absent. The query is borrowed by default. Explicit release requests disposal of owned query storage after
+lookup completes, including a missing result. Requested release is attempted after both successful lookup and
+lookup failure. Before cleanup, the original framework exception is retained and a borrowed static system
+exception is cloned to preserve its code, catch point and timestamps across cleanup callbacks. The captured
+exception is then propagated through ExceptionManager.Throw in the current cyclic task; native errors use the
+framework SystemException representation. If capturing the system exception fails with terminal OOM, query
+cleanup is still attempted and terminal OOM takes precedence. Terminal allocation state is never cleared.
+Release is best effort and does not prove successful deallocation. Cleanup callbacks must not reenter
+collection mutation. Release resets only the local descriptor copy; the caller must have disposal rights and
+must not reuse or release owning aliases afterwards. Borrowed payload is not freed. The position is a current
+storage slot with no sorted-rank guarantee; mutation may invalidate it. Descendants cannot override this
+storage operation; capacity, indexing and disposal remain governed by this collection implementation.
 </description>
 *)
-METHOD FINAL GetGenericValuePosition : DINT
+METHOD FINAL FindGenericValuePosition : BOOL
 VAR_INPUT
 	value : TOF_Core.GENERIC_VALUE;
 	releaseValue : BOOL := FALSE;
 END_VAR
+VAR_OUTPUT
+	index : TOF_Core.DINT_INDEX;
+END_VAR
 VAR
+	foundIndex : DINT;
 	exceptionCode : __SYSTEM.ExceptionCode;
 	caughtException : TOF_Core.IException;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[__TRY
-	IF NOT FindIndex(value := value, supposedIndex => GetGenericValuePosition) THEN
-		GetGenericValuePosition := -1;
+	IF FindIndex(value := value, supposedIndex => foundIndex) THEN
+		index := foundIndex;
+		FindGenericValuePosition := TRUE;
 	END_IF
 __CATCH(exceptionCode)
 	caughtException := TOF_Core.ExceptionManager.GetLastException(
@@ -643,36 +653,41 @@ IF caughtException <> 0 THEN
 END_IF]]></ST>
       </Implementation>
     </Method>
-    <Method Name="GetValuePosition" Id="{d91713d1-b8ba-41d0-9834-7fd09ea4504a}">
+    <Method Name="FindValuePosition" Id="{d91713d1-b8ba-41d0-9834-7fd09ea4504a}">
       <Declaration><![CDATA[(*!
-<summary>Returns the matching storage position, or a negative value when absent.</summary>
+<summary>Searches for the current storage position of a matching value.</summary>
 <description>
-The raw ANY argument is borrowed without cloning or ownership transfer. isObject = TRUE requires a live Object
-function-block instance, not a pointer or interface variable. FALSE uses ordinary runtime type mapping. The
-caller keeps the query storage alive for the call. The position is a current storage slot with no sorted-rank
-guarantee; mutation may invalidate it. Descendants cannot override this storage operation; capacity, indexing
-and disposal remain governed by this collection implementation.
+Returns TRUE and sets index to the matching storage slot when found; returns FALSE without promising an index
+when absent. The raw ANY argument is borrowed without cloning or ownership transfer. isObject = TRUE requires
+a live Object function-block instance, not a pointer or interface variable. FALSE uses ordinary runtime type
+mapping. The caller keeps the query storage alive for the call. The position is a current storage slot with
+no sorted-rank guarantee; mutation may invalidate it. Descendants cannot override this storage operation;
+capacity, indexing and disposal remain governed by this collection implementation.
 </description>
 *)
 //!<param name="isObject">Explicitly interprets the raw argument as a live Object instance.</param>
-METHOD FINAL GetValuePosition : DINT
+METHOD FINAL FindValuePosition : BOOL
 VAR_INPUT
 	value : ANY;
 	isObject : BOOL := FALSE;
 END_VAR
+VAR_OUTPUT
+	index : TOF_Core.DINT_INDEX;
+END_VAR
 VAR
+	foundIndex : DINT;
 	genericValue : TOF_Core.GENERIC_VALUE;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[
-genericValue := TOF_Core.GenericValueFactory.FromAnyType(
-		value := value,
-		isObject := isObject,
-		memoryManagementBehavior := TOF_Core.GENERIC_MEMORY_MANAGEMENT_BEHAVIOR.STORE_ORIGINAL_REFERENCE_AND_NOT_OWNS_MEMORY
-	);
+        <ST><![CDATA[genericValue := TOF_Core.GenericValueFactory.FromAnyType(
+	value := value,
+	isObject := isObject,
+	memoryManagementBehavior := TOF_Core.GENERIC_MEMORY_MANAGEMENT_BEHAVIOR.STORE_ORIGINAL_REFERENCE_AND_NOT_OWNS_MEMORY
+);
 
-IF NOT FindIndex(value := genericValue, supposedIndex => GetValuePosition) THEN
-	GetValuePosition := -1;
+IF FindIndex(value := genericValue, supposedIndex => foundIndex) THEN
+	index := foundIndex;
+	FindValuePosition := TRUE;
 END_IF]]></ST>
       </Implementation>
     </Method>
@@ -752,7 +767,7 @@ remain governed by this collection implementation.
 *)
 METHOD FINAL RemoveAt : IUniqueDataSet
 VAR_INPUT
-	index : DINT;
+	index : TOF_Core.DINT_INDEX;
 END_VAR
 VAR
 	removedValue : TOF_Core.GENERIC_VALUE;
@@ -836,7 +851,7 @@ VAR_INPUT
 	isObject : BOOL := FALSE;
 END_VAR
 VAR_OUTPUT
-	index : DINT;
+	index : TOF_Core.DINT_INDEX;
 END_VAR
 VAR
 	exceptionCode : __SYSTEM.ExceptionCode;
@@ -909,7 +924,7 @@ VAR_INPUT
 	value : TOF_Core.GENERIC_VALUE;
 END_VAR
 VAR_OUTPUT
-	index : DINT;
+	index : TOF_Core.DINT_INDEX;
 END_VAR
 VAR
 
@@ -978,26 +993,22 @@ index := supposedIndex;]]></ST>
       <Declaration><![CDATA[(*!
 <summary>Attempts to remove a matching entry.</summary>
 <description>
-Returns the collection for chaining. removed is TRUE only after the matching entry has been removed; FALSE
-means no completed removal was reported. Removal is not transactional and does not prove successful
-destruction of an owned payload. Catches exceptions without propagating them or clearing terminal allocation
-state. Partial changes are not rolled back. The raw ANY argument is borrowed without cloning or ownership
-transfer. isObject = TRUE requires a live Object function-block instance, not a pointer or interface variable.
-FALSE uses ordinary runtime type mapping. The caller keeps the query storage alive for the call. Descendants
-cannot override this storage operation; capacity, indexing and disposal remain governed by this collection
-implementation.
-After nested calls and requested cleanup, a fatal allocation state forces the reported outcome to failure.
+Returns TRUE only after the matching entry has been removed; FALSE means no completed removal was reported.
+Removal is not transactional and does not prove successful destruction of an owned payload. Catches exceptions
+without propagating them or clearing terminal allocation state. Partial changes are not rolled back. The raw
+ANY argument is borrowed without cloning or ownership transfer. isObject = TRUE requires a live Object
+function-block instance, not a pointer or interface variable. FALSE uses ordinary runtime type mapping. The
+caller keeps the query storage alive for the call. Descendants cannot override this storage operation;
+capacity, indexing and disposal remain governed by this collection implementation.
+After nested calls and requested cleanup, a fatal allocation state forces the reported outcome to FALSE.
 This does not roll back completed removal or reset the application-wide fatal latch.
 </description>
 *)
 //!<param name="isObject">Explicitly interprets the raw argument as a live Object instance.</param>
-METHOD FINAL TryRemove : IUniqueDataSet
+METHOD FINAL TryRemove : BOOL
 VAR_INPUT
 	value : ANY;
 	isObject : BOOL := FALSE;
-END_VAR
-VAR_OUTPUT
-	removed : BOOL;
 END_VAR
 VAR
 	genericValue : TOF_Core.GENERIC_VALUE;
@@ -1005,8 +1016,9 @@ VAR
 END_VAR
 ]]></Declaration>
       <Implementation>
-        <ST><![CDATA[TryRemove := THIS^;
-removed := FALSE;
+        <ST><![CDATA[IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
+	RETURN;
+END_IF
 
 __TRY
 	genericValue := TOF_Core.GenericValueFactory.FromAnyType(
@@ -1017,14 +1029,14 @@ __TRY
 
 	IF FindIndex(value := genericValue, supposedIndex => index) THEN
 		RemoveAt(index := index);
-		removed := TRUE;
+		TryRemove := TRUE;
 	END_IF
 __CATCH
-	removed := FALSE;
+	TryRemove := FALSE;
 __ENDTRY
 
 IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-	removed := FALSE;
+	TryRemove := FALSE;
 END_IF]]></ST>
       </Implementation>
     </Method>
@@ -1032,55 +1044,67 @@ END_IF]]></ST>
       <Declaration><![CDATA[(*!
 <summary>Attempts to remove a matching entry.</summary>
 <description>
-Returns the collection for chaining. removed is TRUE only after the matching entry has been removed; FALSE
-means no completed removal was reported. Removal is not transactional and does not prove successful
-destruction of an owned payload. Catches exceptions without propagating them or clearing terminal allocation
-state. Partial changes are not rolled back. The query is borrowed by default. When releaseValue is explicitly
-TRUE, attempts to release the supplied generic argument after lookup/removal even on failure. The caller must
-have disposal rights and must not reuse aliases of an owned argument after release. Descendants cannot
-override this storage operation; capacity, indexing and disposal remain governed by this collection
-implementation.
-After nested calls and requested cleanup, a fatal allocation state forces the reported outcome to failure.
+Returns TRUE only after the matching entry has been removed; FALSE means no completed removal was reported.
+Removal is not transactional and does not prove successful destruction of an owned payload. Catches exceptions
+without propagating them or clearing terminal allocation state. Partial changes are not rolled back. The query
+is borrowed by default. When releaseValue is explicitly TRUE, attempts to release the supplied generic argument
+after lookup/removal even on failure. The caller must have disposal rights and must not reuse aliases of an
+owned argument after release. Descendants cannot override this storage operation; capacity, indexing and
+disposal remain governed by this collection implementation.
+After nested calls and requested cleanup, a fatal allocation state forces the reported outcome to FALSE.
 This does not roll back completed removal or reset the application-wide fatal latch.
 </description>
 *)
-METHOD FINAL TryRemoveGeneric : IUniqueDataSet
+METHOD FINAL TryRemoveGeneric : BOOL
 VAR_INPUT
 	value : TOF_Core.GENERIC_VALUE;
 	releaseValue : BOOL := FALSE;
-END_VAR
-VAR_OUTPUT
-	removed : BOOL;
 END_VAR
 VAR
 	index : DINT;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[TryRemoveGeneric := THIS^;
-removed := FALSE;
-
-__TRY
-	IF FindIndex(value := value, supposedIndex => index) THEN
-		RemoveAt(index := index);
-		removed := TRUE;
-	END_IF
-__CATCH
-	removed := FALSE;
-__ENDTRY
+        <ST><![CDATA[IF NOT TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
+	__TRY
+		IF FindIndex(value := value, supposedIndex => index) THEN
+			RemoveAt(index := index);
+			TryRemoveGeneric := TRUE;
+		END_IF
+	__CATCH
+		TryRemoveGeneric := FALSE;
+	__ENDTRY
+END_IF
 
 IF releaseValue THEN
 	__TRY
 		value.Release();
 	__CATCH
-		removed := FALSE;
+		TryRemoveGeneric := FALSE;
 	__ENDTRY
 END_IF
 
 IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-	removed := FALSE;
+	TryRemoveGeneric := FALSE;
 END_IF]]></ST>
       </Implementation>
     </Method>
+    <Property Name="ValueEqualityComparer" Id="{41931e6c-8dff-42fb-a6e3-8dc0fc62eb44}">
+      <Declaration><![CDATA[(*!
+<summary>Exposes the configured value equality comparer.</summary>
+<description>
+Borrowed optional reference fixed at initialization. Zero selects default GENERIC_VALUE equality and
+hashing. The collection does not own or release it.
+</description>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL ValueEqualityComparer : TOF_Core.IEqualityComparer]]></Declaration>
+      <Get Name="Get" Id="{136b4d2e-95a4-4a01-a442-baa516f6b18b}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[ValueEqualityComparer := _ValueEqualityComparer;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
     <Property Name="ValueValidator" Id="{0eab78c2-de3c-427a-9017-e6bb7fd4a1e3}">
       <Declaration><![CDATA[(*!
 <summary>Exposes the configured value validator.</summary>

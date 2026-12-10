@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="SimpleTextFileLoggerResetTest" Id="{ae89a1fe-3e4c-41ad-bc26-3543448204e8}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -124,6 +124,21 @@ METHOD PRIVATE advanceScenario
 VAR
 	recordNumber : ULINT;
 	logMessage : TOF_Core.ERROR_MESSAGE;
+	errorNumber : ULINT;
+	aggregateNumber : ULINT;
+	logError : TOF_Core.ERROR;
+	topErrorMessage : TOF_Core.ERROR_MESSAGE;
+	rootErrorMessage : TOF_Core.ERROR_MESSAGE;
+	timestampText : WSTRING(64);
+	expectedErrorRecord : WSTRING(255);
+	aggregate : TOF_Core.AggregateException;
+	firstCause : TOF_Core.IException;
+	secondCause : TOF_Core.IException;
+	exceptionCode : __SYSTEM.ExceptionCode;
+	firstAggregateText : TOF_Core.ERROR_MESSAGE;
+	secondAggregateText : TOF_Core.ERROR_MESSAGE;
+	expectedFirstAggregateRecord : WSTRING(255);
+	expectedSecondAggregateRecord : WSTRING(255);
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[_Deadline(IN := TRUE, PT := T#30S);
@@ -253,6 +268,113 @@ CASE _Phase OF
 			RETURN;
 		END_IF
 
+		errorNumber := 2;
+		topErrorMessage := "top failure";
+		rootErrorMessage := "root failure";
+		logError.Fill(
+			severity := TOF_Core.ERROR_SEVERITY.ERROR,
+			topSource := 'Tests.ResetTop',
+			rootSource := 'Tests.ResetRoot',
+			topMessage := topErrorMessage,
+			rootMessage := rootErrorMessage,
+			localTimestamp := LDT#2026-12-10-12:00:00,
+			utcTimestamp := LDT#2026-12-10-11:00:00
+		);
+		timestampText := TO_WSTRING(logError.LocalTimestamp);
+		expectedErrorRecord := "#2: [ERROR] top failure -> root failure in Tests.ResetTop -> Tests.ResetRoot at ";
+		TOF_Core.WideStrings.AppendFit(targetString := expectedErrorRecord, sourceString := timestampText);
+
+		IF NOT _LogDirectory.ExpectRecord(text := expectedErrorRecord) THEN
+			_Failure := "Cannot register expected direct error log record";
+			RETURN;
+		END_IF
+
+		IF NOT _FileLogger.TryLogError(error := logError, messageNumber := errorNumber) THEN
+			_Failure := "Recovered file logger must accept TryLogError directly";
+			RETURN;
+		END_IF
+
+		__TRY
+			TOF_Core.Exceptions.ThrowStandard(
+				sourceNamespaceName := NamespaceName,
+				sourceClassName := ClassName,
+				sourcePOUName := __POUNAME(),
+				sourcePosition := __POSITION(),
+				message := "first file aggregate cause"
+			);
+		__CATCH(exceptionCode)
+			firstCause := TOF_Core.ExceptionManager.GetLastException(
+				exceptionCode := exceptionCode,
+				catchPointNamespaceName := NamespaceName,
+				catchPointPOUName := __POUNAME(),
+				catchPointPosition := __POSITION()
+			);
+		__ENDTRY
+
+		__TRY
+			TOF_Core.Exceptions.ThrowStandard(
+				sourceNamespaceName := NamespaceName,
+				sourceClassName := ClassName,
+				sourcePOUName := __POUNAME(),
+				sourcePosition := __POSITION(),
+				message := "second file aggregate cause"
+			);
+		__CATCH(exceptionCode)
+			secondCause := TOF_Core.ExceptionManager.GetLastException(
+				exceptionCode := exceptionCode,
+				catchPointNamespaceName := NamespaceName,
+				catchPointPOUName := __POUNAME(),
+				catchPointPosition := __POSITION()
+			);
+		__ENDTRY
+
+		IF firstCause = 0 OR_ELSE secondCause = 0 THEN
+			_Failure := "Aggregate regression setup must capture both causes";
+			RETURN;
+		END_IF
+
+		__TRY
+			aggregateNumber := 3;
+			aggregate.AddInnerException(innerException := firstCause);
+			aggregate.AddInnerException(innerException := secondCause);
+			firstAggregateText := firstCause.GetMessage(
+				showSource := TRUE,
+				timestampDisplayMode := TOF_Core.TIMESTAMP_DISPLAY_MODE.LOCAL
+			);
+			secondAggregateText := secondCause.GetMessage(
+				showSource := TRUE,
+				timestampDisplayMode := TOF_Core.TIMESTAMP_DISPLAY_MODE.LOCAL
+			);
+			expectedFirstAggregateRecord := "#3: [ERROR] ";
+			expectedSecondAggregateRecord := "#3: [ERROR] ";
+			TOF_Core.WideStrings.AppendFit(targetString := expectedFirstAggregateRecord, sourceString := firstAggregateText);
+			TOF_Core.WideStrings.AppendFit(targetString := expectedSecondAggregateRecord, sourceString := secondAggregateText);
+
+			IF NOT _LogDirectory.ExpectRecord(text := expectedFirstAggregateRecord)
+				OR_ELSE NOT _LogDirectory.ExpectRecord(text := expectedSecondAggregateRecord)
+			THEN
+				aggregate.Clear();
+				_Failure := "Cannot register expected expanded aggregate log records";
+				RETURN;
+			END_IF
+
+			IF NOT _FileLogger.TryLogException(
+				exception := aggregate,
+				severity := TOF_Core.ERROR_SEVERITY.ERROR,
+				messageNumber := aggregateNumber
+			) THEN
+				aggregate.Clear();
+				_Failure := "Recovered file logger must accept TryLogException for AggregateException";
+				RETURN;
+			END_IF
+
+			aggregate.Clear();
+		__CATCH
+			aggregate.Clear();
+			_Failure := "Unexpected exception preparing aggregate file logger record";
+			RETURN;
+		__ENDTRY
+
 		_Phase := SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.WAIT_FOR_LOGGING;
 
 	SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.WAIT_FOR_LOGGING:
@@ -261,7 +383,7 @@ CASE _Phase OF
 		IF _FileLogger.State = TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED THEN
 			_Failure := TOF_Core.WideStrings.ConcatFit255(
 				"Recovered logger entered FAILED: ",
-				_FileLogger.ErrorMessage
+				_FileLogger.Error.TopMessage
 			);
 			RETURN;
 		END_IF
@@ -303,8 +425,8 @@ CASE _Phase OF
 					"Log directory cleanup failed: ",
 					TO_WSTRING(_LogDirectory.CleanupMessage)
 				);
-			ELSIF _LogDirectory.FileCount <> 1 OR_ELSE _LogDirectory.RecordCount <> 1 THEN
-				_Failure := "Recovered logger must write exactly one file with one record";
+			ELSIF _LogDirectory.FileCount <> 1 OR_ELSE _LogDirectory.RecordCount <> 4 THEN
+				_Failure := "Recovered logger must write exactly one file with four records";
 			END_IF
 
 			_Phase := SIMPLE_TEXT_FILE_LOGGER_RESET_PHASE.CLEANUP_PARENT;
@@ -356,7 +478,7 @@ ELSIF _FileLogger.State = TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED THEN
 		RETURN;
 	END_IF
 
-	IF _FileLogger.ErrorMessage <> "Log directory not created" THEN
+	IF _FileLogger.Error.TopMessage <> "Log directory not created" THEN
 		_Failure := "The blocking file must cause the directory task to fail";
 		RETURN;
 	END_IF
@@ -386,8 +508,8 @@ IF _FileLogger.State <> TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED THEN
 	RETURN;
 END_IF
 
-IF _FileLogger.ErrorMessage = "" THEN
-	_Failure := "Logger must preserve ErrorMessage until RequestReset";
+IF NOT _FileLogger.HasError OR_ELSE _FileLogger.Error.TopMessage = "" THEN
+	_Failure := "Logger must preserve Error until RequestReset";
 	RETURN;
 END_IF
 
@@ -406,8 +528,8 @@ IF _FileLogger.State <> TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.STOPPED THEN
 	RETURN;
 END_IF
 
-IF _FileLogger.ErrorMessage <> "" THEN
-	_Failure := "RequestReset must clear retained ErrorMessage";
+IF _FileLogger.HasError OR_ELSE _FileLogger.Error.TopMessage <> "" THEN
+	_Failure := "RequestReset must clear retained Error";
 	RETURN;
 END_IF
 

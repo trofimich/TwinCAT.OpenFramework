@@ -15,16 +15,16 @@ slot identities and order fixed. Each root instance must occupy exactly one slot
 from one task. Starts in WAITING_FOR_SYSTEM_DATA until TOF_Core.System.SystemDataValid becomes TRUE; waiting
 is unbounded and delay diagnostics do not transition the runner to INVALID. Execute updates system services,
 services the calling task's LogManager destination and processes components according to the runner state. Its
-task epilogue clears the exception payload and releases registered auto-disposed objects. Use one runner per
-cyclic task and pass all roots in its array. Call outside handlers that swallow fatal runtime exceptions.
+task epilogue clears the exception payload and releases registered auto-disposed objects. Non-OOM root errors
+and uncaught non-OOM cycle or cleanup exceptions transition the runner permanently to INVALID, record a
+CRITICAL diagnostic in Error, and do not escape Execute. Only terminal OOM escapes to the task boundary. Use
+one runner per cyclic task and pass all roots in its array. Call outside handlers that swallow fatal runtime
+exceptions.
 </description>
 *)
 
 {attribute 'no_explicit_call' := 'do not call this function block directly'}
 FUNCTION_BLOCK AutomationRunner EXTENDS TOF_Core.Object IMPLEMENTS IAutomationRunner
-VAR_OUTPUT
-	InitializationErrorMessage : TOF_Core.ERROR_MESSAGE;
-END_VAR
 VAR_STAT
 	{attribute 'hide'} 
 	_ClassName : STRING := __POUNAME();
@@ -38,6 +38,7 @@ VAR
 	_FirstIndex : DINT;
 	{attribute 'no_copy'}
 	_LastIndex : DINT;
+	{attribute 'hide'}
 	_RootsValidated : BOOL;
 	{attribute 'hide'}
 	_SystemDataWaitTimer : Tc2_Standard.TON;
@@ -45,12 +46,8 @@ VAR
 	_SystemDataWaitTime : LTIME;
 	{attribute 'hide'}
 	_SystemDataWaitDiagnosticLogged : BOOL;
-
-	_HasUnhandledException : BOOL;
-	_UnhandledError : TOF_Core.ERROR;
-	_UnhandledExceptionCode : __SYSTEM.ExceptionCode;
-	_DiagnosticExceptionCode : __SYSTEM.ExceptionCode;
-	_CleanupExceptionCode : __SYSTEM.ExceptionCode;
+	{attribute 'hide'}
+	_Error : TOF_Core.ERROR;
 END_VAR
 ]]></Declaration>
     <Implementation>
@@ -70,6 +67,24 @@ PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
         </Implementation>
       </Get>
     </Property>
+    <Property Name="Error" Id="{16b69f11-d805-42ce-9e83-3abd8a9ecd4d}">
+      <Declaration><![CDATA[(*!
+<summary>Returns a borrowed, read-only view of the runner's diagnostic error.</summary>
+<description>
+Populated when the runner transitions to INVALID due to root configuration failure, root initialization
+failure, or an uncaught non-OOM cycle or cleanup exception. Observe the reference on the runner's owning task
+while the runner is live, following the IErrorProvider contract.
+</description>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL Error : REFERENCE TO TOF_Core.READ_ONLY_ERROR]]></Declaration>
+      <Get Name="Get" Id="{f3f1bc8d-7bee-49af-9da4-21b65d21e338}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[Error REF= _Error;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
     <Method Name="Execute" Id="{16952208-3067-4c16-b350-7fd85c7e6a7d}">
       <Declaration><![CDATA[(*!
 <summary>Initializes or executes the constructor-bound roots in array order.</summary>
@@ -84,13 +99,16 @@ attempts to log one <c>WARNING</c> through <c>LogManager</c> with <c>SystemTimeZ
 Task logging and boundary cleanup continue while waiting. Once system data is ready, the runner enters
 <c>INITIALIZING</c> and validates all roots. An empty array, null slot or repeated root makes the runner
 <c>INVALID</c>. Duplicate diagnostics identify both array indices.
-<h2>Own the task boundary</h2>
+<h2>Contain non-OOM failures at the task boundary</h2>
 Call from the outer PLC task boundary, outside recoverable handlers. One runner owns the task boundary and
-accepts all roots for that task. For an ordinary exception escaping a cycle service or root, Execute stops
-processing roots, copies the diagnostic, cleans up the calling task, then raises the original caught runtime
-code. Use $ReadUnhandledException for the copied diagnostic and any secondary exception codes. Terminal
-allocation failure takes precedence. The runner checks at entry and between cycle phases and roots. A fatal
-observation raises at the task boundary before ordinary diagnostic capture and cleanup.
+accepts all roots for that task. Any non-OOM root configuration error, root transition to
+<c>OPERATIONAL_STATE.INVALID</c>, or uncaught non-OOM exception escaping a cycle service, root, or
+<c>CleanupMemory</c> transitions the runner permanently to <c>INVALID</c>, logs a critical diagnostic, records
+a <c>CRITICAL</c> snapshot in <c>Error</c>, and does not escape <c>Execute</c>. While <c>INVALID</c>,
+subsequent cycles keep advancing system services, task logging, and cleanup without invoking roots or
+overwriting the initial <c>Error</c>. Terminal allocation failure takes precedence: the runner checks at entry
+and between cycle phases and roots, raising <c>RTSEXCPT_OUT_OF_MEMORY</c> at the task boundary before
+transitioning to <c>INVALID</c>, capturing diagnostics, or performing normal cleanup.
 <note type="information">
 Cleanup covers the whole calling task. Before the runner reaches cleanup, finish using borrowed exceptions
 and copy any diagnostics needed on later scans into an <c>ERROR</c>.
@@ -100,19 +118,26 @@ and copy any diagnostics needed on later scans into an <c>ERROR</c>.
 
 METHOD FINAL Execute
 VAR
+	wasInvalidOnEntry : BOOL;
 	cycleExceptionCode : __SYSTEM.ExceptionCode;
-	diagnosticExceptionCode : __SYSTEM.ExceptionCode;
 	cleanupExceptionCode : __SYSTEM.ExceptionCode;
 	allocationFailed : BOOL;
 	cycleFailed : BOOL;
 	cleanupFailed : BOOL;
+	diagnosticCopied : BOOL;
 	caughtException : TOF_Core.IReadOnlyException;
+	classNameTopic : WSTRING;
+	methodNameTopic : WSTRING;
+	fallbackMessage : TOF_Core.ERROR_MESSAGE := "Automation cycle exception (diagnostic unavailable)";
+	cleanupMessage : TOF_Core.ERROR_MESSAGE := "Automation cycle cleanup exception";
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 
+wasInvalidOnEntry := _State = AUTOMATION_RUNNER_STATE.INVALID;
+
 __TRY
-	allocationFailed := executeCycle();
+	executeCycle(allocationFailed => allocationFailed);
 __CATCH(cycleExceptionCode)
 	cycleFailed := TRUE;
 __ENDTRY
@@ -124,12 +149,8 @@ END_IF
 
 TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 
-IF cycleFailed THEN
-	_HasUnhandledException := FALSE;
-	_UnhandledExceptionCode := cycleExceptionCode;
-	_DiagnosticExceptionCode := __SYSTEM.ExceptionCode.RTSEXCPT_NOEXCEPTION;
-	_CleanupExceptionCode := __SYSTEM.ExceptionCode.RTSEXCPT_NOEXCEPTION;
-	_UnhandledError.Clear();
+IF cycleFailed AND_THEN NOT wasInvalidOnEntry THEN
+	_Error.Clear();
 
 	__TRY
 		caughtException := TOF_Core.ExceptionManager.GetLastException(
@@ -140,21 +161,32 @@ IF cycleFailed THEN
 		);
 
 		IF caughtException <> 0 THEN
-			caughtException.ToError(targetError := _UnhandledError, severity := TOF_Core.ERROR_SEVERITY.CRITICAL);
+			caughtException.ToError(targetError := _Error, severity := TOF_Core.ERROR_SEVERITY.CRITICAL);
+			diagnosticCopied := _Error.HasError;
+
+			IF diagnosticCopied THEN
+				classNameTopic := TO_WSTRING(ClassName);
+				methodNameTopic := TO_WSTRING(__POUNAME());
+				TOF_Core.LogManager.TryLogException(
+					exception := caughtException,
+					severity := TOF_Core.ERROR_SEVERITY.CRITICAL,
+					topic1 := classNameTopic,
+					topic2 := methodNameTopic
+				);
+			END_IF
 		END_IF
-	__CATCH(diagnosticExceptionCode)
-		_DiagnosticExceptionCode := diagnosticExceptionCode;
+	__CATCH
+		// Preserve terminal OOM and fall back to a static diagnostic below.
 	__ENDTRY
 
 	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 
-	IF _DiagnosticExceptionCode <> __SYSTEM.ExceptionCode.RTSEXCPT_NOEXCEPTION
-		OR_ELSE NOT _UnhandledError.HasError
-	THEN
-		_UnhandledError.Clear();
-		_UnhandledError.SetSeverity(severity := TOF_Core.ERROR_SEVERITY.CRITICAL);
-		_UnhandledError.SetMessage(message := "Automation cycle exception (diagnostic unavailable)");
+	IF NOT diagnosticCopied THEN
+		recordExecuteDiagnostic(message := fallbackMessage, preserveExistingRoot := FALSE);
+		TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 	END_IF
+
+	_State := AUTOMATION_RUNNER_STATE.INVALID;
 END_IF
 
 __TRY
@@ -164,40 +196,39 @@ __CATCH(cleanupExceptionCode)
 	cleanupFailed := TRUE;
 __ENDTRY
 
-IF cycleFailed THEN
-	IF cleanupFailed THEN
-		_CleanupExceptionCode := cleanupExceptionCode;
-	END_IF
+TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 
+IF cleanupFailed AND_THEN NOT wasInvalidOnEntry THEN
+	recordExecuteDiagnostic(message := cleanupMessage, preserveExistingRoot := TRUE);
 	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
-	_HasUnhandledException := TRUE;
-	Tc2_System.F_RaiseException(ExceptionCode := TO_UDINT(_UnhandledExceptionCode));
-ELSIF cleanupFailed THEN
-	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
-	Tc2_System.F_RaiseException(ExceptionCode := TO_UDINT(cleanupExceptionCode));
+	_State := AUTOMATION_RUNNER_STATE.INVALID;
 END_IF]]></ST>
       </Implementation>
     </Method>
     <Method Name="executeCycle" Id="{83fd7c00-6c65-4c2e-8f4b-3da1a716099c}" FolderPath="Service methods\">
-      <Declaration><![CDATA[// Advances task services and the roots. Returns TRUE on a fatal allocation observation.
-METHOD PRIVATE executeCycle : BOOL
+      <Declaration><![CDATA[// Advances task services and the roots. Sets allocationFailed to TRUE on a fatal allocation observation.
+METHOD PRIVATE executeCycle
+VAR_OUTPUT
+	allocationFailed : BOOL;
+END_VAR
 VAR
 	i : LINT;
 	component : IAutomationComponent;
 	initialized : BOOL;
+	errorMessage : TOF_Core.ERROR_MESSAGE;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[TOF_Core.System.Execute();
 
 IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-	executeCycle := TRUE;
+	allocationFailed := TRUE;
 	RETURN;
 END_IF
 
 TOF_Core.LogManager.ExecuteCurrentTaskLogger();
 
 IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-	executeCycle := TRUE;
+	allocationFailed := TRUE;
 	RETURN;
 END_IF
 
@@ -211,6 +242,11 @@ IF _State = AUTOMATION_RUNNER_STATE.WAITING_FOR_SYSTEM_DATA THEN
 		IF _SystemDataWaitTimer.Q AND_THEN NOT _SystemDataWaitDiagnosticLogged THEN
 			_SystemDataWaitDiagnosticLogged := TRUE;
 			logSystemDataWaitDiagnostic();
+
+			IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
+				allocationFailed := TRUE;
+				RETURN;
+			END_IF
 		END_IF
 	END_IF
 END_IF
@@ -218,10 +254,14 @@ END_IF
 CASE _State OF
 	AUTOMATION_RUNNER_STATE.INITIALIZING:
 		IF NOT _RootsValidated THEN
-			InitializationErrorMessage := getRootConfigurationError();
+			errorMessage := getRootConfigurationError();
 
-			IF InitializationErrorMessage <> "" THEN
-				_State := AUTOMATION_RUNNER_STATE.INVALID;
+			IF errorMessage <> "" THEN
+				failInitialization(
+					failedComponent := 0,
+					message := errorMessage,
+					allocationFailed => allocationFailed
+				);
 				RETURN;
 			END_IF
 
@@ -234,24 +274,26 @@ CASE _State OF
 			component := _Components[TO_UDINT(i - _FirstIndex)];
 
 			IF component = 0 THEN
-				_State := AUTOMATION_RUNNER_STATE.INVALID;					
-				InitializationErrorMessage := TOF_Core.WideStrings.Concat255("controller[", TO_WSTRING(i), "] is null");					
+				errorMessage := TOF_Core.WideStrings.Concat255("controller[", TO_WSTRING(i), "] is null");
+				failInitialization(
+					failedComponent := 0,
+					message := errorMessage,
+					allocationFailed => allocationFailed
+				);
 				RETURN;
 			END_IF
 
 			component.Initialize();
 
 			IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-				executeCycle := TRUE;
+				allocationFailed := TRUE;
 				RETURN;
 			END_IF
 
 			CASE component.OperationalState OF
 				OPERATIONAL_STATE.INVALID:
-					_State := AUTOMATION_RUNNER_STATE.INVALID;
-
 					IF TOF_Core.WideStrings.IsNullOrWhiteSpace(stringToCheck := component.OperationalStateReason) THEN
-						InitializationErrorMessage := TOF_Core.WideStrings.Concat255(
+						errorMessage := TOF_Core.WideStrings.Concat255(
 							"controller[",
 							TO_WSTRING(i),
 							"] (",
@@ -259,7 +301,7 @@ CASE _State OF
 							") failed"
 						);
 					ELSE
-						InitializationErrorMessage := TOF_Core.WideStrings.Concat255(
+						errorMessage := TOF_Core.WideStrings.Concat255(
 							"controller[",
 							TO_WSTRING(i),
 							"] (",
@@ -269,6 +311,11 @@ CASE _State OF
 						);
 					END_IF
 
+					failInitialization(
+						failedComponent := component,
+						message := errorMessage,
+						allocationFailed => allocationFailed
+					);
 					RETURN;
 					
 				OPERATIONAL_STATE.INITIALIZING:
@@ -288,7 +335,7 @@ CASE _State OF
 				component.Execute();
 
 				IF i < _LastIndex AND_THEN TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-					executeCycle := TRUE;
+					allocationFailed := TRUE;
 					RETURN;
 				END_IF
 			END_IF
@@ -296,36 +343,111 @@ CASE _State OF
 END_CASE]]></ST>
       </Implementation>
     </Method>
-    <Method Name="logSystemDataWaitDiagnostic" Id="{e304021d-9555-4ae4-abe8-455ddadef02b}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(*
-Emits a single warning diagnostic when waiting for system data exceeds the configured delay.
-*)
-METHOD PRIVATE logSystemDataWaitDiagnostic
-VAR
+    <Method Name="failInitialization" Id="{afb0ac18-039c-49b0-a443-98f9b14d24c5}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Logs a critical initialization failure, records Error, and enters INVALID unless OOM is latched. *)
+METHOD PRIVATE failInitialization
+VAR_INPUT
+	failedComponent : IAutomationComponent;
+END_VAR
+VAR_IN_OUT CONSTANT
 	message : TOF_Core.ERROR_MESSAGE;
-	classNameTopic : WSTRING;
-	methodNameTopic : WSTRING;
+END_VAR
+VAR_OUTPUT
+	allocationFailed : BOOL;
+END_VAR
+VAR
+	localTimestamp : LDATE_AND_TIME;
+	utcTimestamp : LDATE_AND_TIME;
+	componentError : REFERENCE TO TOF_Core.READ_ONLY_ERROR;
+	rootSource : STRING(255);
+	rootMessage : TOF_Core.ERROR_MESSAGE;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[message := TOF_Core.WideStrings.Concat255(
-	"Waiting for system data (TimeZoneAdsErrorId: ",
-	TO_WSTRING(TOF_Core.System.SystemTimeZoneAdsErrorId),
-	", SystemTimeZoneId: ",
-	TO_WSTRING(TOF_Core.System.SystemTimeZoneId),
-	", IsLocalTimeValid: ",
-	TO_WSTRING(TOF_Core.System.IsLocalTimeValid),
-	")"
+        <ST><![CDATA[logCriticalMessage(message := message);
+
+IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
+	allocationFailed := TRUE;
+	RETURN;
+END_IF
+
+getCurrentTimestamps(localTimestamp => localTimestamp, utcTimestamp => utcTimestamp);
+
+_Error.FillSingle(
+	severity := TOF_Core.ERROR_SEVERITY.CRITICAL,
+	sourceNamespaceName := NamespaceName,
+	sourceClassName := ClassName,
+	sourcePOUName := 'Execute',
+	message := message,
+	localTimestamp := localTimestamp,
+	utcTimestamp := utcTimestamp
 );
 
-classNameTopic := TO_WSTRING(ClassName);
-methodNameTopic := TO_WSTRING(__POUNAME());
+IF failedComponent <> 0 AND_THEN failedComponent.HasError THEN
+	componentError REF= failedComponent.Error;
 
-TOF_Core.LogManager.TryLogMessage(
-	message := message,
-	category := TOF_Core.LOG_CATEGORY.WARNING,
-	topic1 := classNameTopic,
-	topic2 := methodNameTopic
-);]]></ST>
+	IF componentError.RootMessage <> "" THEN
+		rootSource := componentError.RootSource;
+		rootMessage := componentError.RootMessage;
+	ELSE
+		rootSource := componentError.TopSource;
+		rootMessage := componentError.TopMessage;
+	END_IF
+
+	_Error.Fill(
+		severity := TOF_Core.ERROR_SEVERITY.CRITICAL,
+		topSource := _Error.TopSource,
+		rootSource := rootSource,
+		topMessage := message,
+		rootMessage := rootMessage,
+		localTimestamp := localTimestamp,
+		utcTimestamp := utcTimestamp
+	);
+END_IF
+
+_State := AUTOMATION_RUNNER_STATE.INVALID;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="FB_init" Id="{9dcb424f-eaa9-4a0f-923f-5afac333563a}">
+      <Declaration><![CDATA[(*!
+<summary>Binds the runner to the caller's root array for its lifetime.</summary>
+<description>
+Borrows storage and records the declared index bounds. Root validation and callbacks begin in Execute.
+The caller keeps the array and its ordered component references valid for every call.
+</description>
+<param name="components">Array of automation roots in execution order.</param>
+*)
+METHOD FB_init : BOOL
+VAR_INPUT
+	bInitRetains : BOOL; // TRUE: the retain variables are initialized (reset warm / reset cold)
+	bInCopyCode : BOOL; // TRUE: the instance will be copied to the copy code afterward (online change)
+END_VAR
+VAR_IN_OUT CONSTANT
+	components : ARRAY [*] OF IAutomationComponent;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_FirstIndex := LOWER_BOUND(components, 1);
+_LastIndex := UPPER_BOUND(components, 1);
+
+IF _FirstIndex <= _LastIndex THEN
+	_Components := components;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="getCurrentTimestamps" Id="{c1cea042-b967-49ad-9bea-ca16e596cb2d}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Reads current local and UTC timestamps when system data is valid, or epoch otherwise. *)
+METHOD PRIVATE getCurrentTimestamps
+VAR_OUTPUT
+	localTimestamp : LDATE_AND_TIME;
+	utcTimestamp : LDATE_AND_TIME;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF TOF_Core.System.SystemDataValid THEN
+	localTimestamp := TOF_Core.System.SystemLocalDateTime;
+	utcTimestamp := TOF_Core.System.SystemUtcDateTime;
+ELSE
+	localTimestamp := TOF_Core.LongDateAndTimes.EPOCH;
+	utcTimestamp := TOF_Core.LongDateAndTimes.EPOCH;
+END_IF]]></ST>
       </Implementation>
     </Method>
     <Method Name="getRootConfigurationError" Id="{86163466-39f9-478e-95d9-8afe8b683141}" FolderPath="Service methods\">
@@ -369,30 +491,71 @@ FOR i := _FirstIndex TO _LastIndex DO
 END_FOR]]></ST>
       </Implementation>
     </Method>
-    <Method Name="FB_init" Id="{9dcb424f-eaa9-4a0f-923f-5afac333563a}">
+    <Property Name="HasError" Id="{3f7173ca-7898-49f8-9e07-9419cdb3a24a}">
       <Declaration><![CDATA[(*!
-<summary>Binds the runner to the caller's root array for its lifetime.</summary>
-<description>
-Borrows storage and records the declared index bounds. Root validation and callbacks begin in Execute.
-The caller keeps the array and its ordered component references valid for every call.
-</description>
-<param name="components">Array of automation roots in execution order.</param>
+<summary>Reports whether the runner has recorded a diagnostic error.</summary>
 *)
-METHOD FB_init : BOOL
-VAR_INPUT
-	bInitRetains : BOOL; // TRUE: the retain variables are initialized (reset warm / reset cold)
-	bInCopyCode : BOOL; // TRUE: the instance will be copied to the copy code afterward (online change)
-END_VAR
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL HasError : BOOL]]></Declaration>
+      <Get Name="Get" Id="{49f54232-fcb2-4dac-bfb5-fcb416974848}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[HasError := _Error.HasError;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="logCriticalMessage" Id="{fcbeb907-cf44-4580-9654-277372352a95}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Emits a single critical diagnostic message through LogManager. *)
+METHOD PRIVATE logCriticalMessage
 VAR_IN_OUT CONSTANT
-	components : ARRAY [*] OF IAutomationComponent;
+	message : TOF_Core.ERROR_MESSAGE;
+END_VAR
+VAR
+	classNameTopic : WSTRING;
+	methodNameTopic : WSTRING;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[_FirstIndex := LOWER_BOUND(components, 1);
-_LastIndex := UPPER_BOUND(components, 1);
+        <ST><![CDATA[classNameTopic := TO_WSTRING(ClassName);
+methodNameTopic := "Execute";
 
-IF _FirstIndex <= _LastIndex THEN
-	_Components := components;
-END_IF]]></ST>
+TOF_Core.LogManager.TryLogMessage(
+	message := message,
+	category := TOF_Core.LOG_CATEGORY.CRITICAL_ERROR,
+	topic1 := classNameTopic,
+	topic2 := methodNameTopic
+);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="logSystemDataWaitDiagnostic" Id="{e304021d-9555-4ae4-abe8-455ddadef02b}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Emits a single warning diagnostic when waiting for system data exceeds the configured delay.
+*)
+METHOD PRIVATE logSystemDataWaitDiagnostic
+VAR
+	message : TOF_Core.ERROR_MESSAGE;
+	classNameTopic : WSTRING;
+	methodNameTopic : WSTRING;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[message := TOF_Core.WideStrings.Concat255(
+	"Waiting for system data (TimeZoneAdsErrorId: ",
+	TO_WSTRING(TOF_Core.System.SystemTimeZoneAdsErrorId),
+	", SystemTimeZoneId: ",
+	TO_WSTRING(TOF_Core.System.SystemTimeZoneId),
+	", IsLocalTimeValid: ",
+	TO_WSTRING(TOF_Core.System.IsLocalTimeValid),
+	")"
+);
+
+classNameTopic := TO_WSTRING(ClassName);
+methodNameTopic := TO_WSTRING(__POUNAME());
+
+TOF_Core.LogManager.TryLogMessage(
+	message := message,
+	category := TOF_Core.LOG_CATEGORY.WARNING,
+	topic1 := classNameTopic,
+	topic2 := methodNameTopic
+);]]></ST>
       </Implementation>
     </Method>
     <Property Name="NamespaceName" Id="{d334c947-0a4c-4dfb-8401-47625a37779f}">
@@ -408,37 +571,45 @@ PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
         </Implementation>
       </Get>
     </Property>
-    <Method Name="ReadUnhandledException" Id="{5611cce4-b0f8-46d0-9d21-5de779aff979}">
-      <Declaration><![CDATA[(*!
-<summary>Copies the most recent ordinary exception that escaped a cycle service or root.</summary>
-<description>
-Call from the runner's task. Returns FALSE until a snapshot has been recorded. On TRUE the error is owned by
-the caller and stays valid across task cleanup. A diagnostic capture failure leaves a fallback message and
-the original runtime code. A cleanup failure reports the code that escaped CleanupMemory. Secondary codes
-are RTSEXCPT_NOEXCEPTION when absent. A successful cycle retains the last snapshot.
-</description>
-<param name="targetError">Caller-owned snapshot updated on TRUE.</param>
-<param name="exceptionCode">Primary code received by the cycle handler.</param>
-<param name="diagnosticExceptionCode">Secondary code received while copying the diagnostic.</param>
-<param name="cleanupExceptionCode">Secondary code received while cleaning up the task.</param>
-*)
-METHOD FINAL ReadUnhandledException : BOOL
-VAR_IN_OUT
-	targetError : TOF_Core.ERROR;
+    <Method Name="recordExecuteDiagnostic" Id="{ec82306d-934c-4676-b4ab-64403651417f}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Records a critical Execute diagnostic, preserving any existing root cause when requested, and logs it. *)
+METHOD PRIVATE recordExecuteDiagnostic
+VAR_IN_OUT CONSTANT
+	message : TOF_Core.ERROR_MESSAGE;
 END_VAR
-VAR_OUTPUT
-	exceptionCode : __SYSTEM.ExceptionCode;
-	diagnosticExceptionCode : __SYSTEM.ExceptionCode;
-	cleanupExceptionCode : __SYSTEM.ExceptionCode;
+VAR_INPUT
+	preserveExistingRoot : BOOL;
+END_VAR
+VAR
+	localTimestamp : LDATE_AND_TIME;
+	utcTimestamp : LDATE_AND_TIME;
+	topError : TOF_Core.ERROR;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF _HasUnhandledException THEN
-	targetError := _UnhandledError;
-	exceptionCode := _UnhandledExceptionCode;
-	diagnosticExceptionCode := _DiagnosticExceptionCode;
-	cleanupExceptionCode := _CleanupExceptionCode;
-	ReadUnhandledException := TRUE;
-END_IF]]></ST>
+        <ST><![CDATA[getCurrentTimestamps(localTimestamp => localTimestamp, utcTimestamp => utcTimestamp);
+
+topError.FillSingle(
+	severity := TOF_Core.ERROR_SEVERITY.CRITICAL,
+	sourceNamespaceName := NamespaceName,
+	sourceClassName := ClassName,
+	sourcePOUName := 'Execute',
+	message := message,
+	localTimestamp := localTimestamp,
+	utcTimestamp := utcTimestamp
+);
+
+IF preserveExistingRoot AND_THEN _Error.HasError THEN
+	_Error.SetTop(
+		topSource := topError.TopSource,
+		topMessage := message,
+		localTimestamp := localTimestamp,
+		utcTimestamp := utcTimestamp
+	);
+ELSE
+	_Error.CopyFrom(source := topError);
+END_IF
+
+logCriticalMessage(message := message);]]></ST>
       </Implementation>
     </Method>
     <Property Name="SelfSize" Id="{15159a07-9ebc-498d-b2b1-558ebf3db84b}">

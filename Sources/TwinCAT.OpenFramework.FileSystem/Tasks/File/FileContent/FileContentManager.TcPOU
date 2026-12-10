@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="FileContentManager" Id="{bc2051e9-92a1-4c8e-a38d-beb02683c33f}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -16,9 +16,9 @@ caller uses a borrowed resource reference. Queue removal does not clear a child'
 ModeFlags, PathType, AmsNetId and Timeout before Start and keep them unchanged until STOPPED. Advance Execute
 through child stopping, pending open and close, including after a child stopping failure. A completed close
 attempt does not prove physical close success. FileHandle is zero once the manager no longer holds a logical
-handle. Do not retain a handle across runs. Reset from STOPPED clears queue entries and FilePath; it does not
-reset children. Reset in READY is a no-op. A removed STOPPED child can
-Reset to clear its binding; a removed READY child must explicitly clear or replace its binding before the old
+handle. Do not retain a handle across runs. Reset from STOPPED clears queue entries while preserving all
+configured inputs; it does not reset children. Reset in READY is a no-op. A removed STOPPED child can
+Reset to clear its binding; a removed READY child must explicitly call ClearFileBinding before the old
 owner is destroyed. Do not mutate borrowed resource data or close its handle directly. Before online change,
 stop producers from enqueueing or starting new work. For a running manager, set StopWhenNoPendingTasks to TRUE
 to finish queued work, or request Cancel if abandoning waiting work is acceptable. Continue cyclic Execute
@@ -70,7 +70,17 @@ PROPERTY AmsNetId : Tc2_System.T_AmsNetID]]></Declaration>
       <Set Name="Set" Id="{5dd72bd3-ffb7-47df-9468-d7385af74eaf}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[_FileHandleResourceManager.AmsNetId := AmsNetId;]]></ST>
+          <ST><![CDATA[IF NOT State.Ready THEN
+	TOF_Core.Exceptions.ThrowInvalidState(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "Configuration can only be changed in READY state"
+	);
+END_IF
+
+_FileHandleResourceManager.AmsNetId := AmsNetId;]]></ST>
         </Implementation>
       </Set>
     </Property>
@@ -97,18 +107,21 @@ PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
 <description>
 The child is borrowed, not cloned or owned. It must be READY, alive, unique in this queue and absent from
 every other queue. Do not drive or rebind it independently while queued. Successful return means the child was
-appended; execution starts later through the queue. Null raises ArgumentNotSpecifiedException in the caller;
-this is not a Task FAILURE result. Binding occurs before queue insertion, so an exception does not guarantee
-restoration of the previous binding. A custom SetFileHandleResource may also have partial effects before
-throwing. Terminal allocation failure must reach the owner's fatal task boundary. Remove a child from its
-previous queue before rebinding. Removing entries does not clear their bindings. Reset this manager before
-filling it for reuse from STOPPED; its Reset clears entries, not child state.
+appended and bound; execution starts later through the queue. Null raises ArgumentNotSpecifiedException, a
+non-READY task raises InvalidStateException, and an unsupported type raises ArgumentTypeNotSupportedException
+in the caller without modifying queue membership or the task's previous binding. Terminal allocation failure
+must reach the owner's fatal task boundary. Remove a child from its previous queue before rebinding. Removing
+entries does not clear their bindings. Reset this manager before filling it for reuse from STOPPED; its Reset
+clears entries, not child state.
 </description>
 <param name="fileHandleTask">Live, unqueued READY task whose execution is delegated to this queue.</param>
 *)
 METHOD Enqueue
 VAR_INPUT
 	fileHandleTask : IFileContentTask;
+END_VAR
+VAR
+	bindingTarget : IFileHandleResourceBindingTarget;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF fileHandleTask = 0 THEN
@@ -122,8 +135,29 @@ END_VAR]]></Declaration>
 	);
 END_IF
 
-fileHandleTask.SetFileHandleResource(fileHandleResource := _FileHandleResourceManager.FileHandleResource);
-EnqueueTask(task := fileHandleTask);]]></ST>
+IF NOT fileHandleTask.State.Ready THEN
+	TOF_Core.Exceptions.ThrowInvalidState(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "FileContentTask can only be enqueued in READY state"
+	);
+END_IF
+
+IF NOT __QUERYINTERFACE(fileHandleTask, bindingTarget) THEN
+	TOF_Core.Exceptions.ThrowArgumentTypeNotSupported(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		argumentName := 'fileHandleTask',
+		argumentTypeName := fileHandleTask.ClassName
+	);
+END_IF
+
+EnqueueTask(task := fileHandleTask);
+bindingTarget.SetFileHandleResource(fileHandleResource := _FileHandleResourceManager.FileHandleResource);]]></ST>
       </Implementation>
     </Method>
     <Method Name="FB_reinit" Id="{91a3b939-9bc0-4e81-ab6e-1720c94054f8}">
@@ -163,9 +197,10 @@ PROPERTY FINAL FileHandle : UINT]]></Declaration>
 (*!
 <summary>Provides the path of the file to acquire on the configured target.</summary>
 <description>
-Set before Start and keep unchanged until STOPPED. The setter copies the text; the native open service
-resolves it with PathType. It must refer to the target's local filesystem, not a network share. Reset from
-STOPPED clears the path. Path assignment does not open or validate an existing file.
+Set in READY state and keep unchanged until STOPPED. The setter copies the text; the native open service
+resolves it with PathType. It must refer to the target's local filesystem, not a network share. Reset
+preserves the path; setting outside READY raises InvalidStateException. Path assignment does not open or
+validate an existing file.
 </description>
 *)
 PROPERTY FilePath : Tc2_System.T_MaxString]]></Declaration>
@@ -178,7 +213,17 @@ PROPERTY FilePath : Tc2_System.T_MaxString]]></Declaration>
       <Set Name="Set" Id="{b19d239b-2520-4cac-89cd-a80f2163f042}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[_FileHandleResourceManager.FilePath := FilePath;]]></ST>
+          <ST><![CDATA[IF NOT State.Ready THEN
+	TOF_Core.Exceptions.ThrowInvalidState(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "Configuration can only be changed in READY state"
+	);
+END_IF
+
+_FileHandleResourceManager.FilePath := FilePath;]]></ST>
         </Implementation>
       </Set>
     </Property>
@@ -207,7 +252,17 @@ PROPERTY ModeFlags : DWORD]]></Declaration>
       <Set Name="Set" Id="{f58cc275-9775-4af7-bb51-396283f88ce4}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[_FileHandleResourceManager.ModeFlags := ModeFlags;]]></ST>
+          <ST><![CDATA[IF NOT State.Ready THEN
+	TOF_Core.Exceptions.ThrowInvalidState(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "Configuration can only be changed in READY state"
+	);
+END_IF
+
+_FileHandleResourceManager.ModeFlags := ModeFlags;]]></ST>
         </Implementation>
       </Set>
     </Property>
@@ -241,18 +296,15 @@ _ChildStoppingMessage := TOF_Core.WideStrings.Empty;]]></ST>
     </Method>
     <Method Name="OnReset" Id="{1acc0a62-c3a8-4414-bfbb-7dc3dc036945}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(*!
-<summary>Clears queued references and the configured file path on Reset from STOPPED.</summary>
+<summary>Clears queued references on Reset from STOPPED.</summary>
 <description>
-Preserves the inherited queue reset without resetting or deleting children or clearing their resource
-bindings. Other manager configuration remains unchanged. READY Reset does not invoke this hook. Overrides must
-preserve both queue reset and path clearing.
+Preserves the inherited queue reset and all manager configuration without resetting or deleting children or
+clearing their resource bindings. READY Reset does not invoke this hook. Overrides must preserve queue reset.
 </description>
 *)
 METHOD PROTECTED OnReset ]]></Declaration>
       <Implementation>
-        <ST><![CDATA[SUPER^.OnReset();
-
-FilePath := '';]]></ST>
+        <ST><![CDATA[SUPER^.OnReset();]]></ST>
       </Implementation>
     </Method>
     <Method Name="OnRunning" Id="{0e33b4df-a28a-4a6c-b34a-9c2f4594b442}" FolderPath="Overriden methods\">
@@ -354,7 +406,17 @@ PROPERTY PathType : Tc2_System.E_OpenPath]]></Declaration>
       <Set Name="Set" Id="{c88e846f-0d0c-469c-b204-0549d3f33d59}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[_FileHandleResourceManager.PathType := PathType;]]></ST>
+          <ST><![CDATA[IF NOT State.Ready THEN
+	TOF_Core.Exceptions.ThrowInvalidState(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "Configuration can only be changed in READY state"
+	);
+END_IF
+
+_FileHandleResourceManager.PathType := PathType;]]></ST>
         </Implementation>
       </Set>
     </Property>
@@ -390,7 +452,17 @@ PROPERTY Timeout : TIME]]></Declaration>
       <Set Name="Set" Id="{b3a6fe7d-0099-4655-a68b-17e02235542c}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[_FileHandleResourceManager.Timeout := Timeout;]]></ST>
+          <ST><![CDATA[IF NOT State.Ready THEN
+	TOF_Core.Exceptions.ThrowInvalidState(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "Configuration can only be changed in READY state"
+	);
+END_IF
+
+_FileHandleResourceManager.Timeout := Timeout;]]></ST>
         </Implementation>
       </Set>
     </Property>

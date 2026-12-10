@@ -44,7 +44,7 @@ the whole logger lifecycle.
 
 {attribute 'no_assign'}
 {attribute 'no_explicit_call' := 'do not call this function block directly'}
-FUNCTION_BLOCK SimpleTextFileLogger EXTENDS TOF_Core.Object IMPLEMENTS TOF_Core.ILogger
+FUNCTION_BLOCK SimpleTextFileLogger EXTENDS TOF_Core.Object IMPLEMENTS TOF_Core.ILogger, TOF_Core.IErrorProvider
 VAR_STAT
 	// Static type metadata shared by instances without reading mutable instance state.
 	_ClassName : STRING := __POUNAME();
@@ -54,7 +54,7 @@ VAR
 	{attribute 'hide'} 
 	_State : SIMPLE_TEXT_FILE_LOGGER_STATE;
 	{attribute 'hide'} 
-	_ErrorMessage : TOF_Core.ERROR_MESSAGE;
+	_Error : TOF_Core.ERROR;
 	{attribute 'hide'}
 	_CleanupPending : BOOL;
 
@@ -795,28 +795,35 @@ VAR_IN_OUT CONSTANT
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF _State <> SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED THEN
-	_ErrorMessage := message;
+	_Error.FillSingle(
+		severity := TOF_Core.ERROR_SEVERITY.ERROR,
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := '',
+		message := message,
+		localTimestamp := TOF_Core.System.SystemLocalDateTime,
+		utcTimestamp := TOF_Core.System.SystemUtcDateTime
+	);
 	_State := SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED;
 	_CleanupPending := TRUE;
 END_IF]]></ST>
       </Implementation>
     </Method>
-    <Property Name="ErrorMessage" Id="{5a7d9063-33f0-46e9-a8be-787b9c0b94fb}">
+    <Property Name="Error" Id="{5a7d9063-33f0-46e9-a8be-787b9c0b94fb}">
       <Declaration><![CDATA[(*!
-<summary>Borrows the retained failure diagnostic.</summary>
+<summary>Returns a borrowed, read-only view of the retained failure diagnostics.</summary>
 <description>
-Meaningful after State becomes FAILED; failure cleanup preserves the original diagnostic until RequestReset
-clears it. The reference remains valid while this instance lives. Treat it as read-only: ST reference
-assignment can otherwise mutate it. Read only from the logger owner task or with external synchronization; no
-cross-task snapshot is provided.
+Populated when State enters FAILED; failure cleanup preserves the original diagnostic until RequestReset clears
+it. Follows the IErrorProvider contract and requires copying before reuse. Read only from the logger owner task
+or with external synchronization; no cross-task snapshot is provided.
 </description>
 *)
 {attribute 'monitoring' := 'call'}
-PROPERTY ErrorMessage : REFERENCE TO TOF_Core.ERROR_MESSAGE]]></Declaration>
+PROPERTY FINAL Error : REFERENCE TO TOF_Core.READ_ONLY_ERROR]]></Declaration>
       <Get Name="Get" Id="{8798ddfa-1ff2-4292-a2e0-f047127f13ab}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[ErrorMessage REF= _ErrorMessage;]]></ST>
+          <ST><![CDATA[Error REF= _Error;]]></ST>
         </Implementation>
       </Get>
     </Property>
@@ -828,8 +835,7 @@ Does not propagate exceptions. On the first failure, enters FAILED and attempts 
 diagnostic extraction fails, stores a fixed fallback message without allocating an exception. Subsequent calls
 discard queued messages and advance cancellation without starting new writes. The send buffer is released only
 after its task and file operation have finished and the manager is no longer running. Cleanup exceptions are
-caught; cleanup remains pending for a later call without replacing the original ErrorMessage or recovering the
-logger. Once cleanup finishes, RequestReset can transition FAILED to STOPPED. Fatal allocation state remains
+caught; cleanup remains pending for a later call without replacing the original Error or recovering the logger. Once cleanup finishes, RequestReset can transition FAILED to STOPPED. Fatal allocation state remains
 latched for the task boundary. After Stop, initialization and already accepted messages finish normally,
 including file rotation. Once all writes complete, STOPPING advances resource release without scheduling
 further messages. Only then are the manager and write task reset and the send buffer released before entering
@@ -963,6 +969,22 @@ END_VAR
 END_IF]]></ST>
       </Implementation>
     </Method>
+    <Property Name="HasError" Id="{bb8f9a4f-37b7-41f9-b890-ceff3eabbf2b}">
+      <Declaration><![CDATA[(*!
+<summary>Reports whether the logger currently retains a recorded error.</summary>
+<description>
+Reflects Error.HasError. Reports diagnostic presence rather than logger lifecycle completion.
+</description>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL HasError : BOOL]]></Declaration>
+      <Get Name="Get" Id="{0de0324c-1a48-4cc8-83a8-4107cb86871e}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[HasError := _Error.HasError;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
     <Property Name="LogFilePrefix" Id="{146ab0f3-3bee-4300-b03e-e0ac8f4dcd78}" FolderPath="Settings\">
       <Declaration><![CDATA[(*!
 <summary>Reports the filename prefix copied at construction.</summary>
@@ -1081,7 +1103,7 @@ METHOD RequestReset : BOOL]]></Declaration>
 	_FileWrite.cbWriteLen := TOF_Core.UnsignedInt32.ZERO;
 	_SendBuffer.Clear(releaseDynamicMemory := TRUE);
 	_RecordsPerFile := 0;
-	_ErrorMessage := "";
+	_Error.Clear();
 	_StopRequested := TRUE;
 	_State := SIMPLE_TEXT_FILE_LOGGER_STATE.STOPPED;
 
@@ -1245,7 +1267,7 @@ END_VAR]]></Declaration>
 	END_IF
 
 	message := error.ToString(
-		sourceDisplayMode := TOF_Core.ERROR_SOURCE_DISPLAY_MODE.HIDDEN,
+		sourceDisplayMode := TOF_Core.ERROR_SOURCE_DISPLAY_MODE.TOP_AND_ROOT,
 		timestampDisplayMode := TOF_Core.TIMESTAMP_DISPLAY_MODE.LOCAL
 	);
 
@@ -1273,12 +1295,14 @@ __ENDTRY]]></ST>
 <summary>Attempts to log diagnostic information from a read-only exception view.</summary>
 <description>
 Borrows the exception for the call without clearing it or taking ownership. The exception and its inner causes
-must remain live while their diagnostics are read. Logging does not extend their lifetime. Returns FALSE after
-Stop or in FAILED state, or when the message queue is full before reading or formatting the exception.
-Otherwise TRUE confirms buffering, not completion of the file write. Exceptions are caught and reported as
-FALSE without further logging. The terminal allocation latch is preserved.
-Returns FALSE when fatal allocation state is observed before work or after nested calls. The latch remains
-set for the caller's task boundary; already accepted or emitted records are not rolled back.
+must remain live while their diagnostics are read. Non-empty IAggregateException instances are expanded recursively
+into separate records for each inner cause in stored order without grouping markers. Returns FALSE after Stop
+or in FAILED state, or when the message queue is full before reading or formatting a record. When expanding an
+aggregate fills the queue mid-way, already buffered causes are not rolled back and FALSE is returned. Otherwise
+TRUE confirms buffering, not completion of the file write. Exceptions are caught and reported as FALSE without
+further logging. The terminal allocation latch is preserved. Returns FALSE when fatal allocation state is observed
+before work or after nested calls. The latch remains set for the caller's task boundary; already accepted or
+emitted records are not rolled back.
 </description>
 <param name="exception">Exception view to read; null is ignored.</param>
 <param name="severity">Severity used to select the log category.</param>
@@ -1290,6 +1314,9 @@ VAR_INPUT
 	messageNumber : REFERENCE TO ULINT := 0;
 END_VAR
 VAR
+	aggregateException : TOF_Core.IAggregateException;
+	innerExceptionCount : UINT;
+	i : DINT;
 	message : TOF_Core.ERROR_MESSAGE;
 END_VAR]]></Declaration>
       <Implementation>
@@ -1312,13 +1339,46 @@ END_VAR]]></Declaration>
 		RETURN;
 	END_IF
 
-	message := exception.GetMessage(showSource := TRUE, timestampDisplayMode := TOF_Core.TIMESTAMP_DISPLAY_MODE.LOCAL);
+	IF __QUERYINTERFACE(exception, aggregateException) THEN
+		innerExceptionCount := aggregateException.InnerExceptionCount;
+	END_IF
 
-	TryLogException := TryLogMessage(
-		category := SEL(severity = TOF_Core.ERROR_SEVERITY.CRITICAL, TOF_Core.LOG_CATEGORY.ERROR, TOF_Core.LOG_CATEGORY.CRITICAL_ERROR),
-		message := message,
-		messageNumber := messageNumber
-	);
+	IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
+		RETURN;
+	END_IF
+
+	IF innerExceptionCount > 0 THEN
+		FOR i := 0 TO TO_DINT(innerExceptionCount) - 1 DO
+			IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
+				TryLogException := FALSE;
+				RETURN;
+			END_IF
+
+			IF NOT THIS^.TryLogException(
+				exception := aggregateException.GetInnerException(index := i),
+				severity := severity,
+				messageNumber := messageNumber
+			)
+			THEN
+				RETURN;
+			END_IF
+
+			IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
+				TryLogException := FALSE;
+				RETURN;
+			END_IF
+		END_FOR
+
+		TryLogException := TRUE;
+	ELSE
+		message := exception.GetMessage(showSource := TRUE, timestampDisplayMode := TOF_Core.TIMESTAMP_DISPLAY_MODE.LOCAL);
+
+		TryLogException := TryLogMessage(
+			category := SEL(severity = TOF_Core.ERROR_SEVERITY.CRITICAL, TOF_Core.LOG_CATEGORY.ERROR, TOF_Core.LOG_CATEGORY.CRITICAL_ERROR),
+			message := message,
+			messageNumber := messageNumber
+		);
+	END_IF
 
 	IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
 		TryLogException := FALSE;
@@ -1412,14 +1472,25 @@ Returns TRUE when the application fatal latch is observed. Marks the logger FAIL
 preserving an existing failure diagnostic. No allocation or exception creation occurs. Execute must still
 advance already pending I/O before releasing its borrowed buffer; the caller supplies the fatal task boundary.
 *)
-METHOD PRIVATE stopAfterAllocationFailure : BOOL]]></Declaration>
+METHOD PRIVATE stopAfterAllocationFailure : BOOL
+VAR
+	oomMessage : TOF_Core.ERROR_MESSAGE := "File logger stopped after a terminal allocation failure.";
+END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF NOT TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
 	RETURN;
 END_IF
 
 IF _State <> SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED THEN
-	_ErrorMessage := "File logger stopped after a terminal allocation failure.";
+	_Error.FillSingle(
+		severity := TOF_Core.ERROR_SEVERITY.CRITICAL,
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		message := oomMessage,
+		localTimestamp := TOF_Core.System.SystemLocalDateTime,
+		utcTimestamp := TOF_Core.System.SystemUtcDateTime
+	);
 	_State := SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED;
 	_CleanupPending := TRUE;
 END_IF

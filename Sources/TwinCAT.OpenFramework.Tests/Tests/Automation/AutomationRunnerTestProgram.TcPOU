@@ -12,7 +12,7 @@ Exercises automation runners in the dedicated runner test task.
 
 Only the scheduled task advances the fixtures. Each scan calls at most one runner.
 The test task reads the immutable final diagnostics through ReadResults after synchronized publication.
-The boundary-failure scenarios catch only to inspect propagation and cleanup.
+The boundary-failure scenarios verify non-OOM containment, cleanup, and terminal INVALID diagnostics.
 Reinitialize the test application to repeat the scenarios.
 *)
 
@@ -38,6 +38,12 @@ VAR
 	_DuplicateRoots : ARRAY [-1..1] OF TOF_Automation.IAutomationComponent := [_FirstProbe, _SecondProbe, _FirstProbe];
 	_DuplicateRunner : TOF_Automation.AutomationRunner(components := _DuplicateRoots);
 
+	_InvalidInitRoot : MockLeafAutomationComponent(name := "InvalidInitRoot", parent := _Parent);
+	_InvalidInitNextRoot : MockLeafAutomationComponent(name := "InvalidInitNextRoot", parent := _Parent);
+	_InvalidInitRoots : ARRAY [0..1] OF TOF_Automation.IAutomationComponent :=
+		[_InvalidInitRoot, _InvalidInitNextRoot];
+	_InvalidInitRunner : TOF_Automation.AutomationRunner(components := _InvalidInitRoots);
+
 	_InitializeFaultRoot : AutomationRunnerFaultRoot(name := "InitializeFaultRoot");
 	_ExecuteFaultRoot : AutomationRunnerFaultRoot(name := "ExecuteFaultRoot");
 	_BoundaryNextRoot : MockLeafAutomationComponent(name := "BoundaryNextRoot", parent := _Parent);
@@ -48,6 +54,7 @@ VAR
 	_InitializeFaultRunner : TOF_Automation.AutomationRunner(components := _InitializeFaultRoots);
 	_ExecuteFaultRunner : TOF_Automation.AutomationRunner(components := _ExecuteFaultRoots);
 
+	_RunnerInterface : TOF_Automation.IAutomationRunner;
 	_HappyPathFailure : STRING(255);
 	_InvalidRootsFailure : STRING(255);
 	// SA0006: Mutex coordinating test results across RunnerTestTask and TestTask.
@@ -62,9 +69,11 @@ CASE _Phase OF
 	RUNNER_TEST_PHASE.CHECK_CONSTRUCTION:
 		IF _Runner.State <> TOF_Automation.AUTOMATION_RUNNER_STATE.WAITING_FOR_SYSTEM_DATA
 			OR_ELSE _Runner.SystemDataWaitTime <> LTIME#0S
+			OR_ELSE _Runner.HasError
+			OR_ELSE NOT _Runner.Error.Empty
 			OR_ELSE _SecondRoot.InitializeCount <> 0
 		THEN
-			_HappyPathFailure := 'Constructor must start in WAITING_FOR_SYSTEM_DATA and defer initialization';
+			_HappyPathFailure := 'Constructor must start in WAITING_FOR_SYSTEM_DATA without error';
 		END_IF
 
 		_Phase := RUNNER_TEST_PHASE.INITIALIZE_ROOTS;
@@ -91,22 +100,36 @@ CASE _Phase OF
 
 	RUNNER_TEST_PHASE.EXECUTE_ROOTS:
 		_Runner.Execute();
+		_RunnerInterface := _Runner;
 
 		IF _HappyPathFailure = ''
-			AND_THEN (_Composite.ChildA.WorkingCount <> 1 OR_ELSE _SecondRoot.WorkingCount <> 1)
+			AND_THEN (_Composite.ChildA.WorkingCount <> 1
+				OR_ELSE _SecondRoot.WorkingCount <> 1
+				OR_ELSE _RunnerInterface.State <> TOF_Automation.AUTOMATION_RUNNER_STATE.RUNNING
+				OR_ELSE _RunnerInterface.StateName <> 'RUNNING'
+				OR_ELSE _RunnerInterface.SystemDataWaitTime <> _Runner.SystemDataWaitTime
+				OR_ELSE _RunnerInterface.HasError
+				OR_ELSE NOT _RunnerInterface.Error.Empty)
 		THEN
-			_HappyPathFailure := 'Both constructor-bound roots must execute once';
+			_HappyPathFailure := 'Both roots must execute once and expose RUNNING status via IAutomationRunner';
 		END_IF
 
 		_Phase := RUNNER_TEST_PHASE.CHECK_NULL_ROOT;
 
 	RUNNER_TEST_PHASE.CHECK_NULL_ROOT:
 		_NullRunner.Execute();
+		_RunnerInterface := _NullRunner;
 
 		IF _NullRunner.State <> TOF_Automation.AUTOMATION_RUNNER_STATE.INVALID
-			OR_ELSE _NullRunner.InitializationErrorMessage <> "controller[7] is null"
+			OR_ELSE NOT _NullRunner.HasError
+			OR_ELSE _NullRunner.Error.Severity <> TOF_Core.ERROR_SEVERITY.CRITICAL
+			OR_ELSE _NullRunner.Error.TopMessage <> "controller[7] is null"
+			OR_ELSE _NullRunner.Error.RootMessage <> "controller[7] is null"
+			OR_ELSE _RunnerInterface.State <> TOF_Automation.AUTOMATION_RUNNER_STATE.INVALID
+			OR_ELSE NOT _RunnerInterface.HasError
+			OR_ELSE _RunnerInterface.Error.TopMessage <> "controller[7] is null"
 		THEN
-			_InvalidRootsFailure := 'Null root must enter INVALID and report declared index 7';
+			_InvalidRootsFailure := 'Null root must enter INVALID and report declared index 7 via IErrorProvider';
 		END_IF
 
 		_Phase := RUNNER_TEST_PHASE.CHECK_EMPTY_ROOTS;
@@ -114,8 +137,13 @@ CASE _Phase OF
 	RUNNER_TEST_PHASE.CHECK_EMPTY_ROOTS:
 		_EmptyRunner.Execute();
 
-		IF _InvalidRootsFailure = '' AND_THEN _EmptyRunner.State <> TOF_Automation.AUTOMATION_RUNNER_STATE.INVALID THEN
-			_InvalidRootsFailure := 'Empty root array must enter INVALID';
+		IF _InvalidRootsFailure = ''
+			AND_THEN (_EmptyRunner.State <> TOF_Automation.AUTOMATION_RUNNER_STATE.INVALID
+				OR_ELSE NOT _EmptyRunner.HasError
+				OR_ELSE _EmptyRunner.Error.Severity <> TOF_Core.ERROR_SEVERITY.CRITICAL
+				OR_ELSE _EmptyRunner.Error.TopMessage <> "No controllers to run")
+		THEN
+			_InvalidRootsFailure := 'Empty root array must enter INVALID and record diagnostic error';
 		END_IF
 
 		_Phase := RUNNER_TEST_PHASE.CHECK_DUPLICATE_ROOT;
@@ -125,11 +153,45 @@ CASE _Phase OF
 
 		IF _InvalidRootsFailure = '' THEN
 			IF _DuplicateRunner.State <> TOF_Automation.AUTOMATION_RUNNER_STATE.INVALID
-				OR_ELSE _DuplicateRunner.InitializationErrorMessage <> "controller[1] duplicates controller[-1]"
+				OR_ELSE NOT _DuplicateRunner.HasError
+				OR_ELSE _DuplicateRunner.Error.Severity <> TOF_Core.ERROR_SEVERITY.CRITICAL
+				OR_ELSE _DuplicateRunner.Error.TopMessage <> "controller[1] duplicates controller[-1]"
 			THEN
 				_InvalidRootsFailure := 'Repeated root must enter INVALID and report declared indices 1 and -1';
 			ELSIF _FirstProbe.InitializeCount <> 0 OR_ELSE _SecondProbe.InitializeCount <> 0 THEN
 				_InvalidRootsFailure := 'No root may initialize before the duplicate in the last slot is detected';
+			END_IF
+		END_IF
+
+		_Phase := RUNNER_TEST_PHASE.CHECK_INVALID_ROOT_INIT;
+
+	RUNNER_TEST_PHASE.CHECK_INVALID_ROOT_INIT:
+		_InvalidInitRoot.ThrowOnInitializing := TRUE;
+		_InvalidInitRunner.Execute();
+
+		IF _InvalidRootsFailure = '' THEN
+			IF _InvalidInitRunner.State <> TOF_Automation.AUTOMATION_RUNNER_STATE.INVALID
+				OR_ELSE NOT _InvalidInitRunner.HasError
+				OR_ELSE _InvalidInitRunner.Error.Severity <> TOF_Core.ERROR_SEVERITY.CRITICAL
+				OR_ELSE _InvalidInitRunner.Error.TopMessage <> "controller[0] (InvalidInitRoot) failed: Initialization error"
+				OR_ELSE _InvalidInitRunner.Error.RootMessage <> "Injected OnInitializing failure."
+				OR_ELSE _InvalidInitRunner.Error.TopSource = ''
+				OR_ELSE _InvalidInitRunner.Error.RootSource = ''
+				OR_ELSE _InvalidInitNextRoot.InitializeCount <> 0
+			THEN
+				_InvalidRootsFailure := 'Root INVALID during Initialize must halt runner and preserve root cause';
+			END_IF
+		END_IF
+
+		_InvalidInitRunner.Execute();
+
+		IF _InvalidRootsFailure = '' THEN
+			IF _InvalidInitRunner.State <> TOF_Automation.AUTOMATION_RUNNER_STATE.INVALID
+				OR_ELSE _InvalidInitRoot.InitializeCount <> 1
+				OR_ELSE _InvalidInitNextRoot.InitializeCount <> 0
+				OR_ELSE _InvalidInitRunner.Error.TopMessage <> "controller[0] (InvalidInitRoot) failed: Initialization error"
+			THEN
+				_InvalidRootsFailure := 'Subsequent Execute in INVALID must skip roots and retain initial diagnostic';
 			END_IF
 		END_IF
 
@@ -181,7 +243,7 @@ CASE _Phase OF
 END_CASE]]></ST>
     </Implementation>
     <Method Name="checkCycleException" Id="{3819d182-3b9c-455d-a543-2814c7f207f9}">
-      <Declaration><![CDATA[(* Observes the re-raised code and the independent diagnostic after the release probe has exited. *)
+      <Declaration><![CDATA[(* Observes non-OOM containment, cleanup, and terminal INVALID diagnostics across repeated cycles. *)
 METHOD PRIVATE checkCycleException
 VAR_INPUT
 	runner : REFERENCE TO TOF_Automation.AutomationRunner;
@@ -190,21 +252,18 @@ VAR_INPUT
 END_VAR
 VAR
 	escaped : BOOL;
+	repeatEscaped : BOOL;
 	escapedCode : __SYSTEM.ExceptionCode;
-	primaryCode : __SYSTEM.ExceptionCode;
-	diagnosticCode : __SYSTEM.ExceptionCode;
-	cleanupCode : __SYSTEM.ExceptionCode;
-	snapshot : TOF_Core.ERROR;
-	captured : BOOL;
 	exitCountBeforeTestCleanup : UDINT;
-END_VAR
-VAR CONSTANT
-	// Build 4026 can report this native code for a framework raise.
-	_RuntimeFrameworkCode : UDINT := 3902013441;
+	initializeCountBeforeRepeat : INT;
+	workingCountBeforeRepeat : INT;
+	nextInitializeCountBeforeRepeat : INT;
+	nextWorkingCountBeforeRepeat : INT;
+	expectedMessage : TOF_Core.ERROR_MESSAGE;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF runner.ReadUnhandledException(targetError := snapshot) AND_THEN _HappyPathFailure = '' THEN
-	_HappyPathFailure := 'A fresh runner or successful initialization must have no exception snapshot';
+        <ST><![CDATA[IF (runner.HasError OR_ELSE NOT runner.Error.Empty) AND_THEN _HappyPathFailure = '' THEN
+	_HappyPathFailure := 'A fresh runner or successful initialization must have no diagnostic error';
 END_IF
 
 __TRY
@@ -222,46 +281,59 @@ IF exitCountBeforeTestCleanup = 0 THEN
 	TOF_Core.DynamicMemoryManager.CleanupMemory();
 END_IF
 
-captured := runner.ReadUnhandledException(
-	targetError := snapshot,
-	exceptionCode => primaryCode,
-	diagnosticExceptionCode => diagnosticCode,
-	cleanupExceptionCode => cleanupCode
-);
-
 IF _HappyPathFailure <> '' THEN
 	RETURN;
 END_IF
 
-IF NOT escaped OR_ELSE NOT captured THEN
-	_HappyPathFailure := 'Runner must propagate the cycle exception and retain a diagnostic';
-ELSIF (primaryCode <> __SYSTEM.ExceptionCode.RTSEXCPT_USER_EXCEPTION_BASE
-		AND_THEN TO_UDINT(primaryCode) <> _RuntimeFrameworkCode)
-	OR_ELSE (escapedCode <> primaryCode
-		AND_THEN escapedCode <> __SYSTEM.ExceptionCode.RTSEXCPT_USER_EXCEPTION_BASE
-		AND_THEN TO_UDINT(escapedCode) <> _RuntimeFrameworkCode)
+IF escaped THEN
+	_HappyPathFailure := 'Runner must contain non-OOM cycle exceptions and transition to INVALID';
+ELSIF runner.State <> TOF_Automation.AUTOMATION_RUNNER_STATE.INVALID
+	OR_ELSE NOT runner.HasError
+	OR_ELSE runner.Error.Severity <> TOF_Core.ERROR_SEVERITY.CRITICAL
 THEN
-	_HappyPathFailure := 'Runner must capture and re-raise the framework exception code';
-ELSIF exitCountBeforeTestCleanup <> 1 OR_ELSE cleanupCode <> __SYSTEM.ExceptionCode.RTSEXCPT_NOEXCEPTION THEN
-	_HappyPathFailure := 'Runner must release the registered probe once before propagation';
-ELSIF snapshot.Severity <> TOF_Core.ERROR_SEVERITY.CRITICAL THEN
-	_HappyPathFailure := 'Runner must retain a critical error snapshot';
+	_HappyPathFailure := 'Runner must enter INVALID with a CRITICAL diagnostic after a cycle exception';
+ELSIF exitCountBeforeTestCleanup <> 1 THEN
+	_HappyPathFailure := 'Runner must release registered task objects once during Execute';
 ELSIF fromInitialize THEN
 	IF _BoundaryNextRoot.InitializeCount <> 0 THEN
 		_HappyPathFailure := 'Initialize failure must skip the following root';
-	ELSIF diagnosticCode <> __SYSTEM.ExceptionCode.RTSEXCPT_NOEXCEPTION
-		OR_ELSE snapshot.TopMessage <> "Runner root failure"
-		OR_ELSE snapshot.TopSource = ''
+	ELSIF runner.Error.TopMessage <> "Runner root failure"
+		OR_ELSE runner.Error.TopSource = ''
 	THEN
 		_HappyPathFailure := 'Initialize failure must retain the primary message and source after cleanup';
 	END_IF
 ELSE
 	IF _BoundaryNextRoot.WorkingCount <> 0 THEN
 		_HappyPathFailure := 'Execute failure must skip the following root';
-	ELSIF diagnosticCode = __SYSTEM.ExceptionCode.RTSEXCPT_NOEXCEPTION
-		OR_ELSE snapshot.TopMessage <> "Automation cycle exception (diagnostic unavailable)"
+	ELSIF runner.Error.TopMessage <> "Automation cycle exception (diagnostic unavailable)" THEN
+		_HappyPathFailure := 'Failing formatter must record the fallback diagnostic';
+	END_IF
+END_IF
+
+IF _HappyPathFailure = '' THEN
+	initializeCountBeforeRepeat := faultRoot.InitializeCount;
+	workingCountBeforeRepeat := faultRoot.WorkingCount;
+	nextInitializeCountBeforeRepeat := _BoundaryNextRoot.InitializeCount;
+	nextWorkingCountBeforeRepeat := _BoundaryNextRoot.WorkingCount;
+	expectedMessage := runner.Error.TopMessage;
+
+	__TRY
+		runner.Execute();
+	__CATCH(escapedCode)
+		repeatEscaped := TRUE;
+	__ENDTRY
+
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
+	IF repeatEscaped
+		OR_ELSE runner.State <> TOF_Automation.AUTOMATION_RUNNER_STATE.INVALID
+		OR_ELSE faultRoot.InitializeCount <> initializeCountBeforeRepeat
+		OR_ELSE faultRoot.WorkingCount <> workingCountBeforeRepeat
+		OR_ELSE _BoundaryNextRoot.InitializeCount <> nextInitializeCountBeforeRepeat
+		OR_ELSE _BoundaryNextRoot.WorkingCount <> nextWorkingCountBeforeRepeat
+		OR_ELSE runner.Error.TopMessage <> expectedMessage
 	THEN
-		_HappyPathFailure := 'Failing formatter must leave a fallback and a secondary exception code';
+		_HappyPathFailure := 'Subsequent Execute in INVALID must not raise, run roots, or overwrite Error';
 	END_IF
 END_IF]]></ST>
       </Implementation>

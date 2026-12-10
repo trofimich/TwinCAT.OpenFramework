@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="AutomationController" Id="{6b707d9d-36a1-4196-b85e-da052ddd92c8}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -35,6 +35,8 @@ VAR
 	_Plugins : POINTER TO IAutomationControllerPlugin;
 	{attribute 'hide'} 
     _PluginCount : TOF_Core.INT_LENGTH := 0;
+	{attribute 'hide'}
+	_PluginsExceedCapacity : BOOL;
 END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
@@ -47,21 +49,55 @@ END_VAR]]></Declaration>
       <Declaration><![CDATA[(*!
 <summary>Registers a borrowed array of controller plugins for cycle callbacks.</summary>
 <description>
-Assign from the controller task before use. Keep the array and its plugin instances live and stable during
-callback dispatch. The number of entries must fit INT_LENGTH. An invalid reference leaves the prior array
-in place. Callbacks run during both WORKING and STOPPED, including while the controller is disabled.
+Call from the controller task while in <c>INITIALIZING</c>; calling outside <c>INITIALIZING</c> raises
+<c>InvalidStateException</c>. Keep the array and its plugin instances live and stable during callback dispatch.
+An invalid reference or an empty array clears any previously assigned plugins and leaves <c>PluginCount</c> at
+zero. An array exceeding <c>INT_LENGTH</c> (32767 entries) clears any prior assignment and fails validation in
+<c>Validate</c> during <c>Initialize</c>. Callbacks run during both <c>WORKING</c> and <c>STOPPED</c>,
+including while the controller is disabled; zero slots inside the array are skipped.
 </description>
 <param name="plugins">Stable plugin array borrowed by the controller.</param>
 *)
 METHOD PROTECTED AssignPlugins
 VAR_IN_OUT CONSTANT
 	plugins : ARRAY [*] OF IAutomationControllerPlugin;
+END_VAR
+VAR
+	pluginCount : LINT;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF __ISVALIDREF(plugins) THEN
-	_Plugins := plugins;
-	_PluginCount := TO_INT(1 + UPPER_BOUND(plugins, 1) - LOWER_BOUND(plugins, 1));
-END_IF]]></ST>
+        <ST><![CDATA[IF _OperationalState <> OPERATIONAL_STATE.INITIALIZING THEN
+	TOF_Core.Exceptions.ThrowInvalidState(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "Cannot assign plugins outside INITIALIZING"
+	);
+END_IF
+
+_Plugins := 0;
+_PluginCount := 0;
+_PluginsExceedCapacity := FALSE;
+
+IF NOT __ISVALIDREF(plugins) THEN
+	RETURN;
+END_IF
+
+// Compute length in LINT to prevent DINT/INT overflow on extreme or oversized bounds.
+pluginCount := TO_LINT(UPPER_BOUND(plugins, 1)) - TO_LINT(LOWER_BOUND(plugins, 1)) + 1;
+
+IF pluginCount <= 0 THEN
+	RETURN;
+END_IF
+
+IF pluginCount > TOF_Core.SignedInt16.MAX_VALUE THEN
+	_PluginsExceedCapacity := TRUE;
+	RETURN;
+END_IF
+
+_Plugins := plugins;
+_PluginCount := TO_INT(pluginCount);]]></ST>
       </Implementation>
     </Method>
     <Property Name="ChildCount" Id="{9220f711-cd6b-4535-afb7-2d29bd70dbf0}">
@@ -383,7 +419,17 @@ END_IF]]></ST>
 VAR
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF ChildCount > 0 AND_THEN NOT __ISVALIDREF(Children) THEN
+        <ST><![CDATA[IF _PluginsExceedCapacity THEN
+	TOF_Core.Exceptions.ThrowClassInitialization(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		errorMessage := "Assigned plugins array exceeds maximum INT_LENGTH capacity (32767)"
+	);
+END_IF
+
+IF ChildCount > 0 AND_THEN NOT __ISVALIDREF(Children) THEN
 	TOF_Core.Exceptions.ThrowDataMemberNotSpecified(
 		sourceNamespaceName := NamespaceName,
 		sourceClassName := ClassName,

@@ -55,7 +55,8 @@ plans may remain in journals with links, not competing active copies.
 
 ## Language and terms
 
-- Communicate with the owner in Ukrainian unless requested otherwise.
+- Communicate with the owner in Ukrainian unless requested otherwise. Reply as concisely as possible: no intros,
+  filler, or unrequested reports. When clarification is needed, ask at most 2 key questions, one sentence each.
 - Write code, comments, identifiers, commit messages and DocGen in English. Keep local journals in Ukrainian.
 - Owner: project author who authorizes plans/contracts and runs verifications.
 - Agreed plan/contract: owner-approved in chat or recorded with approval evidence. A contract alone does not
@@ -67,11 +68,14 @@ plans may remain in journals with links, not competing active copies.
 
 ## Scope, design and human understanding
 
-- Keep each change focused on one logical objective and reviewable in small completed steps. Preserve owner changes.
-  Separate independent refactoring, optimization and behavior changes; do not bulk-edit unrelated code or formatting.
-- Before complex implementation, explain the problem/root cause, intended behavior, contracts/invariants, approach,
-  alternatives, risks and verification criteria. Obtain decisions for new behavior or public API changes not already
-  authorized; continue independent agreed work. Do not repeatedly seek approval for an already agreed plan.
+- Work in micro-steps: unless batch execution is explicitly requested, implement one small unit at a time (e.g. one
+  small function/method of ~15–30 lines or one narrow edit, without creating many files at once) and pause for owner
+  check before proceeding.
+- Write the simplest possible code satisfying the contract. Do not add functions, members, patterns, abstractions, or
+  handling not explicitly requested (beyond mandatory contract and TwinCAT safety rules). Do not rewrite existing code
+  without direct need; preserve owner changes and separate refactoring, optimization, and behavior changes.
+- Obtain owner decisions for new behavior or public API changes not already authorized, stating contracts or tradeoffs
+  briefly (deep analysis only when complex or requested). Continue independent agreed work without re-asking approval.
 - Fix issues necessary for correctness within the authorized task. Record independent defects, risks and useful
   improvements in `BACKLOG.md`, checking duplicates first. Include location, scenario/evidence, impact, recommendation,
   priority and confidence; distinguish confirmed defects, hypotheses and optional improvements. Explain a necessary
@@ -79,14 +83,10 @@ plans may remain in journals with links, not competing active copies.
 - Add and implement a companion interface whenever callers need to check at runtime whether an FB supports a
   specific role. TwinCAT checks interface compatibility through `__QUERYINTERFACE` and has no equivalent runtime
   check for FB classes. Follow the [interface design rules](AgentRules/DESIGN.md#architecture--design).
-- Prefer the simplest maintainable solution satisfying the contract. Explain non-obvious algorithms and tradeoffs;
-  justify extra complexity or optimization with a concrete need and expected benefit.
-- Match human review depth to risk: memory/ownership, lifecycle, cross-task synchronization and PLC timing require
-  explicit mechanism and invariants; algorithms require complexity and edge cases; routine edits need outcome checks.
-  Identify the few critical code locations the owner should inspect and useful technical insights without forcing
-  a tutorial. Use a learning/collaboration mode when requested.
+- Match human review pointers to actual risk (memory/ownership, lifecycle, cross-task synchronization, PLC timing, or
+  non-obvious algorithms) without forcing a tutorial or verbose report. Use a learning/collaboration mode when requested.
 - Preserve settled decisions unless new evidence or explicit instructions justify reopening them. When intent or
-  contracts conflict, ask a concrete question before dependent edits and continue independent work.
+  contracts conflict, ask a concrete one-sentence question before dependent edits and continue independent work.
 
 ## Execution and verification
 
@@ -99,26 +99,22 @@ plans may remain in journals with links, not competing active copies.
 - Git read-only operations (`status`, `diff`, `log`, `show`) are permitted. Do not stage, commit/amend, push,
   reset, checkout, restore or stash without direct owner instruction.
 - Define tests from contracts and independent expected outcomes, including boundaries/failure paths. Do not weaken
-  tests to accommodate an implementation. Add relevant regression coverage with code changes per the testing rules;
-  report coverage gaps and checks the owner still needs to run.
+  tests to accommodate an implementation. Add relevant regression coverage per the testing rules (as a dedicated
+  micro-step during incremental work) and note checks the owner still needs to run.
 
-## Self-review and completion report
+## Self-review
 
-After each code change, review the following with `PASS`, `FAIL`, `UNKNOWN` or `N/A` and brief evidence:
+Before concluding any code change, silently verify items 1–6 internally (do not output this checklist or a boilerplate
+report unless requested):
 
 1. Original problem solved; solution and scope are as simple as the contract allows.
 2. Contracts, invariants, compatibility and intended behavior preserved or explicitly approved to change.
 3. Boundary/failure paths, cleanup, ownership, lifetime and cross-task access handled.
 4. Time/memory costs, dynamic allocation and potentially unbounded operations identified; PLC determinism assessed.
 5. Tests check intended behavior independently; executed checks and their revision/results distinguished from plans.
-6. Assumptions, remaining findings and critical human-review locations disclosed; rollback/localization understood.
+6. Assumptions, remaining findings and critical human-review locations identified; rollback/localization understood.
 
-Distinguish reasoning, static review, compilation and runtime evidence. Never claim the owner understood/reviewed
-something or that another agent independently reviewed it without evidence. Self-review is not independent review;
-recommend a separate review for high-risk work and report when it has not occurred. Resolve in-scope confirmed
-failures before declaring completion; leave unexecuted verification `UNKNOWN`, not `PASS`.
-
-In Ukrainian, report purpose/result, changed files and why, relevant compatibility and algorithm implications,
-verification/evidence, remaining risks/decisions and human-review pointers. Scale detail to risk; for documentation-only
-work summarize relevant checks and mark code/runtime concerns inapplicable. Show code only when it explains a specific
-issue or choice. State how to isolate or revert the change without performing an unauthorized Git rollback.
+Distinguish reasoning, static review, compilation and runtime evidence; never present unexecuted verification as passed
+or claim independent/owner review without evidence. Resolve in-scope confirmed failures before finishing. Keep replies
+minimal (state only the step outcome, next micro-step, and any real risk, unverified assumption, or critical review
+pointer); output detailed reports only for audits or when explicitly requested.

@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="List" Id="{423efb90-4c6a-41e3-8889-647ff943b33e}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -225,11 +225,16 @@ VAR_INPUT
 END_VAR
 VAR_OUTPUT
 	index : TOF_Core.DINT_INDEX;
+END_VAR
+VAR
+	targetIndex : TOF_Core.DINT_INDEX;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[index := _Length;
+        <ST><![CDATA[targetIndex := _Length;
 
-AppendGeneric := InsertGeneric(index := index, value := value);]]></ST>
+AppendGeneric := InsertGeneric(index := targetIndex, value := value);
+
+index := targetIndex;]]></ST>
       </Implementation>
     </Method>
     <Property Name="Capacity" Id="{f88ebbc6-043e-4384-9aab-efeb366abd1b}">
@@ -264,30 +269,39 @@ PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
     </Property>
     <Method Name="Clear" Id="{6eeb2dd8-b2fb-4bd3-af28-3d4655f329b4}">
       <Declaration><![CDATA[(*!
-<summary>Removes all entries and releases dynamic backing storage.</summary>
+<summary>Removes all entries and optionally releases dynamic backing storage.</summary>
 <description>
-Owned payload is released best effort through GENERIC_VALUE.Release; borrowed storage is not freed. Static
-capacity and the borrowed validator are retained. Dynamic capacity becomes zero. Returns this collection and
-invalidates positions and views. Cleanup callbacks must not reenter mutation. Descendants cannot override this
-storage operation; capacity, indexing and disposal remain governed by this collection implementation.
+Owned payload is released best effort through GENERIC_VALUE.Release; borrowed storage is not freed. The
+default retains dynamic capacity for reuse; releaseDynamicMemory = TRUE deletes dynamic backing storage and
+sets dynamic capacity to zero. Static capacity and the borrowed validator are retained. Returns this
+collection and invalidates positions and views. Cleanup callbacks must not reenter mutation. Descendants
+cannot override this storage operation; capacity, indexing and disposal remain governed by this collection
+implementation.
 </description>
 *)
 METHOD FINAL Clear : IList
+VAR_INPUT
+	releaseDynamicMemory : BOOL := FALSE;
+END_VAR
 VAR
 	i : DINT;
+	entryCount : DINT;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[Clear := THIS^;
-
-FOR i := 0 TO _Length - 1 DO
-	_Array[i].Release();						
-END_FOR	
-
+entryCount := _Length;
 _Length := 0;
-_DynamicCapacity := 0;
 
-IF _Array <> 0 AND_THEN Dynamic THEN
-	__DELETE(_Array);	
+FOR i := 0 TO entryCount - 1 DO
+	_Array[i].Release();
+END_FOR
+
+IF releaseDynamicMemory AND_THEN Dynamic THEN
+	_DynamicCapacity := 0;
+
+	IF _Array <> 0 THEN
+		__DELETE(_Array);
+	END_IF
 END_IF]]></ST>
       </Implementation>
     </Method>
@@ -460,10 +474,7 @@ PROPERTY FINAL Empty : BOOL]]></Declaration>
       <Declaration><![CDATA[(*!
 <summary>Releases owned payload and backing storage during non-relocating destruction.</summary>
 <description>
-Calls Clear when bInCopyCode is FALSE; during online-change copy exit (bInCopyCode = TRUE), preserves stored
-elements and dynamic heap storage for the copied instance. Lifecycle methods and payload cleanup callbacks
-must not raise exceptions or reenter mutation. Payload release is best effort, not proof of successful
-destruction.
+Calls Clear(releaseDynamicMemory := TRUE) when bInCopyCode is FALSE; during online-change copy exit (bInCopyCode = TRUE), preserves stored elements and dynamic heap storage for the copied instance. Lifecycle methods and payload cleanup callbacks must not raise exceptions or reenter mutation. Payload release is best effort, not proof of successful destruction.
 </description>
 *)
 
@@ -477,7 +488,7 @@ END_VAR
 	RETURN;
 END_IF
 
-Clear();]]></ST>
+Clear(releaseDynamicMemory := TRUE);]]></ST>
       </Implementation>
     </Method>
     <Method Name="FB_init" Id="{7bc30a89-0227-48d6-bfc1-e831cfff4350}">
@@ -844,10 +855,11 @@ _Length := _Length - 1;]]></ST>
       <Declaration><![CDATA[(*!
 <summary>Removes the first list entry equal to a borrowed query.</summary>
 <description>
-Uses default GENERIC_VALUE equality; isObject = TRUE requires a live Object FB instance. Reports removed on a
-successful match and returns this list. Owned stored payload is released; the query is not adopted or
-separately released. Equality exceptions propagate. Descendants cannot override this storage operation;
-capacity, indexing and disposal remain governed by this collection implementation.
+Uses default GENERIC_VALUE equality; isObject = TRUE requires a live Object FB instance. Delegates to
+RemoveFirstGeneric, reports removed on a successful match and returns this list. Owned stored payload is
+released; the query is not adopted or separately released. Equality exceptions propagate. Descendants cannot
+override this storage operation; capacity, indexing and disposal remain governed by this collection
+implementation.
 </description>
 *)
 METHOD FINAL RemoveFirst : IList
@@ -860,7 +872,6 @@ VAR_OUTPUT
 END_VAR
 VAR
 	genericValue : TOF_Core.GENERIC_VALUE;
-	i : TOF_Core.DINT_INDEX;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[RemoveFirst := THIS^;
@@ -871,14 +882,89 @@ IF _Length > 0 THEN
 		isObject := isObject,
 		memoryManagementBehavior := TOF_Core.GENERIC_MEMORY_MANAGEMENT_BEHAVIOR.STORE_ORIGINAL_REFERENCE_AND_NOT_OWNS_MEMORY
 	);
-	
+
+	RemoveFirstGeneric(value := genericValue, releaseValue := FALSE, removed => removed);
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="RemoveFirstGeneric" Id="{e4958ee7-a158-4a32-9e91-f6cd3496ef24}">
+      <Declaration><![CDATA[(*!
+<summary>Removes the first list entry equal to a generic query and optionally releases the query.</summary>
+<description>
+Uses GENERIC_VALUE.Equals in a linear search. Reports removed on a successful match and returns this list.
+Owned stored payload of the removed entry is released best effort.
+<note type="information">
+releaseValue defaults to FALSE (the query is borrowed by default). Pass releaseValue := TRUE only when the
+caller holds disposal rights and wants Release called on the local query copy after the search completes,
+including on a miss or failure. The caller's aliases retain their values. Never request disposal of storage
+retained by the collection or another live owner.
+</note>
+Requested release is attempted after both successful lookup/removal and failure. Before cleanup, the original
+framework exception is retained and a borrowed static system exception is cloned to preserve its code, catch
+point and timestamps across cleanup callbacks. ExceptionManager.Throw propagates the captured exception in the
+current cyclic task. Native errors use the framework SystemException representation. If capturing the system
+exception fails with terminal OOM, query cleanup is still attempted and terminal OOM takes precedence. Terminal
+allocation state is never cleared. Release is best effort and does not prove successful deallocation. Cleanup
+callbacks must not reenter collection mutation. Descendants cannot override this storage operation;
+capacity, indexing and disposal remain governed by this collection implementation.
+</description>
+*)
+METHOD FINAL RemoveFirstGeneric : IList
+VAR_INPUT
+	value : TOF_Core.GENERIC_VALUE;
+	releaseValue : BOOL := FALSE;
+END_VAR
+VAR_OUTPUT
+	removed : BOOL;
+END_VAR
+VAR
+	exceptionCode : __SYSTEM.ExceptionCode;
+	caughtException : TOF_Core.IException;
+
+	i : DINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[RemoveFirstGeneric := THIS^;
+
+__TRY
 	FOR i := 0 TO _Length - 1 DO
-		IF _Array[i].Equals(otherValue := genericValue) THEN
+		IF _Array[i].Equals(otherValue := value) THEN
 			RemoveAt(index := i);
 			removed := TRUE;
-			RETURN;
+			EXIT;
 		END_IF
 	END_FOR
+__CATCH(exceptionCode)
+	caughtException := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+__ENDTRY
+
+IF releaseValue THEN
+	IF caughtException <> 0 AND_THEN NOT caughtException.IsDynamicInstance THEN
+		__TRY
+			TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+			__QUERYINTERFACE(caughtException.Clone(), caughtException);
+		__CATCH(exceptionCode)
+			value.Release();
+
+			TOF_Core.ExceptionManager.ReThrowLastException(
+				exceptionCode := exceptionCode,
+				catchPointNamespaceName := NamespaceName,
+				catchPointPOUName := __POUNAME(),
+				catchPointPosition := __POSITION()
+			);
+		__ENDTRY
+	END_IF
+
+	value.Release();
+END_IF
+
+IF caughtException <> 0 THEN
+	TOF_Core.ExceptionManager.Throw(exception := caughtException);
 END_IF]]></ST>
       </Implementation>
     </Method>
@@ -902,7 +988,7 @@ VAR_INPUT
 	maxRemoved : UDINT := TOF_Core.UnsignedInt32.MAX_VALUE;
 END_VAR
 VAR_OUTPUT
-	removedCount : DINT;
+	removedCount : TOF_Core.DINT_LENGTH;
 END_VAR
 VAR
 	i : DINT;
@@ -1040,8 +1126,8 @@ PROPERTY SelfSize : ULINT]]></Declaration>
 Borrows the original during the call. isObject = TRUE requires a live Object FB instance implementing
 ICloneable; other data is copied as bytes without recursively cloning references. A prepared copy is released
 if insertion fails before acceptance; exceptions propagate. Engine-managed exception objects are unsupported.
-Any index output is meaningful only on success. Descendants cannot override this storage operation; capacity,
-indexing and disposal remain governed by this collection implementation.
+Descendants cannot override this storage operation; capacity, indexing and disposal remain governed by this
+collection implementation.
 The original failure is captured before cleanup so nested cleanup handling cannot replace its payload.
 A static native wrapper is cloned before cleanup; failure to capture still attempts prepared-copy disposal.
 Terminal allocation failure takes precedence and no exception clone is allocated after its latch is set.
@@ -1262,10 +1348,9 @@ END_WHILE]]></ST>
       <Declaration><![CDATA[(*!
 <summary>Exchanges two positions without cloning or releasing payload.</summary>
 <description>
-Returns this list. Different indices must be valid or an exception is raised. Current implementation returns
-immediately for equal indices without validating them. Payload ownership is preserved. Descendants cannot
-override this storage operation; capacity, indexing and disposal remain governed by this collection
-implementation.
+Returns this list. Both indices must be within the valid range 0 to Length - 1, even when index1 equals index2,
+or ArgumentOutOfRangeException is raised. Payload ownership is preserved. Descendants cannot override this
+storage operation; capacity, indexing and disposal remain governed by this collection implementation.
 </description>
 *)
 METHOD FINAL Swap : IList
@@ -1279,9 +1364,7 @@ END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[Swap := THIS^;
 
-IF index1 = index2 THEN
-	RETURN;
-ELSIF index1 < 0 OR_ELSE index1 >= _Length THEN
+IF index1 < 0 OR_ELSE index1 >= _Length THEN
 	TOF_Core.Exceptions.ThrowArgumentOutOfRange(
 		sourceNamespaceName := NamespaceName,
 		sourceClassName := ClassName,
@@ -1299,6 +1382,8 @@ ELSIF index2 < 0 OR_ELSE index2 >= _Length THEN
 		argumentName := 'index2',
 		argumentValue := index2
 	);
+ELSIF index1 = index2 THEN
+	RETURN;
 END_IF
 
 tmp := _Array[index1];

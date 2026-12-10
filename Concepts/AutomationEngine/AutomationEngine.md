@@ -24,7 +24,7 @@ The top-level runner you call once per PLC task cycle (`TOF_Automation.Automatio
 * Takes an array of root `IAutomationComponent` objects in `FB_init(components := ...)` (keep that array alive and unchanged while the runner exists).
 * Initializes and runs all root components in one owning PLC task (`Execute()` takes no arguments; do not call `Execute()` again from inside a component callback).
 * Automatically runs `TOF_Core.System.Execute()`, services `TOF_Core.LogManager.ExecuteCurrentTaskLogger()`, checks the global out-of-memory flag via `DynamicMemoryManager.RaiseIfAllocationFailed()`, and cleans up temporary exceptions at the end of every cycle.
-* States (`AUTOMATION_RUNNER_STATE`): `WAITING_FOR_SYSTEM_DATA`, `INITIALIZING`, `RUNNING`, or `INVALID` (if setup or root initialization failed; see `InitializationErrorMessage`).
+* States (`AUTOMATION_RUNNER_STATE`): `WAITING_FOR_SYSTEM_DATA`, `INITIALIZING`, `RUNNING`, or `INVALID` (if root configuration, root initialization, or an uncaught non-OOM cycle/cleanup exception fails; inspect via `IErrorProvider` — `HasError` and `Error` on `IAutomationRunner` / `AutomationRunner`). Only terminal out-of-memory escapes `Execute()`.
 
 ### 3.2. `AutomationComponent`
 

@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="FileSystemQueueBindingTest" Id="{e64dec38-42ac-4d21-b84e-f6d9f7a41558}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -25,11 +25,14 @@ VAR CONSTANT
 	_InitialFilePath : STRING(255) := 'initial-binding.bin';
 	// Replacement path used to verify that the child still borrows the resource.
 	_UpdatedFilePath : STRING(255) := 'updated-binding.bin';
+	// Initial target net ID exposed by the manager before live mutation.
+	_InitialAmsNetId : Tc2_System.T_AmsNetID := '1.2.3.4.1.1';
+	// Updated target net ID observed through the borrowed child view.
+	_UpdatedAmsNetId : Tc2_System.T_AmsNetID := '5.6.7.8.1.1';
 END_VAR
 VAR
 	_Manager : TOF_FileSystem.FileContentManager(name := "binding manager");
 	_Read : TOF_FileSystem.ReadBytesFromFile(name := "bound read");
-	_Unbound : TOF_FileSystem.ReadBytesFromFile(name := "unbound view");
 END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
@@ -74,13 +77,31 @@ Assert.ThatDInt(actual := _Manager.PendingTaskCount, message := "Null enqueue mu
 	expected := 0
 );
 
+Assert.ThatBool(
+	actual := _Read.IsBoundToFile,
+	message := "Fresh child must not report an active file binding"
+).IsFalse();
+Assert.ThatString(
+	actual := _Read.AmsNetId,
+	message := "Unbound child must expose an empty AmsNetId"
+).ToBe(expected := '');
+
 _Manager.FilePath := _InitialFilePath;
+_Manager.AmsNetId := _InitialAmsNetId;
 _Manager.Enqueue(fileHandleTask := _Read);
+Assert.ThatBool(
+	actual := _Read.IsBoundToFile,
+	message := "Enqueue must bind the child to the manager resource"
+).IsTrue();
 Assert.ThatDInt(actual := _Manager.PendingTaskCount, message := "Enqueue must add the child").ToBe(expected := 1);
 Assert.ThatString(
 	actual := _Read.FilePath,
 	message := "Enqueue must expose the manager's configured file path through the child"
 ).ToBe(expected := _InitialFilePath);
+Assert.ThatString(
+	actual := _Read.AmsNetId,
+	message := "Enqueue must expose the manager's configured AmsNetId through the child"
+).ToBe(expected := _InitialAmsNetId);
 
 _Manager.ClearWaitingTasks();
 Assert.ThatDInt(actual := _Manager.PendingTaskCount, message := "ClearWaitingTasks must remove the child").ToBe(
@@ -92,22 +113,40 @@ IF _Manager.PendingTaskCount <> 0 THEN
 END_IF
 
 _Manager.FilePath := _UpdatedFilePath;
+_Manager.AmsNetId := _UpdatedAmsNetId;
+_Read.Timeout := T#2S;
 Assert.ThatString(
 	actual := _Read.FilePath,
 	message := "A removed child must retain a live view of the manager's resource"
 ).ToBe(expected := _UpdatedFilePath);
+Assert.ThatString(
+	actual := _Read.AmsNetId,
+	message := "A removed child must retain a live AmsNetId view of the manager's resource"
+).ToBe(expected := _UpdatedAmsNetId);
 
 Assert.ThatBool(actual := _Read.Reset(), message := "READY Reset is allowed").IsTrue();
+Assert.ThatBool(
+	actual := _Read.IsBoundToFile,
+	message := "READY Reset must preserve the live binding"
+).IsTrue();
 Assert.ThatString(
 	actual := _Read.FilePath,
 	message := "READY Reset must preserve the live binding"
 ).ToBe(expected := _UpdatedFilePath);
 
-_Read.SetFileHandleResource(fileHandleResource := _Unbound.FileHandleResource);
+_Read.ClearFileBinding();
 Assert.ThatBool(
-	actual := __ISVALIDREF(_Read.FileHandleResource),
-	message := "Invalid resource view must clear a READY binding"
+	actual := _Read.IsBoundToFile,
+	message := "ClearFileBinding must clear a READY binding"
 ).IsFalse();
+Assert.ThatString(
+	actual := _Read.FilePath,
+	message := "ClearFileBinding must clear the exposed file path"
+).ToBe(expected := '');
+Assert.ThatString(
+	actual := _Read.AmsNetId,
+	message := "ClearFileBinding must clear the exposed AmsNetId"
+).ToBe(expected := '');
 
 _Manager.Enqueue(fileHandleTask := _Read);
 _Manager.ClearWaitingTasks();
@@ -145,14 +184,18 @@ END_IF
 checkRebindingRejected(phase := "STOPPED");
 Assert.ThatBool(actual := _Read.Reset(), message := "Cancelled child must accept Reset").IsTrue();
 Assert.ThatBool(
-	actual := __ISVALIDREF(_Read.FileHandleResource),
+	actual := _Read.IsBoundToFile,
 	message := "STOPPED Reset must clear the resource binding"
-).IsFalse();]]></ST>
+).IsFalse();
+Assert.ThatString(
+	actual := _Read.AmsNetId,
+	message := "STOPPED Reset must clear the exposed AmsNetId"
+).ToBe(expected := '');]]></ST>
       </Implementation>
     </Method>
     <Method Name="checkRebindingRejected" Id="{0e854f32-f945-4f79-aad4-783891a0882b}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
-Checks that clearing outside READY raises StandardException and preserves the bound file path.
+Checks that clearing, enqueueing or configuring outside READY raises InvalidStateException and preserves state.
 phase — Identifies the child lifecycle phase in assertion messages.
 *)
 METHOD PRIVATE checkRebindingRejected
@@ -162,12 +205,14 @@ END_VAR
 VAR
 	exceptionCode : __SYSTEM.ExceptionCode;
 	caught : TOF_Core.IException;
-	standard : TOF_Core.IStandardException;
+	invalidState : TOF_Core.IInvalidStateException;
 	thrown : BOOL;
+	enqueueThrown : BOOL;
+	configThrown : BOOL;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[__TRY
-	_Read.SetFileHandleResource(fileHandleResource := _Unbound.FileHandleResource);
+	_Read.ClearFileBinding();
 __CATCH(exceptionCode)
 	thrown := TRUE;
 	caught := TOF_Core.ExceptionManager.GetLastException(
@@ -177,14 +222,74 @@ __CATCH(exceptionCode)
 		catchPointPosition := __POSITION()
 	);
 	Assert.ThatBool(
-		actual := __QUERYINTERFACE(caught, standard),
-		message := TOF_Core.WideStrings.Concat255(phase, " rebinding must raise StandardException")
+		actual := __QUERYINTERFACE(caught, invalidState),
+		message := TOF_Core.WideStrings.Concat255(phase, " clearing must raise InvalidStateException")
 	).IsTrue();
 __ENDTRY
 
 Assert.ThatBool(
 	actual := thrown,
-	message := TOF_Core.WideStrings.Concat255(phase, " rebinding must be rejected")
+	message := TOF_Core.WideStrings.Concat255(phase, " clearing must be rejected")
+).IsTrue();
+
+invalidState := 0;
+caught := 0;
+
+__TRY
+	_Manager.Enqueue(fileHandleTask := _Read);
+__CATCH(exceptionCode)
+	enqueueThrown := TRUE;
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	Assert.ThatBool(
+		actual := __QUERYINTERFACE(caught, invalidState),
+		message := TOF_Core.WideStrings.Concat255(phase, " enqueue must raise InvalidStateException")
+	).IsTrue();
+__ENDTRY
+
+Assert.ThatBool(
+	actual := enqueueThrown,
+	message := TOF_Core.WideStrings.Concat255(phase, " enqueue of non-READY child must be rejected")
+).IsTrue();
+Assert.ThatDInt(
+	actual := _Manager.PendingTaskCount,
+	message := TOF_Core.WideStrings.Concat255(phase, " enqueue refusal must leave queue empty")
+).ToBe(expected := 0);
+
+invalidState := 0;
+caught := 0;
+
+__TRY
+	_Read.Timeout := T#5S;
+__CATCH(exceptionCode)
+	configThrown := TRUE;
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	Assert.ThatBool(
+		actual := __QUERYINTERFACE(caught, invalidState),
+		message := TOF_Core.WideStrings.Concat255(phase, " configuration must raise InvalidStateException")
+	).IsTrue();
+__ENDTRY
+
+Assert.ThatBool(
+	actual := configThrown,
+	message := TOF_Core.WideStrings.Concat255(phase, " configuration change must be rejected")
+).IsTrue();
+Assert.ThatBool(
+	actual := _Read.Timeout = T#2S,
+	message := TOF_Core.WideStrings.Concat255(phase, " configuration refusal must preserve Timeout")
+).IsTrue();
+Assert.ThatBool(
+	actual := _Read.IsBoundToFile,
+	message := TOF_Core.WideStrings.Concat255(phase, " clearing refusal must preserve the resource binding")
 ).IsTrue();
 Assert.ThatString(
 	actual := _Read.FilePath,
@@ -213,8 +318,8 @@ Assert.ThatBool(
 	message := "Read task must be ready after cleanup"
 ).IsTrue();
 
-IF _Read.State.Ready AND_THEN __ISVALIDREF(_Read.FileHandleResource) THEN
-	_Read.SetFileHandleResource(fileHandleResource := _Unbound.FileHandleResource);
+IF _Read.State.Ready AND_THEN _Read.IsBoundToFile THEN
+	_Read.ClearFileBinding();
 END_IF]]></ST>
       </Implementation>
     </Method>

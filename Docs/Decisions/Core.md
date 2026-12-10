@@ -30,6 +30,42 @@ in the [verification matrix](../../Audit/VALIDATION.md).
 - A shared backend is used through `QueuedLogger` with a single cyclic owner task. `LogManager` and `AdsLogger` contain
   no-throw fatal observations in `TryLog*` (prelatched or contained OOM → `FALSE`, the latch is not cleared).
 
+<a id="error-mutation-api-redesign-2026-12-09"></a>
+
+## 2026-12-09. State-level ERROR mutators (Accepted)
+
+With owner approval (without backward compatibility), `TOF_Core.ERROR` was redesigned around whole-state and
+layer-oriented operations instead of independent per-field setters:
+
+- **Retained:** `Clear()`, `Fill(severity, topSource, rootSource, topMessage, rootMessage, localTimestamp, utcTimestamp)`,
+  `SetSeverity(severity)` (independent field), and `SetTop(topSource, topMessage, localTimestamp, utcTimestamp)`
+  (replaces only the outer layer while keeping `Severity`, `RootSource`, and `RootMessage`; empty root fields stay
+  empty).
+- **Added:**
+  - `FillSingle(severity, sourceNamespaceName, sourceClassName, sourcePOUName, message, localTimestamp, utcTimestamp)`
+    initializes a new single-layer failure atomically with `Top = Root` for both formatted source and message, and
+    explicit timestamps (no hidden clock reads and no default timestamps).
+  - `CopyFrom(source : REFERENCE TO READ_ONLY_ERROR)` copies all seven fields atomically without dynamic allocation
+    and supports self-copy. Invalid `source` raises `ArgumentNotSpecifiedException` per mandatory-operand rules.
+  - `Merge(source : REFERENCE TO READ_ONLY_ERROR)` ignores an empty `source`, copies all fields via `CopyFrom` when
+    the target is empty, and replaces only `Top*` and timestamps via `SetTop` (preserving `Severity` and `Root*`)
+    when the target is already populated; invalid `source` raises `ArgumentNotSpecifiedException`. Used directly by
+    `TOF_Tasks.Task` (`RecordChildError`, `recordExceptionError`, `recordMessageError`), removing `Task.recordError`.
+- **Removed:** `SetMessage`, `SetSource`, and `SetTimestamps` (removed directly without `Deprecated` stubs).
+
+Rejected alternatives:
+
+1. **Per-field builder setters** (`SetTopMessage`, `SetRootMessage`, etc.): keeps non-atomic partial construction and
+   allows inconsistent intermediate states or omitted timestamps (`EPOCH`).
+2. **State-dependent behavior inside `SetMessage`/`SetSource`**: silently altering whether `Root*` is written makes
+   ordinary setters unpredictable; layer-merging behavior belongs in the explicit `Merge` operation.
+3. **Keeping existing setters and fixing docs only**: leaves `SetMessage`/`SetSource` silently overwriting `Root*`.
+
+Scope: `ERROR.TcPOU`, production callers (`AutomationComponent`, `AutomationRunner`, `AnalogInput`, `Task`,
+`StatefulWorkflowObject`, `Workflow`, `TryCatchActivity`, `ParallelActivity`), `ErrorMutationTest`, affected tests in
+`Loggers`, `Tasks`, and `Workflow`, and documentation. Build and test execution on TwinCAT 3.1 Build 4026 are
+**UNKNOWN**.
+
 <a id="error-public-mutation-api-2026-12-09"></a>
 
 ## 2026-12-09. Public ERROR snapshot mutation API
@@ -41,7 +77,8 @@ encapsulation:
 - `ERROR.Fill` is public (moved out of `Service methods\`), enabling atomic initialization of all seven snapshot
   fields with `VAR_IN_OUT CONSTANT` message references.
 - `ERROR.SetTimestamps(localTimestamp, utcTimestamp)` sets `LocalTimestamp` and `UtcTimestamp` without modifying
-  `Severity`, sources, or messages.
+  `Severity`, sources, or messages *(superseded and removed in
+  [State-level ERROR mutators](#error-mutation-api-redesign-2026-12-09))*.
 - `ERROR.SetTop(topSource, topMessage, localTimestamp, utcTimestamp)` updates the outer diagnostic layer while
   preserving `Severity`, `RootSource`, and `RootMessage` (adopted over separate `SetTopSource`/`SetTopMessage`
   setters so outer source, message, and timestamps stay synchronized).
@@ -139,8 +176,8 @@ tasks no longer need private bypass loggers (`DiagnosticLogger`):
 - `System.GetCurrentTaskIndex` is public; `TASK_COUNT` is defined only in `System` based on `_TaskInfo`.
 - `TaskSystemState` keeps independent ADS FBs, `SystemDataValid`, cached time/timezone and a cycle counter for each
   cyclic task (`Execute` does not return `BOOL`; outside a cyclic task — defaults/`FALSE`/no-op).
-- `GetTaskCycleTime` returns `0` and `ERROR` outside a task without a heap exception; the period multiplication is
-  widened to `ULINT`.
+- `GetTaskCycleTime` returns `LTIME#0NS` outside `1..TASK_COUNT` without `ERROR` or a heap exception; the period
+  multiplication is widened to `ULINT`.
 
 ## Configuration serialization (Utilities/Configuration)
 

@@ -36,7 +36,7 @@ Executable sources:
 
 To test something that takes more than one PLC cycle (like a timer or file operation), extend `TOF_Testing.MultiCycleTest`. Keep your state and objects in FB fields. Set things up once in `OnBeforeTest`, advance one small step each cycle in `ExecuteTest`, and return `TOF_Testing.TEST_CYCLE_RESULT.BUSY` to wait for the next cycle or `TOF_Testing.TEST_CYCLE_RESULT.DONE` when finished (any failed assertion also stops the test immediately when `ExecuteTest` returns). Use a typed `ENUM` if your test has multiple steps.
 
-`Timeout` defaults to `T#1S` (change it before running; `T#0S` disables the timeout). `Elapsed` starts at zero and counts scheduled PLC task cycles using `LTIME` — so it measures PLC cycle time rather than CPU execution time or wall-clock pauses. If `Elapsed` reaches `Timeout` before the next step starts, the test stops with a timeout failure before running `ExecuteTest` again.
+`Timeout` defaults to `T#1S` (call `SetTimeout(...)` before running; `T#0S` disables the timeout). `Elapsed` starts at zero and counts scheduled PLC task cycles using `LTIME` — so it measures PLC cycle time rather than CPU execution time or wall-clock pauses. If `Elapsed` reaches `Timeout` before the next step starts, the test stops with a timeout failure before running `ExecuteTest` again.
 
 - [TimerDelayTest](../TwinCAT.OpenFramework.HowTo/Testing/TimerDelayTest.TcPOU)
 - [MultiCycleTestExample](../TwinCAT.OpenFramework.HowTo/Testing/MultiCycleTestExample.TcPOU)
@@ -117,7 +117,7 @@ Every `Assert.That*` call accepts an optional `message : WSTRING(255) := ""` pre
 
 ## Reporters and task boundaries
 
-By default, results are printed to TwinCAT ADS logs (`AdsReporter`). Set `runner.Reporter` before starting to use another reporter. `JUnitXmlReporter` builds a single JUnit XML testsuite where each testcase's `classname` is the group path (`ITestElement.GetPath()` walks up `Parent` names separated by `/`, ignoring empty names and truncating at 255 characters with `...`; loops in `Parent` links throw `StandardException`). Read `ContentLength` bytes starting at `ContentAddress` once `IsReady` is `TRUE` (before resetting or starting another run — an aborted run may leave partial XML, and never assign the `JUnitXmlReporter` FB directly to another variable).
+By default, results are printed to TwinCAT ADS logs (`AdsReporter`). Call `runner.SetReporter(...)` before starting to use another reporter. `JUnitXmlReporter` builds a single JUnit XML testsuite where each testcase's `classname` is the group path (`ITestElement.GetPath()` walks up `Parent` names separated by `/`, ignoring empty names and truncating at 255 characters with `...`; loops in `Parent` links throw `StandardException`). Read `ContentLength` bytes starting at `ContentAddress` once `IsReady` is `TRUE` (before resetting or starting another run — an aborted run may leave partial XML, and never assign the `JUnitXmlReporter` FB directly to another variable).
 
 Run each test tree, runner, and reporter from one cyclic PLC task only, and do not call them again from inside their own callbacks. To run tests in more than one task:
 

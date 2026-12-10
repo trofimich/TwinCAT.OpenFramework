@@ -1,7 +1,34 @@
 # Exceptions: E1–E9 summary and current contracts
 
-Updated **2026-11-19**. Final state of the `Core/Exceptions` subsystem and the adjacent policies; checks on the target
+Updated **2026-12-10**. Final state of the `Core/Exceptions` subsystem and the adjacent policies; checks on the target
 PLC are performed by the owner ([validation.md](../../Audit/VALIDATION.md)).
+
+<a id="automation-runner-invalid-containment-2026-12-10"></a>
+
+## 2026-12-10. AutomationRunner terminal INVALID containment and IErrorProvider diagnostics
+
+The owner approved simplifying `AutomationRunner` and `IAutomationRunner` (superseding the non-OOM re-raise and
+`ReadUnhandledException` clauses of `#automation-runner-boundary-2026-11-29`; terminal OOM priority,
+`SystemDataWaitTime` behavior, and `STOPPED` output behavior remain unchanged):
+
+- **Terminal `INVALID` containment for non-OOM errors.** Ordinary exceptions in controllers/components are handled
+  by their own exception handlers. Because of this, no non-OOM exception may escape `AutomationRunner.Execute()`.
+  Root configuration errors, root initialization transitions to `OPERATIONAL_STATE.INVALID`, and any unexpected
+  non-OOM exception escaping `executeCycle` or `DynamicMemoryManager.CleanupMemory()` are recorded as a
+  `CRITICAL` diagnostic, logged via `LogManager`, and transition the runner permanently to
+  `AUTOMATION_RUNNER_STATE.INVALID` without re-raising.
+- **Behavior while `INVALID`.** Subsequent `Execute()` cycles continue advancing `TOF_Core.System.Execute()`,
+  `TOF_Core.LogManager.ExecuteCurrentTaskLogger()`, and `DynamicMemoryManager.CleanupMemory()` (with OOM latch
+  checks), skip all root `Initialize`/`Execute` calls, and retain the initial failure diagnostic without
+  overwriting `_Error` or spamming repeated logs.
+- **Unified `IErrorProvider` diagnostics and `IAutomationRunner` contract.** `ReadUnhandledException` and
+  `VAR_OUTPUT InitializationErrorMessage` (along with the secondary exception-code fields) are removed in favor of
+  a single `_Error : TOF_Core.ERROR` exposed through `TOF_Core.IErrorProvider` (`Error`, `HasError`).
+  `IAutomationRunner` extends `TOF_Core.IExecutable` and `TOF_Core.IErrorProvider`, and exposes
+  `SystemDataWaitTime : LTIME`.
+- **Terminal OOM priority preserved.** Fatal allocation failure (`DynamicMemoryManager.HasAllocationFailed` /
+  `RaiseIfAllocationFailed`) continues to propagate `RTSEXCPT_OUT_OF_MEMORY` to the task boundary before
+  transitioning to `INVALID`, building snapshots, or running normal `CleanupMemory()`.
 
 <a id="copy-to-error-current-snapshot-2026-11-30"></a>
 
