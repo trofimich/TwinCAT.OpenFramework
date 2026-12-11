@@ -17,6 +17,25 @@ Updated **2026-11-19**. This is a summary of the current contracts of the `TwinC
 Implementation details are described beside the declarations in the code. Target scenarios and results are collected
 in the [verification matrix](../../Audit/VALIDATION.md).
 
+<a id="string-budget-fit-2026-12-10"></a>
+
+## 2026-12-10. Explicit string budget fitting (FitTo / TryFitTo)
+
+**Owner decision 2026-12-10, implemented.** `Strings` and `WideStrings` receive in-place truncation to an explicit
+budget because `ANY_STRING` describes physical capacity while callers such as `READ_ONLY_ERROR.ToString` need a
+smaller logical budget that leaves room for other fragments.
+
+| Area | Agreed contract |
+| --- | --- |
+| `FitTo(targetString, maxChars)`, `TryFitTo(...)` | Shortens the existing text in place. `maxChars` is the result length and includes the marker: bytes for `STRING`, UTF-16 code units for `WSTRING`. Zero empties the target; values above capacity are clamped. Text that already fits is unchanged. |
+| Marker | `WideStrings`: U+2026, one code unit. `Strings`: `...` when the budget is at least three bytes, `.` for one or two bytes. A `STRING` cut that splits a valid UTF-8 sequence moves back to the sequence start, so the result can be shorter than the budget. |
+| Failures | `FitTo` raises `NotSupportedException` for a mismatched target type and `TargetVariableMemoryOverflowException` for an invalid descriptor. `TryFitTo` catches exceptions and returns `FALSE` without re-raising them; partial modifications are not rolled back. Neither allocates dynamic memory. |
+| Shared internals | `InternalThrowIfNotStringTarget` removes the duplicated type check from the throwing append methods, `Join` and `FitTo`. `InternalTruncate` holds the marker and source-copy logic shared by `InternalAppendFit` and `InternalFitTo`. Existing append behavior, including the UTF-8 cut contract, is unchanged. |
+| `READ_ONLY_ERROR.ToString` | Replaced the direct `POINTER TO WORD` cut with `WideStrings.TryFitTo(..., topLimit)`; the shared budget and metadata rules are unchanged. |
+
+**Verification.** Static review only. Compilation, DocGen generation and PLC test execution on TwinCAT 3.1 Build
+4026 remain **UNKNOWN** until recorded in [VALIDATION](../../Audit/VALIDATION.md#string-budget-fit-2026-12-10).
+
 <a id="logmanager--task-local-api-2026-11-04"></a>
 
 ## LogManager — task-local API
