@@ -80,3 +80,28 @@ passes the active reporter. During recovery after an interruption it immediately
 A direct rename of the public API was performed. External implementations, overrides and direct calls require
 migration and a rebuild. The parameter, state transitions and call order are preserved. The build and run in
 TwinCAT — **UNKNOWN**.
+
+<a id="test-outcome-not-started-2026-12-11"></a>
+
+## 2026-12-11. `TEST_OUTCOME.NOT_RUN` renamed to `NOT_STARTED`
+
+The owner approved the rename after a naming review. `NOT_STARTED` describes the initial state before the first
+`Execute` and matches the other outcome names; the numeric value `0` and the enum attributes are unchanged.
+`TestCase.PrepareForRun` now assigns `TEST_OUTCOME.NOT_STARTED`. The reporter contract is unchanged: only
+`PASSED`, `FAILED` and `SKIPPED` are accepted as terminal outcomes.
+
+This is a breaking rename of a public enum value; external source that names `NOT_RUN` must migrate and rebuild.
+Static references in the repository were updated. The build and run in TwinCAT — **UNKNOWN**.
+
+<a id="assertions-construction-binding-2026-12-11"></a>
+
+## 2026-12-11. `Assertions` receives its owning test case in `FB_init`
+
+The owner removed the internal `Assertions.Bind` method and moved the binding to `FB_init`. The provider stores
+the borrowed test case once at construction, which removes the two-phase initialization and the dependency on
+the first `TestCase.Execute` cycle. Assertion entry still verifies that the case exists and is running, so
+`DataMemberNotSpecifiedException` and `InvalidStateException` remain unchanged.
+
+`testCase := 0` is accepted only for a deliberately unbound provider used by negative contract tests; lifecycle
+initialization never validates the case and never raises. Direct external instantiation of `Assertions` now
+requires an explicit `testCase` argument. The build and run in TwinCAT — **UNKNOWN**.
