@@ -56,7 +56,7 @@ The owner asked to restore the automatic start of tests after a manual project s
 The application starts a one-time run of both suites in the first working cycle after initialization.
 The auto-start results are available in the log and in Watch. A separate run for the CLI, as before, starts
 on a command with a `RunId`. During the auto-start, ADS returns `NotReady`, so that the CLI waits for a free runner
-and starts both suites under the confirmed ID. The temporary mode is disabled through `_AutoStartTests`.
+and starts both suites under the confirmed ID. The temporary mode is disabled through `AUTO_START_TESTS`.
 [Instructions](../TestsAndExamples.md#tests-auto-start-in-twincat-xae) · [Check](../../Audit/VALIDATION.md#tests-startup-run-2026-12-01)
 
 ## 2026-12-03. Total number of tests in a subtree

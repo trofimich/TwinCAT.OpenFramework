@@ -43,11 +43,11 @@ To test something that takes more than one PLC cycle (like a timer or file opera
 
 ## Group related tests
 
-`SingleCycleTest`, `MultiCycleTest`, and `TestGroup<N>` all implement `ITestElement`. Create your own concrete FB extending `TestGroup<N>` with a fixed child count `N`. Declare its tests and child groups with `parent := THIS^`, then put them in an interface array. Use the inherited `_ChildCount` constant to size the array — do not declare `VAR_GENERIC CONSTANT` again in the subclass.
+`SingleCycleTest`, `MultiCycleTest`, and `TestGroup<N>` all implement `ITestElement`. Create your own concrete FB extending `TestGroup<N>` with a fixed child count `N`. Declare its tests and child groups with `parent := THIS^`, then put them in an interface array. Use the inherited `CHILD_COUNT` constant to size the array — do not declare `VAR_GENERIC CONSTANT` again in the subclass.
 
 Override `Children` with the exact generic array type:
 
-`PROPERTY Children : REFERENCE TO ARRAY [0.._ChildCount - 1] OF TOF_Testing.ITestElement`
+`PROPERTY Children : REFERENCE TO ARRAY [0..CHILD_COUNT - 1] OF TOF_Testing.ITestElement`
 
 Its getter only needs `Children REF= _Children;`. Always return the same valid array and do not swap children while the group exists (the compiler allows writing through a reference property, so never modify it from outside). `N = 0` uses an empty array.
 
@@ -133,7 +133,7 @@ For standalone tests, call `runner.Execute()` (which defaults `cleanupTaskMemory
 ## Migration from TcUnit / older test versions
 
 * Replace old `TestSuite`, `ITestSuite`, `AsyncTestContext`, and `CurrentTestSession` classes by putting each test into its own `SingleCycleTest` or `MultiCycleTest` function block (using `OnBeforeTest`/`OnAfterTest` and returning `TEST_CYCLE_RESULT.BUSY` / `DONE`).
-* Put your fixed `ITestElement` child arrays inside concrete subclasses of `TestGroup<N>` and `TestRunner<N>` using `_ChildCount` for array bounds (do not redeclare `VAR_GENERIC CONSTANT`), implement `ClassName`, `NamespaceName`, and `SelfSize`, and pass `parent` explicitly at every construction site (`0` for root items, `THIS^` inside groups). `TestRunner.Configure` and `BindParent` were removed — test trees cannot be swapped between runs.
+* Put your fixed `ITestElement` child arrays inside concrete subclasses of `TestGroup<N>` and `TestRunner<N>` using `CHILD_COUNT` for array bounds (do not redeclare `VAR_GENERIC CONSTANT`), implement `ClassName`, `NamespaceName`, and `SelfSize`, and pass `parent` explicitly at every construction site (`0` for root items, `THIS^` inside groups). `TestRunner.Configure` and `BindParent` were removed — test trees cannot be swapped between runs.
 * Rename direct calls to `Reset(reporter := ...)` to `PrepareForRun(reporter := ...)`. Custom `ITestElement` implementations and `TestElement` subclasses that override `Reset` must migrate to `PrepareForRun(reporter : ITestReporter)`. Use the same override when migrating from the older `OnReset` hook. Call `SUPER^.PrepareForRun(reporter := reporter)` in subclass overrides. Use `GetPath()` to read the live parent path. Missing `Children` arrays or null slots throw `DataMemberNotSpecifiedException`; duplicate slots, wrong `Parent` links, parent loops, or already-running roots throw `StandardException`. Startup failures set `IsFinished := TRUE`, `ExitCode := -1`, and `CallbackMessage`; `TestGroup.PrepareForRun` and abort recovery through `TestRunner.Reset()` propagate errors so you can fix them and retry.
 * Read runner results as properties, for example `runner.IsFinished` and `runner.ExitCode`. If you used output mapping with `=>`, read the corresponding properties after calling `runner.Execute()`.
 * The ADS start message and the reporter start callback use the sum of the roots’ read-only `TotalTestCount` values. Each leaf counts once, including skipped tests. Empty groups contribute zero.

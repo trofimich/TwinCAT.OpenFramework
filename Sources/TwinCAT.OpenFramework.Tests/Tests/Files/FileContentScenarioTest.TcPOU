@@ -1,5 +1,5 @@
 ﻿<?xml version="1.0" encoding="utf-8"?>
-<TcPlcObject Version="1.1.0.1">
+<TcPlcObject Version="1.1.0.1" ProductVersion="3.1.4026.21">
   <POU Name="FileContentScenarioTest" Id="{2235d467-627c-4a56-8c28-52c39799f90a}" SpecialFunc="None">
     <Declaration><![CDATA[(*
 SPDX-FileCopyrightText: c 2026 Oleksandr Tiutyk <trofimich@gmail.com>
@@ -22,9 +22,9 @@ artifacts or a retained resource requiring inspection. Do not copy the leaf or r
 FUNCTION_BLOCK ABSTRACT FileContentScenarioTest EXTENDS TOF_Testing.MultiCycleTest
 VAR CONSTANT
 	// Timeout passed to each native file operation.
-	_NativeTimeout : TIME := T#2S;
+	NATIVE_TIMEOUT : TIME := T#2S;
 	// Opens a truncated text file for both writing and reading through the same handle.
-	_UpdateTextMode : DWORD := Tc2_System.Global_Variables.FOPEN_MODEWRITE
+	UPDATE_TEXT_MODE : DWORD := Tc2_System.Global_Variables.FOPEN_MODEWRITE
 		OR Tc2_System.Global_Variables.FOPEN_MODEPLUS
 		OR Tc2_System.Global_Variables.FOPEN_MODETEXT;
 END_VAR
@@ -41,9 +41,184 @@ END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
     </Implementation>
-    <Folder Name="Overriden methods" Id="{c15870b7-8d0d-409b-a3ee-fe1938781a8f}" />
     <Folder Name="Methods to override" Id="{6b8dc48c-244f-48ff-8fcc-123d89366a3b}" />
+    <Folder Name="Overriden methods" Id="{c15870b7-8d0d-409b-a3ee-fe1938781a8f}" />
     <Folder Name="Service methods" Id="{0f2da185-2fb7-48cb-a2a2-c627ebe110ea}" />
+    <Method Name="AdvanceScenario" Id="{63a0c3f9-d1fa-4677-8885-8f63748aaf97}" FolderPath="Methods to override\">
+      <Declaration><![CDATA[(*
+Advances one bounded scenario cycle once the test owns its directory.
+
+Returns TRUE on successful completion. On failure, use CheckScenario or copy a diagnostic into _ScenarioFailure.
+The base waits for stopping and directory cleanup before reporting. Leave any started manager work available
+for cooperative cancellation. Override DrainScenario if an independent operation may still be active.
+*)
+METHOD PROTECTED ABSTRACT AdvanceScenario : BOOL]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="CheckScenario" Id="{7f3851c2-42de-487c-89e2-b515f51f50e5}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Retains the first failed condition for reporting after cooperative cleanup.
+
+Use during AdvanceScenario. This never marks the test finished or interrupts the current callback.
+The base starts cleanup after the callback returns.
+
+condition — Condition required for the scenario to pass.
+message — Nonempty diagnostic for a false condition.
+*)
+METHOD PROTECTED FINAL CheckScenario
+VAR_INPUT
+	condition : BOOL;
+	message : WSTRING(255);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF NOT condition AND_THEN _ScenarioFailure = "" THEN
+	_ScenarioFailure := message;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="ConfigureFile" Id="{b5f23438-223f-4a72-8fa7-93c9980ef40b}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Configures the idle manager to open an owned fixture file using the specified access and format.
+
+Call before Start. The queue stops when its last operation finishes.
+filePath — Absolute path of the registered file inside this scenario's directory.
+modeFlags — Beckhoff file-open access and format flags.
+*)
+METHOD PROTECTED FINAL ConfigureFile
+VAR_INPUT
+	filePath : Tc2_System.T_MaxString;
+	modeFlags : DWORD;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Manager.FilePath := filePath;
+_Manager.ModeFlags := modeFlags;
+_Manager.PathType := Tc2_System.E_OpenPath.PATH_GENERIC;
+_Manager.Timeout := NATIVE_TIMEOUT;
+_Manager.StopWhenNoPendingTasks := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="DrainScenario" Id="{56fbf5cc-5700-46c9-b05d-9800199c9566}" FolderPath="Methods to override\">
+      <Declaration><![CDATA[(*
+Advances stopping of any operations driven independently from the file manager.
+
+Called after the manager stops and before the fixture attempts removal. Override only if the scenario starts
+operations outside the manager. Return FALSE while any such operation still needs cyclic work.
+The default returns TRUE. An exception delays cleanup for retry and is recorded as a cleanup failure.
+*)
+METHOD PROTECTED DrainScenario : BOOL]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[DrainScenario := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="ExecuteTest" Id="{42894896-e3fa-4361-848e-f43b6141a5e3}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(*
+Advances file work or cooperative cleanup and publishes the resulting outcome.
+
+A scenario exception enters the same cleanup phase as an ordinary failure. The manager and independent operations
+are drained before fixture removal. A cleanup interruption is retained and retried on later calls.
+The inherited test boundary handles the terminal allocation latch.
+*)
+METHOD PROTECTED FINAL ExecuteTest : TOF_Testing.TEST_CYCLE_RESULT
+VAR
+	exceptionCode : __SYSTEM.ExceptionCode;
+	exception : TOF_Core.IException;
+	finished : BOOL;
+	scenarioDiagnostic : TOF_Core.ERROR_MESSAGE;
+	cleanupFailure : TOF_Core.ERROR_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.BUSY;
+
+IF _Lifecycle = FILE_TEST_LIFECYCLE.RUNNING_SCENARIO THEN
+	__TRY
+		finished := runScenario();
+	__CATCH(exceptionCode)
+		IF _ScenarioFailure = "" THEN
+			_ScenarioFailure := "Exception interrupted fixture preparation or file work";
+
+			__TRY
+				exception := TOF_Core.ExceptionManager.GetLastException(
+					exceptionCode := exceptionCode,
+					catchPointNamespaceName := NamespaceName,
+					catchPointPOUName := __POUNAME(),
+					catchPointPosition := __POSITION()
+				);
+
+				IF exception <> 0 THEN
+					scenarioDiagnostic := exception.GetMessage();
+
+					IF scenarioDiagnostic <> TOF_Core.WideStrings.EMPTY THEN
+						_ScenarioFailure := scenarioDiagnostic;
+					END_IF
+				END_IF
+			__CATCH
+				(* Preserve the copied fallback if diagnostic formatting fails. *)
+			__ENDTRY
+		END_IF
+	__ENDTRY
+
+	IF finished OR_ELSE _ScenarioFailure <> TOF_Core.WideStrings.EMPTY THEN
+		_Lifecycle := FILE_TEST_LIFECYCLE.CLEANING_UP;
+	END_IF
+
+	RETURN;
+END_IF
+
+__TRY
+	IF _Manager.State.Running THEN
+		_Manager.Cancel();
+		_Manager.Execute();
+
+		IF _Manager.State.Running THEN
+			RETURN;
+		END_IF
+	END_IF
+
+	IF NOT DrainScenario() THEN
+		RETURN;
+	END_IF
+
+	_Directory.Cleanup();
+__CATCH
+	_CleanupExceptionObserved := TRUE;
+	RETURN;
+__ENDTRY
+
+IF NOT _Directory.CleanupComplete THEN
+	RETURN;
+END_IF
+
+IF NOT _Directory.CleanupSucceeded OR_ELSE _Directory.CleanupMessage <> TOF_Core.Strings.EMPTY THEN
+	cleanupFailure := TOF_Core.WideStrings.ConcatFit255(
+		"Directory cleanup reported a problem for ",
+		TO_WSTRING(_Directory.DirectoryPath),
+		": ",
+		TO_WSTRING(_Directory.CleanupMessage)
+	);
+ELSIF _Manager.FileHandle <> 0 THEN
+	cleanupFailure := "File manager still reports an acquired resource after stopping";
+ELSIF _CleanupExceptionObserved THEN
+	cleanupFailure := "An exception interrupted a cleanup attempt";
+END_IF
+
+IF cleanupFailure <> TOF_Core.WideStrings.EMPTY THEN
+	IF _ScenarioFailure <> TOF_Core.WideStrings.EMPTY THEN
+		TOF_Core.WideStrings.AppendFit(targetString := _ScenarioFailure, sourceString := " | ");
+	END_IF
+
+	TOF_Core.WideStrings.AppendFit(targetString := _ScenarioFailure, sourceString := cleanupFailure);
+END_IF
+
+_Lifecycle := FILE_TEST_LIFECYCLE.FINISHED;
+ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.DONE;
+
+IF _ScenarioFailure <> TOF_Core.WideStrings.EMPTY THEN
+	RecordFailure(message := _ScenarioFailure);
+END_IF]]></ST>
+      </Implementation>
+    </Method>
     <Method Name="FB_init" Id="{9845124c-b89b-40f8-aeb0-8067ee7b1cd8}">
       <Declaration><![CDATA[(*
 Borrows the parent-owned fixture and configures the scenario deadline.
@@ -124,181 +299,6 @@ METHOD PROTECTED ABSTRACT ResetScenario : BOOL]]></Declaration>
         <ST><![CDATA[]]></ST>
       </Implementation>
     </Method>
-    <Method Name="AdvanceScenario" Id="{63a0c3f9-d1fa-4677-8885-8f63748aaf97}" FolderPath="Methods to override\">
-      <Declaration><![CDATA[(*
-Advances one bounded scenario cycle once the test owns its directory.
-
-Returns TRUE on successful completion. On failure, use CheckScenario or copy a diagnostic into _ScenarioFailure.
-The base waits for stopping and directory cleanup before reporting. Leave any started manager work available
-for cooperative cancellation. Override DrainScenario if an independent operation may still be active.
-*)
-METHOD PROTECTED ABSTRACT AdvanceScenario : BOOL]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="CheckScenario" Id="{7f3851c2-42de-487c-89e2-b515f51f50e5}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(*
-Retains the first failed condition for reporting after cooperative cleanup.
-
-Use during AdvanceScenario. This never marks the test finished or interrupts the current callback.
-The base starts cleanup after the callback returns.
-
-condition — Condition required for the scenario to pass.
-message — Nonempty diagnostic for a false condition.
-*)
-METHOD PROTECTED FINAL CheckScenario
-VAR_INPUT
-	condition : BOOL;
-	message : WSTRING(255);
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[IF NOT condition AND_THEN _ScenarioFailure = "" THEN
-	_ScenarioFailure := message;
-END_IF]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="DrainScenario" Id="{56fbf5cc-5700-46c9-b05d-9800199c9566}" FolderPath="Methods to override\">
-      <Declaration><![CDATA[(*
-Advances stopping of any operations driven independently from the file manager.
-
-Called after the manager stops and before the fixture attempts removal. Override only if the scenario starts
-operations outside the manager. Return FALSE while any such operation still needs cyclic work.
-The default returns TRUE. An exception delays cleanup for retry and is recorded as a cleanup failure.
-*)
-METHOD PROTECTED DrainScenario : BOOL]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[DrainScenario := TRUE;]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="ConfigureFile" Id="{b5f23438-223f-4a72-8fa7-93c9980ef40b}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(*
-Configures the idle manager to open an owned fixture file using the specified access and format.
-
-Call before Start. The queue stops when its last operation finishes.
-filePath — Absolute path of the registered file inside this scenario's directory.
-modeFlags — Beckhoff file-open access and format flags.
-*)
-METHOD PROTECTED FINAL ConfigureFile
-VAR_INPUT
-	filePath : Tc2_System.T_MaxString;
-	modeFlags : DWORD;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[_Manager.FilePath := filePath;
-_Manager.ModeFlags := modeFlags;
-_Manager.PathType := Tc2_System.E_OpenPath.PATH_GENERIC;
-_Manager.Timeout := _NativeTimeout;
-_Manager.StopWhenNoPendingTasks := TRUE;]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="ExecuteTest" Id="{42894896-e3fa-4361-848e-f43b6141a5e3}" FolderPath="Overriden methods\">
-      <Declaration><![CDATA[(*
-Advances file work or cooperative cleanup and publishes the resulting outcome.
-
-A scenario exception enters the same cleanup phase as an ordinary failure. The manager and independent operations
-are drained before fixture removal. A cleanup interruption is retained and retried on later calls.
-The inherited test boundary handles the terminal allocation latch.
-*)
-METHOD PROTECTED FINAL ExecuteTest : TOF_Testing.TEST_CYCLE_RESULT
-VAR
-	exceptionCode : __SYSTEM.ExceptionCode;
-	exception : TOF_Core.IException;
-	finished : BOOL;
-	scenarioDiagnostic : TOF_Core.ERROR_MESSAGE;
-	cleanupFailure : TOF_Core.ERROR_MESSAGE;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.BUSY;
-
-IF _Lifecycle = FILE_TEST_LIFECYCLE.RUNNING_SCENARIO THEN
-	__TRY
-		finished := runScenario();
-	__CATCH(exceptionCode)
-		IF _ScenarioFailure = "" THEN
-			_ScenarioFailure := "Exception interrupted fixture preparation or file work";
-
-			__TRY
-				exception := TOF_Core.ExceptionManager.GetLastException(
-					exceptionCode := exceptionCode,
-					catchPointNamespaceName := NamespaceName,
-					catchPointPOUName := __POUNAME(),
-					catchPointPosition := __POSITION()
-				);
-
-				IF exception <> 0 THEN
-					scenarioDiagnostic := exception.GetMessage();
-
-					IF scenarioDiagnostic <> "" THEN
-						_ScenarioFailure := scenarioDiagnostic;
-					END_IF
-				END_IF
-			__CATCH
-				(* Preserve the copied fallback if diagnostic formatting fails. *)
-			__ENDTRY
-		END_IF
-	__ENDTRY
-
-	IF finished OR_ELSE _ScenarioFailure <> "" THEN
-		_Lifecycle := FILE_TEST_LIFECYCLE.CLEANING_UP;
-	END_IF
-
-	RETURN;
-END_IF
-
-__TRY
-	IF _Manager.State.Running THEN
-		_Manager.Cancel();
-		_Manager.Execute();
-
-		IF _Manager.State.Running THEN
-			RETURN;
-		END_IF
-	END_IF
-
-	IF NOT DrainScenario() THEN
-		RETURN;
-	END_IF
-
-	_Directory.Cleanup();
-__CATCH
-	_CleanupExceptionObserved := TRUE;
-	RETURN;
-__ENDTRY
-
-IF NOT _Directory.CleanupComplete THEN
-	RETURN;
-END_IF
-
-IF NOT _Directory.CleanupSucceeded OR_ELSE _Directory.CleanupMessage <> TOF_Core.Strings.Empty THEN
-	cleanupFailure := TOF_Core.WideStrings.ConcatFit255(
-		"Directory cleanup reported a problem for ",
-		TO_WSTRING(_Directory.DirectoryPath),
-		": ",
-		TO_WSTRING(_Directory.CleanupMessage)
-	);
-ELSIF _Manager.FileHandle <> 0 THEN
-	cleanupFailure := "File manager still reports an acquired resource after stopping";
-ELSIF _CleanupExceptionObserved THEN
-	cleanupFailure := "An exception interrupted a cleanup attempt";
-END_IF
-
-IF cleanupFailure <> "" THEN
-	IF _ScenarioFailure <> "" THEN
-		TOF_Core.WideStrings.AppendFit(targetString := _ScenarioFailure, sourceString := " | ");
-	END_IF
-
-	TOF_Core.WideStrings.AppendFit(targetString := _ScenarioFailure, sourceString := cleanupFailure);
-END_IF
-
-_Lifecycle := FILE_TEST_LIFECYCLE.FINISHED;
-ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.DONE;
-
-IF _ScenarioFailure <> "" THEN
-	RecordFailure(message := _ScenarioFailure);
-END_IF]]></ST>
-      </Implementation>
-    </Method>
     <Method Name="runScenario" Id="{b8dcf390-59c0-440c-b401-d0a263d4c287}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
 Prepares the owned directory and dispatches one bounded scenario cycle.
@@ -310,7 +310,7 @@ METHOD PRIVATE runScenario : BOOL]]></Declaration>
       <Implementation>
         <ST><![CDATA[_ScenarioDeadline(IN := TRUE, PT := _ScenarioTimeout);
 
-IF FileTestRoot.FailureMessage <> TOF_Core.Strings.Empty THEN
+IF FileTestRoot.FailureMessage <> TOF_Core.Strings.EMPTY THEN
 	_ScenarioFailure := TO_WSTRING(FileTestRoot.FailureMessage);
 	RETURN;
 END_IF

@@ -38,6 +38,10 @@
   without owner approval (remaining deviations are tracked in `BACKLOG.md`).
 - `UPPER_SNAKE_CASE`: type aliases, structs, unions, enum types/values, and data-record/descriptor FBs that neither
   directly nor indirectly inherit from `Object` (e.g. `ERROR`, `READ_ONLY_ERROR`, `GENERIC_VALUE`).
+- `UPPER_SNAKE_CASE` for constants declared in `VAR CONSTANT`, `VAR_OUTPUT CONSTANT`, `VAR_GLOBAL CONSTANT`, and
+  `VAR_GENERIC CONSTANT`, including local, private, and test constants; omit leading underscores. `VAR_INPUT CONSTANT`
+  and `VAR_IN_OUT CONSTANT` declare parameters and follow the parameter convention. Tool-generated `stLibVersion_*`
+  identifiers in `Global_Version` GVLs are exempt.
 - `PascalCase`: all other FBs/classes without type prefixes (`List`, `AutomationRunner`); interfaces with a leading `I`
   named for a client-facing role noun or `-able` capability without implementation details (`IAutomationComponent`);
   public, protected, and internal methods and properties.

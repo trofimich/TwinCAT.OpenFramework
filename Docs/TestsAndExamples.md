@@ -76,7 +76,7 @@ After initialization of the Tests application, the main tree and the independent
 run automatically once. The main runner prints `[TOF_Testing] Starting` and `[TOF_Testing] Finished`.
 In Watch, `MAIN.TestAutomationUnit.TestsFinished` becomes `TRUE` after both suites finish,
 and `MainTestExitCode` and `ContractTestFailures` show their results.
-To disable the temporary auto-start, change `TestAutomationController._AutoStartTests` to `FALSE`.
+To disable the temporary auto-start, change `TestAutomationController.AUTO_START_TESTS` to `FALSE`.
 
 <a id="full-test-run-ads"></a>
 
@@ -187,7 +187,7 @@ will need to switch to Children. All five Children implementations should add hi
 A manual check after these changes should confirm the same results of the three examples in the order
 SingleCycleTestExample, MultiCycleTestExample, GroupedTestExample — 1, 1 and 2 passed tests.
 
-The inherited remarks concern the Testing library. TestRunner._ChildCount, TestCase._Assert, _Outcome,
+The inherited remarks concern the Testing library. TestRunner.CHILD_COUNT, TestCase._Assert, _Outcome,
 _FailureMessage, _Elapsed, _CycleCount and MultiCycleTest._Timeout duplicate the corresponding monitoring
 properties in Watch. At the time of the review, the first read of `TestGroup.TotalTestCount` could bypass nested
 groups and write the cache.

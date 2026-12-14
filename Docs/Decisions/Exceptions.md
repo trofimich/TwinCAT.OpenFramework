@@ -1,7 +1,36 @@
 # Exceptions: E1–E9 summary and current contracts
 
-Updated **2026-12-10**. Final state of the `Core/Exceptions` subsystem and the adjacent policies; checks on the target
+Updated **2026-12-13**. Final state of the `Core/Exceptions` subsystem and the adjacent policies; checks on the target
 PLC are performed by the owner ([validation.md](../../Audit/VALIDATION.md)).
+
+<a id="exceptions-format-source-2026-12-13"></a>
+
+## 2026-12-13. Shared qualified source formatting in `Exceptions.FormatSource`
+
+With owner approval, `TOF_Core.Exceptions` received
+`FormatSource(sourceNamespaceName, sourceClassName, sourcePOUName)` for the qualified diagnostic source. With a
+non-whitespace class name and a POU name containing a dot, it uses the portion after the first dot as the method
+name and appends `()` (`namespace.class.method()`). With equal class and dotless POU names it emits
+`namespace.class()` without an extra dot. With a non-whitespace class name and a different dotless POU name it
+emits `namespace.class.POU()`; a nonempty class with an empty POU name emits `namespace.class.()`. An empty or
+whitespace-only class name selects the POU-only form `namespace.POU()`. Empty components retain the separator
+implied by the preceding nonempty component, while parentheses are appended in every case, so all-empty
+components return `()`. The result is `STRING(128)`, truncated without an ellipsis. The owner clarified on
+2026-12-13 that `__POUNAME()` for properties can return `ClassName.PropertyName.Get`, so the full suffix must be
+preserved, and confirmed the current equal-name and empty-component outputs on 2026-12-14 as correct.
+Namespace and class inputs use default `STRING`; POU-name inputs and a single qualified POU path use
+`STRING(128)`. `ERROR.TopSource` and `ERROR.RootSource`, plus `READ_ONLY_ERROR.GetSource` when combining both
+layers, use `STRING(255)`.
+`Exception.GetFullPOUName` delegates to it, `ERROR.FillSingle` delegates to it, and `Task.RecordChildError` calls
+it directly instead of creating a synthetic `ERROR` with `EPOCH` timestamps; the private `Task.formatSource`
+wrapper was removed. Source diagnostics now carry the exception-name form and the 128-character bound.
+
+Rejected alternatives: keeping the synthetic `ERROR` (hidden dependency and an unnecessary object), duplicating
+the concatenation in `Task` (two formatting rules), a generic `Strings` helper (the diagnostic-specific format
+does not belong to a general string API), and keeping two formatter contracts (the original 255-character
+`namespace.class.POU` form versus `GetFullPOUName`). Implemented in source code; `ExceptionsFormatSourceTest`
+covers property-path extraction, empty components, separator behavior and 128-character truncation. Build and tests on
+TwinCAT 3.1 Build 4026 are **UNKNOWN**.
 
 <a id="automation-runner-invalid-containment-2026-12-10"></a>
 
@@ -91,9 +120,10 @@ TOF_Core.DynamicMemoryManager.CleanupMemory();
 
 ## Representation, zero-allocation throwing and nesting
 
-- **Static facade `TOF_Core.Exceptions`**: `ThrowStandard`, `ThrowArgumentNotSpecified`, `ThrowArgumentOutOfRange`,
-  `ThrowDataMemberNotSpecified`, `ThrowNullReference` and others format the message in a fixed stack buffer without a
-  dynamic `StringBuilder`/`WideStringBuilder`.
+- **Static facade `TOF_Core.Exceptions`**: `FormatSource` builds the bounded `namespace.class.method()` diagnostic
+  source without allocation; `Exception.GetFullPOUName` delegates to it. `ThrowStandard`,
+  `ThrowArgumentNotSpecified`, `ThrowArgumentOutOfRange`, `ThrowDataMemberNotSpecified`, `ThrowNullReference` and
+  others format the message in a fixed stack buffer without a dynamic `StringBuilder`/`WideStringBuilder`.
 - `ERROR_MESSAGE` = `WSTRING(Parameters.ERROR_MESSAGE_WIDE_CHAR_SIZE)` (by default **500** wide characters; the excess
   is truncated to `capacity - 1` + `WideStrings.ELLIPSIS` without a new overflow exception).
 - Framework timestamps are captured on `Throw`; native timestamps — on `GetLastException` (for `SystemException` the
@@ -276,7 +306,7 @@ The owner approved the following decisions in chat.
 - Terminal OOM has priority. If the latch is already set, the Runner raises OOM outside the recoverable handler
   before forming the snapshot and performing the normal cleanup. Keep the current latch synchronization until
   non-variable synchronized reading is qualified on real targets.
-- `SystemDataWaitTime` shows the time until the `SystemDataWaitDiagnosticDelay` threshold (30 s by default)
+- `SystemDataWaitTime` shows the time until the `Parameters.SYSTEM_DATA_WAIT_DIAGNOSTIC_DELAY` threshold (30 s by default)
   and keeps the last count after readiness. Waiting for readiness remains unbounded. At the threshold,
   one warning attempt is allowed.
 - In `STOPPED`, the command source for `AnalogOutput` and `DigitalOutput` remains the application. A separate

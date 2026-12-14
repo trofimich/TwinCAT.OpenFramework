@@ -137,7 +137,7 @@
     can report zero `FB_init` inputs for a specialization relying on inherited custom inputs; for reusable tests varying
     only by fixture mode, use a non-generic test configured via `FB_init`.
   - Derived generic FBs must not redeclare `VAR_GENERIC CONSTANT`; specialize the base (`EXTENDS Base<N>`) and use the
-    inherited constant (`_ChildCount`) directly in internal arrays and signatures (`ARRAY [0.._ChildCount - 1]`).
+    inherited constant (`CHILD_COUNT`) directly in internal arrays and signatures (`ARRAY [0..CHILD_COUNT - 1]`).
   - Generic arrays `ARRAY [0..N - 1]` are empty when `N = 0`; do not add dummy elements or special storage to avoid
     this bound.
 

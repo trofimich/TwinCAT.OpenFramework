@@ -31,7 +31,7 @@ The top-level runner you call once per PLC task cycle (`TOF_Automation.Automatio
 The base class shared by every node in the machine tree (`TOF_Automation.AutomationComponent` extending `TOF_Core.Object`):
 
 * Operational states (`OPERATIONAL_STATE`):
-  * `INITIALIZING` — startup state after PLC start; checks required dependencies and runs `Initialize()` until ready or `InitializationTimeout` expires (`T#0S` automatically uses `Parameters.InitializationTimeout`).
+  * `INITIALIZING` — startup state after PLC start; checks required dependencies and runs `Initialize()` until ready or `InitializationTimeout` expires (`T#0S` automatically uses `Parameters.INITIALIZATION_TIMEOUT`).
   * `WORKING` — normal cyclic operation after startup succeeds.
   * `STOPPED` — entered via `Stop(reason)` (works `WORKING -> STOPPED` even if `Enabled = FALSE`) or when an error policy stops the component; requires `Reset()` while `Enabled = TRUE` to return to `WORKING`.
   * `INVALID` — failed setup state entered if required dependencies, tree wiring, or initialization fail (cannot be recovered at runtime).
@@ -60,9 +60,9 @@ End-point node with no children (`IChildAutomationComponent`, must receive its `
 
 ## 4. Static Child Arrays via `VAR_GENERIC CONSTANT`
 
-Controllers and composites set their child count at compile time using `VAR_GENERIC CONSTANT _ChildCount : TOF_Core.INT_LENGTH := 0`:
+Controllers and composites set their child count at compile time using `VAR_GENERIC CONSTANT CHILD_COUNT : TOF_Core.INT_LENGTH := 0`:
 
-* Child arrays (`ARRAY [0.._ChildCount - 1] OF IChildAutomationComponent`) are sized at compile time (including `N = 0` on Build 4026) with no dynamic memory allocation.
+* Child arrays (`ARRAY [0..CHILD_COUNT - 1] OF IChildAutomationComponent`) are sized at compile time (including `N = 0` on Build 4026) with no dynamic memory allocation.
 * Each child receives its `Parent` in `FB_init` and sits in one fixed slot in its parent's `Children` array.
 * Components can be nested as deeply as your machine design requires, limited only by the PLC task's call stack and cycle time.
 

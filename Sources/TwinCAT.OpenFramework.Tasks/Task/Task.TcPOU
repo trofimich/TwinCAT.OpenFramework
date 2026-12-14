@@ -103,6 +103,17 @@ Cancel := TRUE;
 ]]></ST>
       </Implementation>
     </Method>
+    <Method Name="clearRunState" Id="{a20bb8cb-a136-4233-8024-86c7c15693db}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Clears task state. *)
+METHOD PRIVATE clearRunState]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_RunningSubstate := TASK_RUNNING_SUBSTATE.PROCESSING;
+_StopReason := TASK_STOP_REASON.WORK_DONE;
+_StopReasonMessage := "";
+_Error.Clear();
+_ChildErrorRecordedInStep := FALSE;]]></ST>
+      </Implementation>
+    </Method>
     <Method Name="enterStopping" Id="{d7f6ee1f-b4e3-4b35-9d2a-d0008766d37e}" FolderPath="Service methods\">
       <Declaration><![CDATA[(* Captures the cause and message once on entry to STOPPING before any stopping callback runs. *)
 METHOD PRIVATE enterStopping
@@ -115,7 +126,7 @@ END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[_StopReason := stopReason;
 
-IF stopReasonMessage <> TOF_Core.WideStrings.Empty THEN
+IF stopReasonMessage <> TOF_Core.WideStrings.EMPTY THEN
 	_StopReasonMessage := stopReasonMessage;
 ELSE
 	CASE stopReason OF
@@ -192,7 +203,7 @@ END_VAR
 ]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF NOT bInCopyCode THEN
-	IF name <> TOF_Core.WideStrings.Empty THEN
+	IF name <> TOF_Core.WideStrings.EMPTY THEN
 		_Name := name;
 	ELSE
 		_Name := GetDefaultName();
@@ -226,27 +237,111 @@ _RunningSubstateObject.Rebind(
 FB_reinit := TRUE;]]></ST>
       </Implementation>
     </Method>
-    <Method Name="formatSource" Id="{1dcd8917-0def-49b8-9365-4edb6a696201}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(* Formats the qualified source path for diagnostics on this concrete task instance. *)
-METHOD PRIVATE formatSource : STRING(255)
-VAR_INPUT
-	sourcePOUName : STRING(255);
+    <Method Name="formatNamedMessage" Id="{9c1d2e3f-4a5b-4c6d-8e7f-0a1b2c3d4e5f}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Builds "Task '<Name>' <suffix>" in a full-width ERROR_MESSAGE.
+Reserves space for suffix first so an overlong name is shortened with an ellipsis instead of raising or
+losing the suffix.
+*)
+METHOD PRIVATE formatNamedMessage : TOF_Core.ERROR_MESSAGE
+VAR_IN_OUT CONSTANT
+	suffix : WSTRING;
 END_VAR
 VAR
-	sourceError : TOF_Core.ERROR;
-	emptyMessage : TOF_Core.ERROR_MESSAGE;
+	result : TOF_Core.ERROR_MESSAGE;
+	maxCapacity : UDINT;
+	suffixLength : UDINT;
+	prefixBudget : UDINT;
+	prefixLength : UDINT;
+	nameLength : UDINT;
+	copyChars : UDINT;
+	i : UDINT;
+	resultWords : POINTER TO WORD;
+	nameWords : POINTER TO WORD;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[sourceError.FillSingle(
-	severity := TOF_Core.ERROR_SEVERITY.ERROR,
-	sourceNamespaceName := NamespaceName,
-	sourceClassName := ClassName,
-	sourcePOUName := sourcePOUName,
-	message := emptyMessage,
-	localTimestamp := TOF_Core.LongDateAndTimes.EPOCH,
-	utcTimestamp := TOF_Core.LongDateAndTimes.EPOCH
-);
-formatSource := sourceError.TopSource;]]></ST>
+        <ST><![CDATA[maxCapacity := TO_UDINT(TOF_Core.Parameters.ERROR_MESSAGE_WIDE_CHAR_SIZE);
+suffixLength := TOF_Core.WideStrings.GetLength(value := suffix);
+
+IF suffixLength >= maxCapacity THEN
+	TOF_Core.WideStrings.AppendFit(targetString := result, sourceString := suffix);
+	formatNamedMessage := result;
+	RETURN;
+END_IF
+
+prefixBudget := maxCapacity - suffixLength;
+result := "Task '";
+prefixLength := TOF_Core.WideStrings.GetLength(value := result);
+nameLength := TOF_Core.WideStrings.GetLength(value := _Name);
+
+IF prefixLength + nameLength <= prefixBudget THEN
+	TOF_Core.WideStrings.AppendFit(targetString := result, sourceString := _Name);
+	TOF_Core.WideStrings.AppendFit(targetString := result, sourceString := suffix);
+	formatNamedMessage := result;
+	RETURN;
+END_IF
+
+// Shorten "Task '<Name>" to prefixBudget with a trailing ellipsis so suffix never overflows.
+resultWords := ADR(result);
+nameWords := ADR(_Name);
+
+IF prefixBudget = 1 THEN
+	resultWords[0] := TOF_Core.WideStrings.ELLIPSIS;
+	resultWords[1] := 0;
+ELSE
+	IF prefixBudget - 1 > prefixLength THEN
+		copyChars := prefixBudget - 1 - prefixLength;
+
+		FOR i := 0 TO copyChars - 1 DO
+			resultWords[prefixLength + i] := nameWords[i];
+		END_FOR
+	END_IF
+
+	resultWords[prefixBudget - 1] := TOF_Core.WideStrings.ELLIPSIS;
+	resultWords[prefixBudget] := 0;
+END_IF
+
+TOF_Core.WideStrings.AppendFit(targetString := result, sourceString := suffix);
+formatNamedMessage := result;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="getExceptionMessageOrFallback" Id="{fab44bd6-b0cf-47f2-af1b-1550d8598e3d}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Resolves an exception diagnostic message or keeps a fixed phase fallback.
+
+Contains formatting exceptions and preserves any terminal allocation-failure latch.
+*)
+METHOD PRIVATE getExceptionMessageOrFallback : TOF_Core.ERROR_MESSAGE
+VAR_INPUT
+	exceptionCode : __SYSTEM.ExceptionCode;
+	catchPointPOUName : STRING(128);
+	catchPointPosition : STRING;
+END_VAR
+VAR_IN_OUT CONSTANT
+	fallbackMessage : TOF_Core.ERROR_MESSAGE;
+END_VAR
+VAR
+	exception : TOF_Core.IException;
+	exceptionMessage : TOF_Core.ERROR_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[getExceptionMessageOrFallback := fallbackMessage;
+
+__TRY
+	exception := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := catchPointPOUName,
+		catchPointPosition := catchPointPosition
+	);
+	exceptionMessage := exception.GetMessage();
+
+	IF exceptionMessage <> TOF_Core.WideStrings.EMPTY THEN
+		getExceptionMessageOrFallback := exceptionMessage;
+	END_IF
+__CATCH
+	// Keep the fallback text and any terminal allocation-failure latch.
+__ENDTRY]]></ST>
       </Implementation>
     </Method>
     <Method Name="getStopReasonByProcessingState" Id="{c77bcf33-94ab-426f-a1b5-c4dac370b49f}" FolderPath="Service methods\">
@@ -289,45 +384,6 @@ END_VAR]]></Declaration>
 END_CASE]]></ST>
       </Implementation>
     </Method>
-    <Method Name="getExceptionMessageOrFallback" Id="{fab44bd6-b0cf-47f2-af1b-1550d8598e3d}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(*
-Resolves an exception diagnostic message or keeps a fixed phase fallback.
-
-Contains formatting exceptions and preserves any terminal allocation-failure latch.
-*)
-METHOD PRIVATE getExceptionMessageOrFallback : TOF_Core.ERROR_MESSAGE
-VAR_INPUT
-	exceptionCode : __SYSTEM.ExceptionCode;
-	catchPointPOUName : STRING;
-	catchPointPosition : STRING;
-END_VAR
-VAR_IN_OUT CONSTANT
-	fallbackMessage : TOF_Core.ERROR_MESSAGE;
-END_VAR
-VAR
-	exception : TOF_Core.IException;
-	exceptionMessage : TOF_Core.ERROR_MESSAGE;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[getExceptionMessageOrFallback := fallbackMessage;
-
-__TRY
-	exception := TOF_Core.ExceptionManager.GetLastException(
-		exceptionCode := exceptionCode,
-		catchPointNamespaceName := NamespaceName,
-		catchPointPOUName := catchPointPOUName,
-		catchPointPosition := catchPointPosition
-	);
-	exceptionMessage := exception.GetMessage();
-
-	IF exceptionMessage <> TOF_Core.WideStrings.Empty THEN
-		getExceptionMessageOrFallback := exceptionMessage;
-	END_IF
-__CATCH
-	// Keep the fallback text and any terminal allocation-failure latch.
-__ENDTRY]]></ST>
-      </Implementation>
-    </Method>
     <Method Name="handleProcessingStep" Id="{fdf9bcc6-cd8f-4a66-b829-87bffddc6b49}" FolderPath="Service methods\">
       <Declaration><![CDATA[(* Advances one work step and returns TRUE when STOPPING should start in this Execute. *)
 METHOD PRIVATE handleProcessingStep : BOOL
@@ -347,7 +403,7 @@ END_IF
 stopReason := getStopReasonByProcessingState(taskProcessingState := processingState);
 
 IF stopReason = TASK_STOP_REASON.FAILURE THEN
-	IF message = TOF_Core.WideStrings.Empty THEN
+	IF message = TOF_Core.WideStrings.EMPTY THEN
 		IF _ChildErrorRecordedInStep THEN
 			message := _Error.TopMessage;
 		ELSE
@@ -418,7 +474,7 @@ CASE OnStopping(stopReasonMessage := message) OF
 		transitionToState(newState := TASK_STATE.STOPPED);
 
 	TASK_STOPPING_RESULT.ERROR:
-		IF message = TOF_Core.WideStrings.Empty THEN
+		IF message = TOF_Core.WideStrings.EMPTY THEN
 			IF _ChildErrorRecordedInStep THEN
 				message := _Error.TopMessage;
 			ELSE
@@ -550,7 +606,8 @@ END_VAR]]></Declaration>
 <description>
 Intended for composite tasks propagating a failed child from OnRunning or OnStopping alongside returning
 ERROR. Copies the child's RootSource, RootMessage, TopMessage, and timestamps, forces severity to
-TOF_Core.ERROR_SEVERITY.ERROR, and replaces TopSource with this task's qualified source at sourcePOUName.
+TOF_Core.ERROR_SEVERITY.ERROR, and replaces TopSource with this task's qualified source in exception-name form
+at sourcePOUName.
 If an earlier processing failure is already recorded on this task, preserves the existing Root* and
 updates Top*. An invalid child reference records a fallback diagnostic with ERROR severity and never raises.
 An empty child error is ignored, so Root* is never copied from nothing.
@@ -561,12 +618,12 @@ An empty child error is ignored, so Root* is never copied from nothing.
 METHOD PROTECTED FINAL RecordChildError
 VAR_INPUT
 	childError : REFERENCE TO TOF_Core.READ_ONLY_ERROR;
-	sourcePOUName : STRING(255);
+	sourcePOUName : STRING(128);
 END_VAR
 VAR
 	copiedError : TOF_Core.ERROR;
 	fallbackMessage : TOF_Core.ERROR_MESSAGE;
-	topSource : STRING(255);
+	topSource : STRING(128);
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF NOT __ISVALIDREF(childError) THEN
@@ -580,7 +637,11 @@ IF childError.Empty THEN
 	RETURN;
 END_IF
 
-topSource := formatSource(sourcePOUName := sourcePOUName);
+topSource := TOF_Core.Exceptions.FormatSource(
+	sourceNamespaceName := NamespaceName,
+	sourceClassName := ClassName,
+	sourcePOUName := sourcePOUName
+);
 copiedError.Fill(
 	severity := TOF_Core.ERROR_SEVERITY.ERROR,
 	topSource := topSource,
@@ -600,7 +661,7 @@ _ChildErrorRecordedInStep := TRUE;]]></ST>
 METHOD PRIVATE recordExceptionError
 VAR_INPUT
 	exceptionCode : __SYSTEM.ExceptionCode;
-	catchPointPOUName : STRING;
+	catchPointPOUName : STRING(128);
 	catchPointPosition : STRING;
 END_VAR
 VAR_IN_OUT CONSTANT
@@ -639,79 +700,11 @@ ELSE
 END_IF]]></ST>
       </Implementation>
     </Method>
-    <Method Name="formatNamedMessage" Id="{9c1d2e3f-4a5b-4c6d-8e7f-0a1b2c3d4e5f}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(*
-Builds "Task '<Name>' <suffix>" in a full-width ERROR_MESSAGE.
-Reserves space for suffix first so an overlong name is shortened with an ellipsis instead of raising or
-losing the suffix.
-*)
-METHOD PRIVATE formatNamedMessage : TOF_Core.ERROR_MESSAGE
-VAR_IN_OUT CONSTANT
-	suffix : WSTRING;
-END_VAR
-VAR
-	result : TOF_Core.ERROR_MESSAGE;
-	maxCapacity : UDINT;
-	suffixLength : UDINT;
-	prefixBudget : UDINT;
-	prefixLength : UDINT;
-	nameLength : UDINT;
-	copyChars : UDINT;
-	i : UDINT;
-	resultWords : POINTER TO WORD;
-	nameWords : POINTER TO WORD;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[maxCapacity := TO_UDINT(TOF_Core.Parameters.ERROR_MESSAGE_WIDE_CHAR_SIZE);
-suffixLength := TOF_Core.WideStrings.GetLength(value := suffix);
-
-IF suffixLength >= maxCapacity THEN
-	TOF_Core.WideStrings.AppendFit(targetString := result, sourceString := suffix);
-	formatNamedMessage := result;
-	RETURN;
-END_IF
-
-prefixBudget := maxCapacity - suffixLength;
-result := "Task '";
-prefixLength := TOF_Core.WideStrings.GetLength(value := result);
-nameLength := TOF_Core.WideStrings.GetLength(value := _Name);
-
-IF prefixLength + nameLength <= prefixBudget THEN
-	TOF_Core.WideStrings.AppendFit(targetString := result, sourceString := _Name);
-	TOF_Core.WideStrings.AppendFit(targetString := result, sourceString := suffix);
-	formatNamedMessage := result;
-	RETURN;
-END_IF
-
-// Shorten "Task '<Name>" to prefixBudget with a trailing ellipsis so suffix never overflows.
-resultWords := ADR(result);
-nameWords := ADR(_Name);
-
-IF prefixBudget = 1 THEN
-	resultWords[0] := TOF_Core.WideStrings.ELLIPSIS;
-	resultWords[1] := 0;
-ELSE
-	IF prefixBudget - 1 > prefixLength THEN
-		copyChars := prefixBudget - 1 - prefixLength;
-
-		FOR i := 0 TO copyChars - 1 DO
-			resultWords[prefixLength + i] := nameWords[i];
-		END_FOR
-	END_IF
-
-	resultWords[prefixBudget - 1] := TOF_Core.WideStrings.ELLIPSIS;
-	resultWords[prefixBudget] := 0;
-END_IF
-
-TOF_Core.WideStrings.AppendFit(targetString := result, sourceString := suffix);
-formatNamedMessage := result;]]></ST>
-      </Implementation>
-    </Method>
     <Method Name="recordMessageError" Id="{a56cd9fc-1ff9-40c3-bb6d-ed5ef6f0c116}" FolderPath="Service methods\">
       <Declaration><![CDATA[(* Builds an ERROR record from a message and merges it into _Error. *)
 METHOD PRIVATE recordMessageError
 VAR_INPUT
-	sourcePOUName : STRING(255);
+	sourcePOUName : STRING(128);
 END_VAR
 VAR_IN_OUT CONSTANT
 	message : TOF_Core.ERROR_MESSAGE;
@@ -769,7 +762,8 @@ IF _State <> TASK_STATE.STOPPED THEN
 END_IF
 	
 IF safeCallOnReset(refuseReason := refuseReason) THEN
-	setIdleState();
+	transitionToState(newState := TASK_STATE.READY);
+	clearRunState();
 
 	Reset := TRUE;
 END_IF]]></ST>
@@ -857,42 +851,6 @@ __CATCH(exceptionCode)
 __ENDTRY]]></ST>
       </Implementation>
     </Method>
-    <Method Name="setIdleState" Id="{d671c618-6e83-4250-9051-fb8450c86902}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(*
-Enters READY and clears per-run task state.
-
-Used after successful reset preparation. Sets StateChanged when the lifecycle state changes and clears
-StopReason, message, and Error. Does not invoke reset hooks.
-*)
-METHOD PRIVATE FINAL setIdleState]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[transitionToState(newState := TASK_STATE.READY);
-
-_RunningSubstate := TASK_RUNNING_SUBSTATE.PROCESSING;
-_StopReason := TASK_STOP_REASON.WORK_DONE;
-_StopReasonMessage := "";
-_Error.Clear();
-_ChildErrorRecordedInStep := FALSE;]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="setRunningState" Id="{1d4e1480-16f7-42b7-b601-af024b62cfc3}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(*
-Prepares the first execution phase and enters RUNNING.
-
-Selects PROCESSING, clears StopReason and Error, and sets StateChanged on transition. The first call to
-OnRunning is deferred to Execute.
-*)
-METHOD PRIVATE FINAL setRunningState]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[_RunningSubstate := TASK_RUNNING_SUBSTATE.PROCESSING;
-_StopReason := TASK_STOP_REASON.WORK_DONE;
-_StopReasonMessage := "";
-_Error.Clear();
-_ChildErrorRecordedInStep := FALSE;
-
-transitionToState(newState := TASK_STATE.RUNNING);]]></ST>
-      </Implementation>
-    </Method>
     <Method Name="Start" Id="{ce59c237-31f2-4c66-aa57-58d7b3210a0c}">
       <Declaration><![CDATA[(*!
 <summary>Starts a prepared task in READY.</summary>
@@ -922,7 +880,8 @@ END_VAR]]></Declaration>
 END_IF
 
 IF safeCallOnBeforeStart(refuseReason := refuseReason) THEN
-	setRunningState();
+	clearRunState();
+	transitionToState(newState := TASK_STATE.RUNNING);
 
 	Start := TRUE;
 END_IF]]></ST>
