@@ -955,3 +955,9 @@ names are `VAR CONSTANT` members of the owning function block or its common base
 and conditions use constants instead of duplicated string literals. The values are unchanged, so existing
 v1 recipes remain compatible. `FORMAT_VERSION` is shared by `Workflow.Serialize` and `WorkflowLoader.Load`.
 The build and run in TwinCAT — **UNKNOWN**.
+
+New field placement rule: shared node-header, literal, dependency-binding and cross-element fields belong to
+`WorkflowConfiguration.FIELD_*`; an element-specific field is a `VAR CONSTANT` in its FB or nearest common base
+(for example, ADS fields in `AdsVariableActivity`). Do not add element-private fields to `WorkflowConfiguration`;
+custom elements define local constants. Keep values unchanged when extracting constants; do not change
+`FORMAT_VERSION` for a literal-only refactor.

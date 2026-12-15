@@ -42,6 +42,8 @@
   `VAR_GENERIC CONSTANT`, including local, private, and test constants; omit leading underscores. `VAR_INPUT CONSTANT`
   and `VAR_IN_OUT CONSTANT` declare parameters and follow the parameter convention. Tool-generated `stLibVersion_*`
   identifiers in `Global_Version` GVLs are exempt.
+- Keep constants in the narrowest owning scope; for serialized schema fields follow `DESIGN.md#architecture--design`
+  (shared fields in the common configuration type, element-specific fields in the declaring FB or nearest common base).
 - `PascalCase`: all other FBs/classes without type prefixes (`List`, `AutomationRunner`); interfaces with a leading `I`
   named for a client-facing role noun or `-able` capability without implementation details (`IAutomationComponent`);
   public, protected, and internal methods and properties.

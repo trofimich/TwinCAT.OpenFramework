@@ -56,3 +56,8 @@
 - Treat objects as single-task unless cross-task guarantees are documented beside the API; call-local storage alone
   does not establish concurrency safety. For shared cross-task state, document synchronized vs externally synchronized
   operations.
+- Place constants with the owner of their meaning: shared protocol/version, header, literal, dependency-binding and
+  cross-element fields in the shared configuration type; element-specific fields in the declaring FB or its nearest
+  common base. Do not expose element-private fields through a central facade or add a GVL/category without a real
+  reuse boundary. Preserve stored text values when extracting literals; changing a stored key requires a
+  format-version decision. Document public shared constants with DocGen and local ones with standard comments.
