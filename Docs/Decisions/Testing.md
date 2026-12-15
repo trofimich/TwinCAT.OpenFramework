@@ -105,3 +105,15 @@ the first `TestCase.Execute` cycle. Assertion entry still verifies that the case
 `testCase := 0` is accepted only for a deliberately unbound provider used by negative contract tests; lifecycle
 initialization never validates the case and never raises. Direct external instantiation of `Assertions` now
 requires an explicit `testCase` argument. The build and run in TwinCAT — **UNKNOWN**.
+
+<a id="ads-log-reporter-prefix-parameter-2026-12-14"></a>
+
+## 2026-12-14. `AdsLogReporter` prefix parameter
+
+The owner approved moving the hardcoded `[TOF_Testing] ` prefix from `AdsLogReporter` into a
+`TOF_Testing.Parameters` library parameter list (`ParameterList="True"`). The parameter
+`REPORT_PREFIX : WSTRING(32) := "[TOF_Testing] ";` preserves the current ADS format, documentation and tests by
+default. A consuming PLC project may override the prefix in the Library Manager; the value is a compile-time
+constant that changes the emitted text for every `AdsLogReporter` instance in that project and consumes space
+in the bounded diagnostics. Only the prefix is parameterized; the summary labels and `<unnamed>` remain
+literals. The build and run in TwinCAT — **UNKNOWN**.

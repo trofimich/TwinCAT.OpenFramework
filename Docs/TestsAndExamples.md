@@ -73,7 +73,7 @@ with the `-AdsAssembly` parameter. For a remote target, add `-AmsNetId`. The def
 ## Tests auto-start in TwinCAT XAE
 
 After initialization of the Tests application, the main tree and the independent test-runner contract suite
-run automatically once. The main runner prints `[TOF_Testing] Starting` and `[TOF_Testing] Finished`.
+run automatically once. The main runner prints `[TOF_Testing] Starting` and `[TOF_Testing] Finished` using the default `TOF_Testing.Parameters.REPORT_PREFIX`.
 In Watch, `MAIN.TestAutomationUnit.TestsFinished` becomes `TRUE` after both suites finish,
 and `MainTestExitCode` and `ContractTestFailures` show their results.
 To disable the temporary auto-start, change `TestAutomationController.AUTO_START_TESTS` to `FALSE`.
