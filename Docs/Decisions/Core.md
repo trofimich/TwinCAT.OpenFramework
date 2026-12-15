@@ -470,3 +470,16 @@ are considered separately. [exceptions-status.md](Exceptions.md#error-snapshot-2
   `4 -> 8 -> 16 -> 32 -> 64` thresholds, order retention, cloning with prior reservation, `Clear()` and refilling
   after `Clear()`. Awaits owner verification in TwinCAT
   ([validation.md](../../Audit/VALIDATION.md#dmm-aggregate-growth-2026-11-26)).
+
+<a id="configuration-type-name-constants-2026-12-15"></a>
+
+## 2026-12-15. Shared configuration type-name constants and JSON error codes
+
+The owner approved shared documented constants in `TOF_Core.ConfigurationValueTypes` for the configuration
+type-name syntax: `STRING_TYPE_PREFIX`, `WSTRING_TYPE_PREFIX`, `TYPE_NAME_SUFFIX`,
+`STRING_TYPE_PREFIX_LENGTH` and `WSTRING_TYPE_PREFIX_LENGTH`. `IsValidSize` uses `SIZEOF` for fixed-width
+types and `Strings.CHAR_SIZE` / `WideStrings.CHAR_SIZE` for strings. Workflow and JSON use the shared
+prefix/suffix constants; `WorkflowConfiguration.MAX_STRING_CAPACITY` replaces the parser limit literal and
+the parser uses local ASCII digit constants. JSON reader and writer share `TOF_JSON.JsonErrorCodes`
+(`INVALID_ARGUMENT`, `UNSPECIFIED_FAILURE`); the reader converts `INVALID_ARGUMENT` to `UDINT` for
+`ThrowStandard`. Values and behavior are unchanged. Build, DocGen and tests — **UNKNOWN**.
