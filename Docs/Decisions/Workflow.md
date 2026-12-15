@@ -943,3 +943,15 @@ in the [decision of 2026-12-04](#workflow-type-simplification-2026-12-04).
 - The `Activity → Composite/Leaf → Workflow` composition suits nested multi-cycle recipes; `Condition.TryGetVariable` performs one lookup through `EnclosingActivity` or through the associated workflow when detached (WCET estimation on deep trees — on the target PLC).
 - Assembling a scenario from code without JSON (`DemoWorkflowController.addMoveFromToActivity`) requires consistent creation, registration, configuration and attachment; to simplify this, `Workflows.CreateElement` and an example in `Guides/WorkflowConstruction.md` are provided.
 - The consolidated owner checks (build, `WorkflowComprehensiveTest`, `WorkflowContractTest`, `Samples/Workflow`, online change, OOM, WCET) are collected in [validation.md](../../Audit/VALIDATION.md#workflow-checks).
+
+<a id="workflow-schema-field-constants-2026-12-15"></a>
+
+## 2026-12-15. Schema field constants in `WorkflowConfiguration`
+
+The owner approved exposing shared version 1 workflow configuration field names as `VAR_OUTPUT CONSTANT`
+members of `WorkflowConfiguration` (`FIELD_*`) together with `FORMAT_VERSION : UINT := 1`.
+`WorkflowConfiguration`, `WorkflowLoader` and `Workflow` use these shared constants; element-specific field
+names are `VAR CONSTANT` members of the owning function block or its common base. All built-in activities
+and conditions use constants instead of duplicated string literals. The values are unchanged, so existing
+v1 recipes remain compatible. `FORMAT_VERSION` is shared by `Workflow.Serialize` and `WorkflowLoader.Load`.
+The build and run in TwinCAT — **UNKNOWN**.

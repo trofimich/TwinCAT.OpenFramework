@@ -567,8 +567,10 @@ updated library. In ST, replace `VariableHasValueCondition` and `IVariableHasVal
 with `VariableEqualsValueCondition` and `IVariableEqualsValueCondition`.
 
 Custom `Serialize` and `Deserialize` implementations can use `TOF_Workflow.WorkflowConfiguration`
-to write and read node headers, nested elements, literals and dependency bindings. Use
-`WriteNodeHeader` and `ReadNodeHeader` for the common fields. `ReadOwnedLiteral` hands the
+to write and read node headers, nested elements, literals and dependency bindings. Use the
+`WorkflowConfiguration.FIELD_*` constants for shared version 1 field names; element-specific field names
+are local constants of their element classes. Use `WriteNodeHeader` and `ReadNodeHeader` for the common
+fields. `ReadOwnedLiteral` hands the
 caller a buffer to release after use. This buffer has its own lifetime, while a descriptor from
 `Workflows.GetBorrowedValueDescriptor` refers to an existing PLC variable.
 
