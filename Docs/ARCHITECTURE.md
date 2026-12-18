@@ -42,15 +42,11 @@ boundaries between subsystems; detailed contracts live beside the declarations i
     `InitializationTimeout` immediately replaces `T#0S` in the setter and is extended in a branch to the maximum
     among children; `Stop` moves `WORKING → STOPPED` regardless of `Enabled`, and `Enable` does not run an automatic
     `Reset`.
-  - Current report: [automation-audit-2026-11-18.md](../Audit/Reports/automation-audit-2026-11-18.md).
 - **`IO.Models` (`TOF_IOModels`) & `Devices.IO` (`TOF_Devices_IO`)**:
   - `IO.Models` — passive mapping structures for EtherCAT terminals (`EL*`/`EP*` + `_EX`), verified against
-    Beckhoff ESI; a single owner task, no built-in locks or link checks
-    ([io-models-terminal-recheck-2026-11-06.md](../Audit/Reports/io-models-terminal-recheck-2026-11-06.md),
-    [Guides/IOModels.md](../Guides/IOModels.md)).
+    Beckhoff ESI; a single owner task, no built-in locks or link checks ([Guides/IOModels.md](../Guides/IOModels.md)).
   - `Devices.IO` — `DigitalInput`/`DigitalOutput`/`AnalogInput`/`AnalogOutput` devices and
-    `Direct`/`StaticRange`/`DynamicRange` converters. The re-audit of 2026-11-19 recorded `DIO19-01..06`
-    ([devices-io-audit-2026-11-19.md](../Audit/Reports/devices-io-audit-2026-11-19.md)).
+    `Direct`/`StaticRange`/`DynamicRange` converters.
 - **`Tasks` (`TOF_Tasks`), `Timers` (`TOF_Timers`), `FileSystem` (`TOF_FileSystem`), `Loggers` (`TOF_Loggers`)**:
   - Cooperative `Task` state machine with `PROCESSING` and `STOPPING` phases, single immutable `StopReason`,
     `Succeeded`, and `TOF_Core.IErrorProvider` (`HasError`, `Error`). `TaskQueue` advances the current child and
@@ -102,5 +98,4 @@ boundaries between subsystems; detailed contracts live beside the declarations i
     (`IO/IOModelsExample`, `Testing/*`).
 
 Current detailed decisions: [Core](Decisions/Core.md), [Tasks/FileSystem](Decisions/Tasks.md),
-[Exceptions](Decisions/Exceptions.md). Open questions and boundaries: [findings.md](../BACKLOG.md), verification
-matrix: [validation.md](../Audit/VALIDATION.md).
+[Exceptions](Decisions/Exceptions.md). Open questions and boundaries: [BACKLOG.md](../BACKLOG.md).

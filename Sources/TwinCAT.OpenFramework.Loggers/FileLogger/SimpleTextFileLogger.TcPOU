@@ -346,74 +346,107 @@ _DirectoryExists := FALSE;
 _State := SIMPLE_TEXT_FILE_LOGGER_STATE.CREATING_DIRECTORY;]]></ST>
       </Implementation>
     </Method>
-    <Method Name="advanceLogging" Id="{6fa1206b-5580-4f50-bf42-5d0096817366}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(* Advances active file I/O, rotates files at the record limit, and dispatches queued message batches. *)
-METHOD PRIVATE advanceLogging
+    <Method Name="advanceFileOpen" Id="{f9b396cb-8d54-430b-8541-692fa25ef380}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Advances an active file open request and starts writing any buffered batch. Returns TRUE when logging may proceed. *)
+METHOD PRIVATE advanceFileOpen : BOOL
 VAR
 	failedMessage : TOF_Core.ERROR_MESSAGE;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF _FileWritePending THEN
-	_FileWrite(bExecute := TRUE);
+        <ST><![CDATA[advanceFileOpen := TRUE;
 
-	IF _FileWrite.bError THEN
-		_FileWritePending := FALSE;
-		failedMessage := TOF_Core.WideStrings.Concat255(
-			"Error while writing bytes to file (native error code ",
-			TO_WSTRING(_FileWrite.nErrId),
-			"): '",
-			TO_WSTRING(_CurrentFilePath),
-			"'"
-		);
-		enterFailedState(message := failedMessage);
-		RETURN;
-	END_IF
-
-	IF _FileWrite.bBusy THEN
-		RETURN;
-	END_IF
-
-	_FileWritePending := FALSE;
-
-	IF _FileWrite.cbWrite <> _FileWrite.cbWriteLen THEN
-		failedMessage := TOF_Core.WideStrings.Concat255(
-			"File write byte count mismatch: expected ",
-			TO_WSTRING(_FileWrite.cbWriteLen),
-			", written ",
-			TO_WSTRING(_FileWrite.cbWrite)
-		);
-		enterFailedState(message := failedMessage);
-		RETURN;
-	END_IF
+IF NOT _FileOpenPending THEN
+	RETURN;
 END_IF
 
-IF _FileOpenPending THEN
-	_FileOpen(bExecute := TRUE);
+_FileOpen(bExecute := TRUE);
 
-	IF _FileOpen.bError OR_ELSE (NOT _FileOpen.bBusy AND_THEN _FileOpen.hFile = 0) THEN
-		_FileOpenPending := FALSE;
-		failedMessage := TOF_Core.WideStrings.Concat255(
-			"Error while opening file (native error code ",
-			TO_WSTRING(_FileOpen.nErrId),
-			"): '",
-			TO_WSTRING(_CurrentFilePath),
-			"'"
-		);
-		enterFailedState(message := failedMessage);
-		RETURN;
-	END_IF
-
-	IF _FileOpen.bBusy THEN
-		RETURN;
-	END_IF
-
+IF _FileOpen.bError OR_ELSE (NOT _FileOpen.bBusy AND_THEN _FileOpen.hFile = 0) THEN
 	_FileOpenPending := FALSE;
-	_FileHandle := _FileOpen.hFile;
+	failedMessage := TOF_Core.WideStrings.Concat255(
+		"Error while opening file (native error code ",
+		TO_WSTRING(_FileOpen.nErrId),
+		"): '",
+		TO_WSTRING(_CurrentFilePath),
+		"'"
+	);
+	enterFailedState(message := failedMessage);
+	advanceFileOpen := FALSE;
+	RETURN;
+END_IF
 
-	IF _SendBuffer.Length > 0 THEN
-		startFileWrite();
-		RETURN;
-	END_IF
+IF _FileOpen.bBusy THEN
+	advanceFileOpen := FALSE;
+	RETURN;
+END_IF
+
+_FileOpenPending := FALSE;
+_FileHandle := _FileOpen.hFile;
+
+IF _SendBuffer.Length > 0 THEN
+	startFileWrite();
+	advanceFileOpen := FALSE;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="advanceFileWrite" Id="{04fe335d-534f-40cf-84bd-16894d66facf}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Advances an active file write request and reports errors. Returns TRUE when no write remains pending. *)
+METHOD PRIVATE advanceFileWrite : BOOL
+VAR
+	failedMessage : TOF_Core.ERROR_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[advanceFileWrite := TRUE;
+
+IF NOT _FileWritePending THEN
+	RETURN;
+END_IF
+
+_FileWrite(bExecute := TRUE);
+
+IF _FileWrite.bError THEN
+	_FileWritePending := FALSE;
+	failedMessage := TOF_Core.WideStrings.Concat255(
+		"Error while writing bytes to file (native error code ",
+		TO_WSTRING(_FileWrite.nErrId),
+		"): '",
+		TO_WSTRING(_CurrentFilePath),
+		"'"
+	);
+	enterFailedState(message := failedMessage);
+	advanceFileWrite := FALSE;
+	RETURN;
+END_IF
+
+IF _FileWrite.bBusy THEN
+	advanceFileWrite := FALSE;
+	RETURN;
+END_IF
+
+_FileWritePending := FALSE;
+
+IF _FileWrite.cbWrite <> _FileWrite.cbWriteLen THEN
+	failedMessage := TOF_Core.WideStrings.Concat255(
+		"File write byte count mismatch: expected ",
+		TO_WSTRING(_FileWrite.cbWriteLen),
+		", written ",
+		TO_WSTRING(_FileWrite.cbWrite)
+	);
+	enterFailedState(message := failedMessage);
+	advanceFileWrite := FALSE;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="advanceLogging" Id="{6fa1206b-5580-4f50-bf42-5d0096817366}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Advances active file I/O, rotates files at the record limit, and writes queued message batches. *)
+METHOD PRIVATE advanceLogging]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF NOT advanceFileWrite() THEN
+	RETURN;
+END_IF
+
+IF NOT advanceFileOpen() THEN
+	RETURN;
 END_IF
 
 IF _FileHandle <> 0 AND_THEN _RecordsPerFile >= _MaxRecordsPerFile AND_THEN _QueueCount > 0 THEN
@@ -427,31 +460,37 @@ IF _FileHandle <> 0 AND_THEN _RecordsPerFile >= _MaxRecordsPerFile AND_THEN _Que
 END_IF
 
 IF _QueueCount > 0 THEN
-	_SendBuffer.Clear();
-
-	IF _FileHandle = 0 THEN
-		_RecordsPerFile := 0;
-		_LogFileCounter := _LogFileCounter + 1;
-		_CurrentFilePath := createCurrentFilePath();
-
-		appendQueuedBatch(includeBom := TRUE);
-
-		_FileClose(bExecute := FALSE);
-		_FileCloseSubmitted := FALSE;
-		_FileOpen(bExecute := FALSE);
-		_FileOpen.sPathName := _CurrentFilePath;
-		_FileOpenPending := TRUE;
-		_FileOpen(bExecute := TRUE);
-	ELSE
-		appendQueuedBatch(includeBom := FALSE);
-		startFileWrite();
-	END_IF
-
+	writeNextQueuedBatch();
 	RETURN;
 END_IF
 
 IF _StopRequested THEN
 	_State := SIMPLE_TEXT_FILE_LOGGER_STATE.STOPPING;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="writeNextQueuedBatch" Id="{e80e3b34-0e12-4b37-96f9-5fe5ad2c4b4b}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Buffers the next queued message batch and starts opening a new file or writing to the open handle. *)
+METHOD PRIVATE writeNextQueuedBatch]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_SendBuffer.Clear();
+
+IF _FileHandle = 0 THEN
+	_RecordsPerFile := 0;
+	_LogFileCounter := _LogFileCounter + 1;
+	_CurrentFilePath := createCurrentFilePath();
+
+	appendQueuedBatch(includeBom := TRUE);
+
+	_FileClose(bExecute := FALSE);
+	_FileCloseSubmitted := FALSE;
+	_FileOpen(bExecute := FALSE);
+	_FileOpen.sPathName := _CurrentFilePath;
+	_FileOpenPending := TRUE;
+	_FileOpen(bExecute := TRUE);
+ELSE
+	appendQueuedBatch(includeBom := FALSE);
+	startFileWrite();
 END_IF]]></ST>
       </Implementation>
     </Method>

@@ -1,0 +1,240 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="StopwatchTest" Id="{6cc5629e-143e-459f-9f21-b4cf67243d1d}" SpecialFunc="None">
+    <Declaration><![CDATA[(*
+SPDX-FileCopyrightText: © 2026 Oleksandr Tiutyk <trofimich@gmail.com>
+SPDX-License-Identifier: MIT
+License: https://opensource.org/license/mit
+*)
+
+(*
+Checks Stopwatch positive/negative counting, zero clamping, memory-mode selection, Reset, Restart and FB_reinit.
+
+Runs across bounded PLC cycles on a single task and resets its owned stopwatch before and after each run.
+*)
+
+{attribute 'no_assign'}
+{attribute 'no_explicit_call' := 'do not call this function block directly'}
+FUNCTION_BLOCK StopwatchTest EXTENDS TOF_Testing.MultiCycleTest
+VAR_STAT
+	{attribute 'hide'}
+	_ClassName : STRING := __POUNAME();
+END_VAR
+VAR CONSTANT
+	// Elapsed threshold observed across cyclic Execute calls without relying on a single task period.
+	MIN_ELAPSED_TIME : LTIME := LTIME#10MS;
+END_VAR
+VAR
+	_Stopwatch : TOF_Core.Stopwatch;
+	_Phase : STOPWATCH_TEST_PHASE;
+	_SavedPositiveTime : LTIME;
+END_VAR]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[]]></ST>
+    </Implementation>
+    <Folder Name="Overriden methods" Id="{fc5e60b7-98d1-4b05-8192-0ee926aecd3d}" />
+    <Method Name="OnBeforeTest" Id="{075205af-1c2d-4bd3-9d4b-729584d33bac}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(* Restores the stopwatch to a stopped positive non-persistent zero state before each run. *)
+METHOD PROTECTED OnBeforeTest]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Phase := STOPWATCH_TEST_PHASE.START_POSITIVE;
+_SavedPositiveTime := TOF_Core.LongTimes.MIN_VALUE;
+_Stopwatch.Stop();
+_Stopwatch.Reset();
+_Stopwatch.SetDirection(direction := TOF_Core.DIRECTION_TYPE.POSITIVE);
+_Stopwatch.Start(usePersistentMemory := FALSE);
+_Stopwatch.Stop();
+_Stopwatch.Reset();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="OnAfterTest" Id="{10531a59-92af-4e00-90f5-5b4f8bb2382e}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(* Stops and clears the stopwatch after test completion or failure. *)
+METHOD PROTECTED OnAfterTest]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Stopwatch.Stop();
+_Stopwatch.Reset();
+_Stopwatch.SetDirection(direction := TOF_Core.DIRECTION_TYPE.POSITIVE);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="ExecuteTest" Id="{94978e79-e7ee-4188-a763-ab4a93396974}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(*
+Advances the multi-cycle stopwatch verification state machine under the MultiCycleTest deadline.
+
+Covers active no-op Start, pause retention, persistent negative clamping, active SetDirection, active Reset,
+stopped Restart and stopped FB_reinit.
+*)
+METHOD PROTECTED ExecuteTest : TOF_Testing.TEST_CYCLE_RESULT]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.BUSY;
+
+CASE _Phase OF
+	STOPWATCH_TEST_PHASE.START_POSITIVE:
+		Assert.ThatBool(
+			actual := NOT _Stopwatch.Active
+				AND_THEN _Stopwatch.Direction = TOF_Core.DIRECTION_TYPE.POSITIVE
+				AND_THEN NOT _Stopwatch.UsePersistentMemory
+				AND_THEN _Stopwatch.CountedTime = TOF_Core.LongTimes.MIN_VALUE,
+			message := "Fresh stopwatch must begin stopped, positive, non-persistent and zero"
+		).IsTrue();
+
+		_Stopwatch.Start(usePersistentMemory := FALSE);
+		_Stopwatch.Execute();
+		Assert.ThatBool(
+			actual := _Stopwatch.Active AND_THEN NOT _Stopwatch.UsePersistentMemory,
+			message := "Start must activate counting in non-persistent mode"
+		).IsTrue();
+
+		_Stopwatch.Start(usePersistentMemory := TRUE);
+		Assert.ThatBool(
+			actual := _Stopwatch.Active AND_THEN NOT _Stopwatch.UsePersistentMemory,
+			message := "Start while active must ignore a different memory mode"
+		).IsTrue();
+
+		_Stopwatch.SetDirection(direction := TOF_Core.DIRECTION_TYPE.POSITIVE);
+		_Phase := STOPWATCH_TEST_PHASE.WAIT_POSITIVE_ELAPSED;
+
+	STOPWATCH_TEST_PHASE.WAIT_POSITIVE_ELAPSED:
+		_Stopwatch.Execute();
+
+		IF _Stopwatch.CountedTime >= MIN_ELAPSED_TIME THEN
+			_SavedPositiveTime := _Stopwatch.CountedTime;
+			_Stopwatch.Stop();
+			Assert.ThatBool(
+				actual := NOT _Stopwatch.Active AND_THEN _Stopwatch.CountedTime = _SavedPositiveTime,
+				message := "Stop must pause counting and save the counted time"
+			).IsTrue();
+			_Phase := STOPWATCH_TEST_PHASE.VERIFY_PAUSED_FROZEN;
+		END_IF
+
+	STOPWATCH_TEST_PHASE.VERIFY_PAUSED_FROZEN:
+		_Stopwatch.Execute();
+		Assert.ThatBool(
+			actual := NOT _Stopwatch.Active AND_THEN _Stopwatch.CountedTime = _SavedPositiveTime,
+			message := "Execute while stopped must keep CountedTime frozen"
+		).IsTrue();
+
+		_Stopwatch.SetDirection(direction := TOF_Core.DIRECTION_TYPE.NEGATIVE);
+		Assert.ThatBool(
+			actual := NOT _Stopwatch.Active
+				AND_THEN _Stopwatch.Direction = TOF_Core.DIRECTION_TYPE.NEGATIVE,
+			message := "SetDirection while stopped must switch direction without starting"
+		).IsTrue();
+
+		_Stopwatch.Start(usePersistentMemory := TRUE);
+		Assert.ThatBool(
+			actual := _Stopwatch.Active
+				AND_THEN _Stopwatch.UsePersistentMemory
+				AND_THEN _Stopwatch.CountedTime = _SavedPositiveTime,
+			message := "Start in persistent mode must resume from the value saved by Stop"
+		).IsTrue();
+		_Phase := STOPWATCH_TEST_PHASE.WAIT_NEGATIVE_CLAMP;
+
+	STOPWATCH_TEST_PHASE.WAIT_NEGATIVE_CLAMP:
+		_Stopwatch.Execute();
+
+		IF _Stopwatch.CountedTime = TOF_Core.LongTimes.MIN_VALUE THEN
+			_Phase := STOPWATCH_TEST_PHASE.VERIFY_NEGATIVE_STAYS_ZERO;
+		END_IF
+
+	STOPWATCH_TEST_PHASE.VERIFY_NEGATIVE_STAYS_ZERO:
+		_Stopwatch.Execute();
+		Assert.ThatBool(
+			actual := _Stopwatch.Active AND_THEN _Stopwatch.CountedTime = TOF_Core.LongTimes.MIN_VALUE,
+			message := "Negative counting must clamp at zero"
+		).IsTrue();
+
+		_Stopwatch.SetDirection(direction := TOF_Core.DIRECTION_TYPE.POSITIVE);
+		Assert.ThatBool(
+			actual := _Stopwatch.Active
+				AND_THEN _Stopwatch.Direction = TOF_Core.DIRECTION_TYPE.POSITIVE
+				AND_THEN _Stopwatch.UsePersistentMemory
+				AND_THEN _Stopwatch.CountedTime = TOF_Core.LongTimes.MIN_VALUE,
+			message := "Active SetDirection must preserve active state and memory mode"
+		).IsTrue();
+		_Phase := STOPWATCH_TEST_PHASE.WAIT_ACTIVE_POSITIVE;
+
+	STOPWATCH_TEST_PHASE.WAIT_ACTIVE_POSITIVE:
+		_Stopwatch.Execute();
+
+		IF _Stopwatch.CountedTime >= MIN_ELAPSED_TIME THEN
+			_Stopwatch.Reset();
+			Assert.ThatBool(
+				actual := _Stopwatch.Active
+					AND_THEN _Stopwatch.Direction = TOF_Core.DIRECTION_TYPE.POSITIVE
+					AND_THEN _Stopwatch.UsePersistentMemory
+					AND_THEN _Stopwatch.CountedTime = TOF_Core.LongTimes.MIN_VALUE,
+				message := "Active Reset must clear CountedTime while preserving active state, direction and mode"
+			).IsTrue();
+			_Phase := STOPWATCH_TEST_PHASE.VERIFY_ACTIVE_RESET_COUNTS;
+		END_IF
+
+	STOPWATCH_TEST_PHASE.VERIFY_ACTIVE_RESET_COUNTS:
+		_Stopwatch.Execute();
+
+		IF _Stopwatch.CountedTime >= MIN_ELAPSED_TIME THEN
+			_Stopwatch.Stop();
+			Assert.ThatBool(
+				actual := NOT _Stopwatch.Active AND_THEN _Stopwatch.CountedTime >= MIN_ELAPSED_TIME,
+				message := "Active Reset must continue counting from zero"
+			).IsTrue();
+
+			_Stopwatch.Restart();
+			Assert.ThatBool(
+				actual := _Stopwatch.Active
+					AND_THEN _Stopwatch.UsePersistentMemory
+					AND_THEN _Stopwatch.Direction = TOF_Core.DIRECTION_TYPE.POSITIVE
+					AND_THEN _Stopwatch.CountedTime = TOF_Core.LongTimes.MIN_VALUE,
+				message := "Restart must clear time, start counting and preserve mode and direction"
+			).IsTrue();
+
+			_Stopwatch.Stop();
+			_Stopwatch.Reset();
+			_Stopwatch.FB_reinit();
+			Assert.ThatBool(
+				actual := NOT _Stopwatch.Active
+					AND_THEN _Stopwatch.UsePersistentMemory
+					AND_THEN _Stopwatch.Direction = TOF_Core.DIRECTION_TYPE.POSITIVE
+					AND_THEN _Stopwatch.CountedTime = TOF_Core.LongTimes.MIN_VALUE,
+				message := "Stopped Reset and FB_reinit must keep the stopwatch stopped and zeroed"
+			).IsTrue();
+
+			ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.DONE;
+		END_IF
+END_CASE]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="ClassName" Id="{1cb4a9ea-3f0d-42fa-af7a-2b5aa94ccbfd}">
+      <Declaration><![CDATA[// Borrows the concrete class name. Callers must not modify it.
+{attribute 'monitoring' := 'call'}
+PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{1ceb1a8d-ddc0-43f6-98d7-89de3d57a33d}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[ClassName REF= _ClassName;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="NamespaceName" Id="{a3243448-ea8a-4695-a75a-cecb6743c356}">
+      <Declaration><![CDATA[// Borrows the compiler-initialized namespace name. Callers must not modify it.
+{attribute 'monitoring' := 'call'}
+PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{141cc693-73fb-4c90-a468-70be6458fdf0}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[NamespaceName REF= CurrentNamespace.Name;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="SelfSize" Id="{764bafec-3c89-4265-99f4-e69bb0e18003}">
+      <Declaration><![CDATA[// Reports the concrete instance size in bytes.
+{attribute 'monitoring' := 'call'}
+PROPERTY SelfSize : ULINT]]></Declaration>
+      <Get Name="Get" Id="{57b780ef-24b7-4e3a-af0b-d7383c90fbe4}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[SelfSize := XSIZEOF(THIS^);]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+  </POU>
+</TcPlcObject>

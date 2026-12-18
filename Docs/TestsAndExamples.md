@@ -115,16 +115,13 @@ finish the full run first, and start a new ADS run after reinitialization.
     use typed enums instead of numeric stages (`stage=1/2/3`), and do not treat `STOPPED` as proof that the server
     file handle is physically closed.
 
-The current implementation status and next actions are in the [project status summary](../Audit/STATUS.md) and
-[validation.md](../Audit/VALIDATION.md).
-
 ## 2026-11-30. Task simplification
 
 In `HowTo`, the `SimpleTaskExample` example starts a task that implements only `OnRunning`. In `TextFileExample`,
 the owner requests cancellation and reads both diagnostics after the multi-step stop completes.
 The file regressions separately observe cancellation before the open is submitted, late success, late error and
 write cancellation. Physical closing is confirmed by a separate check on the target.
-[Examples](../Sources/TwinCAT.OpenFramework.HowTo/README.md) · [Acceptance checks](../Audit/VALIDATION.md#task-lifecycle-simplification)
+[Examples](../Sources/TwinCAT.OpenFramework.HowTo/README.md)
 
 ## 2026-11-24. Audit of all HowTo examples for a newcomer
 
@@ -148,8 +145,7 @@ actual library resolution in XAE, execution on the PLC and physical I/O were not
 
 A common diagnostics error: CurrentNamespace.Name contained TOF_Tests, although the project DefaultNamespace is TOF_HowTo.
 The value was fixed for 15 POUs that return a reference to this GVL. Public signatures and the standard task
-display are preserved. The unfinished part is the HowTo build and a manual walkthrough of the README; individual
-regression scenarios are recorded in validation.md. There are no open contract questions for these edits.
+display are preserved. The unfinished part is the HowTo build and a manual walkthrough of the README. There are no open contract questions for these edits.
 
 ### Three additional HowTo examples
 
@@ -164,9 +160,6 @@ following the Samples pattern. The standard launch through MAIN and the remainin
 - SequentialTaskQueueExample demonstrates FIFO, the transition to stop after the last timer and a repeated
   start. The program owns two constant instances. The queue borrows them, manages their lifetime
   and clears the entries before the next submission. After a failed submission the program removes the entries.
-
-The scenarios for a standard launch in XAE are recorded in validation.md. The build and execution are awaited from
-the owner.
 
 ## 2026-11-25. Public properties and fields of HowTo
 
@@ -207,4 +200,3 @@ their public names. In the Testing base classes, `hide` was added to fields alre
 `PrepareForRun` stores the count after preparing the children. Subsequent reads return the stored value,
 including zero. The `checkIndexedChildren` scenario expects two leaves before preparation, an exception for a missing
 slot, and again two leaves after the slot is restored, both before and after a successful `PrepareForRun`.
-[Verification status](../Audit/VALIDATION.md#total-test-count-cache-2026-12-03).

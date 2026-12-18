@@ -1,0 +1,198 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="GenericReadOnlyAnyTypeTest" Id="{4f9dbf48-f49e-4af9-b0f2-1f356733b5da}" SpecialFunc="None">
+    <Declaration><![CDATA[(*
+SPDX-FileCopyrightText: © 2026 Oleksandr Tiutyk <trofimich@gmail.com>
+SPDX-License-Identifier: MIT
+License: https://opensource.org/license/mit
+*)
+
+(*
+Checks READ_ONLY_GENERIC_VALUE metadata/conversion views and SystemAnyTypes.CreateAnyTypeByGenericValue contracts.
+
+Uses run-local variables within one task cycle while assertions are bound to this instance.
+*)
+
+{attribute 'no_assign'}
+{attribute 'no_explicit_call' := 'do not call this function block directly'}
+FUNCTION_BLOCK GenericReadOnlyAnyTypeTest EXTENDS TOF_Testing.SingleCycleTest
+VAR_STAT
+	{attribute 'hide'}
+	_ClassName : STRING := __POUNAME();
+END_VAR]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[]]></ST>
+    </Implementation>
+    <Folder Name="Overriden methods" Id="{0ca292bf-f288-4d48-a608-3055fdcbd1cc}" />
+    <Method Name="ExecuteTest" Id="{021f791a-179d-4542-91a4-4398ce85f158}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(*
+Checks read-only generic view access, empty AnyType mapping, invalid reference rejection and Size overflow guards.
+
+All descriptors borrow stack-local storage within this single cycle without dynamic allocation.
+*)
+METHOD PROTECTED ExecuteTest
+VAR
+	sourceNumber : DINT := 12345;
+	copiedNumber : DINT := 0;
+	genericValue : TOF_Core.GENERIC_VALUE;
+	emptyValue : TOF_Core.GENERIC_VALUE;
+	oversizedValue : TOF_Core.GENERIC_VALUE;
+	readOnlyView : REFERENCE TO TOF_Core.READ_ONLY_GENERIC_VALUE;
+	nullView : POINTER TO TOF_Core.READ_ONLY_GENERIC_VALUE;
+	fromHelper : __SYSTEM.AnyType;
+	fromMethod : __SYSTEM.AnyType;
+	emptyAnyType : __SYSTEM.AnyType;
+	exceptionCode : __SYSTEM.ExceptionCode;
+	caught : TOF_Core.IException;
+	missingArgument : TOF_Core.IArgumentNotSpecifiedException;
+	outOfRange : TOF_Core.IArgumentOutOfRangeException;
+	rejectedNull : BOOL;
+	rejectedHelperOversized : BOOL;
+	rejectedMethodOversized : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[genericValue := TOF_Core.GenericValueFactory.FromDIntReference(value := sourceNumber);
+readOnlyView REF= genericValue;
+
+Assert.ThatBool(
+	actual := NOT readOnlyView.IsNull
+		AND_THEN readOnlyView.TypeClass = TOF_Core.GENERIC_TYPE_CLASS.INT_32
+		AND_THEN readOnlyView.Address = ADR(sourceNumber)
+		AND_THEN readOnlyView.Size = XSIZEOF(sourceNumber)
+		AND_THEN NOT readOnlyView.IsMemoryOwner,
+	message := "READ_ONLY_GENERIC_VALUE must expose live descriptor metadata without ownership"
+).IsTrue();
+Assert.ThatDInt(
+	actual := readOnlyView.AsDInt(),
+	message := "READ_ONLY_GENERIC_VALUE must allow typed read access"
+).ToBe(expected := 12345);
+Assert.ThatBool(
+	actual := readOnlyView.TryCopyTo(target := copiedNumber) AND_THEN copiedNumber = 12345,
+	message := "READ_ONLY_GENERIC_VALUE.TryCopyTo must copy the described representation"
+).IsTrue();
+
+fromHelper := TOF_Core.SystemAnyTypes.CreateAnyTypeByGenericValue(genericValue := readOnlyView);
+fromMethod := readOnlyView.AsAnyType();
+Assert.ThatBool(
+	actual := NOT TOF_Core.SystemAnyTypes.CheckIsNull(value := fromHelper)
+		AND_THEN fromHelper.TypeClass = __SYSTEM.TYPE_CLASS.TYPE_DINT
+		AND_THEN fromHelper.pValue = ADR(sourceNumber)
+		AND_THEN fromHelper.diSize = TO_DINT(XSIZEOF(sourceNumber)),
+	message := "CreateAnyTypeByGenericValue must build a matching borrowed AnyType descriptor"
+).IsTrue();
+Assert.ThatBool(
+	actual := fromMethod.TypeClass = fromHelper.TypeClass
+		AND_THEN fromMethod.pValue = fromHelper.pValue
+		AND_THEN fromMethod.diSize = fromHelper.diSize,
+	message := "CreateAnyTypeByGenericValue must match READ_ONLY_GENERIC_VALUE.AsAnyType"
+).IsTrue();
+
+readOnlyView REF= emptyValue;
+emptyAnyType := TOF_Core.SystemAnyTypes.CreateAnyTypeByGenericValue(genericValue := readOnlyView);
+Assert.ThatBool(
+	actual := readOnlyView.IsNull AND_THEN TOF_Core.SystemAnyTypes.CheckIsNull(value := emptyAnyType),
+	message := "An empty READ_ONLY_GENERIC_VALUE must map to a null AnyType descriptor"
+).IsTrue();
+
+nullView := 0;
+
+__TRY
+	fromHelper := TOF_Core.SystemAnyTypes.CreateAnyTypeByGenericValue(genericValue := nullView^);
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejectedNull := caught <> 0 AND_THEN __QUERYINTERFACE(caught, missingArgument);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := rejectedNull,
+	message := "CreateAnyTypeByGenericValue must reject an invalid reference with ArgumentNotSpecifiedException"
+).IsTrue();
+
+oversizedValue := TOF_Core.GenericValueFactory.FromParts(
+	genericTypeClass := TOF_Core.GENERIC_TYPE_CLASS.UINT_32,
+	address := ADR(sourceNumber),
+	size := TO_ULINT(TOF_Core.SignedInt32.MAX_VALUE) + 1,
+	memoryManagementBehavior := TOF_Core.GENERIC_MEMORY_MANAGEMENT_BEHAVIOR.STORE_ORIGINAL_REFERENCE_AND_NOT_OWNS_MEMORY
+);
+readOnlyView REF= oversizedValue;
+caught := 0;
+outOfRange := 0;
+
+__TRY
+	fromHelper := TOF_Core.SystemAnyTypes.CreateAnyTypeByGenericValue(genericValue := readOnlyView);
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejectedHelperOversized := caught <> 0 AND_THEN __QUERYINTERFACE(caught, outOfRange);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := rejectedHelperOversized,
+	message := "CreateAnyTypeByGenericValue must reject Size above SignedInt32.MAX_VALUE"
+).IsTrue();
+
+caught := 0;
+outOfRange := 0;
+
+__TRY
+	fromMethod := readOnlyView.AsAnyType();
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejectedMethodOversized := caught <> 0 AND_THEN __QUERYINTERFACE(caught, outOfRange);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := rejectedMethodOversized,
+	message := "READ_ONLY_GENERIC_VALUE.AsAnyType must reject Size above SignedInt32.MAX_VALUE"
+).IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="ClassName" Id="{623d2e5a-dd91-43f5-8183-6603731c7656}">
+      <Declaration><![CDATA[// Borrows the concrete class name. Callers must not modify it.
+{attribute 'monitoring' := 'call'}
+PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{d3723614-e7d1-4dd5-90e8-dbd6e4d4f5fb}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[ClassName REF= _ClassName;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="NamespaceName" Id="{cf6a1ed3-156e-4843-aa38-46fda530f280}">
+      <Declaration><![CDATA[// Borrows the compiler-initialized namespace name. Callers must not modify it.
+{attribute 'monitoring' := 'call'}
+PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{cb36f766-cf6d-41ab-96dc-b2a2066cfc2e}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[NamespaceName REF= CurrentNamespace.Name;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="SelfSize" Id="{8817ec96-d9c6-45cd-84e5-6d01f10e5356}">
+      <Declaration><![CDATA[// Reports the concrete instance size in bytes.
+{attribute 'monitoring' := 'call'}
+PROPERTY SelfSize : ULINT]]></Declaration>
+      <Get Name="Get" Id="{fee326e2-3b29-4579-bcfc-a684aa97e59c}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[SelfSize := XSIZEOF(THIS^);]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+  </POU>
+</TcPlcObject>

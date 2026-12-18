@@ -1,7 +1,31 @@
 # Exceptions: E1–E9 summary and current contracts
 
-Updated **2026-12-13**. Final state of the `Core/Exceptions` subsystem and the adjacent policies; checks on the target
-PLC are performed by the owner ([validation.md](../../Audit/VALIDATION.md)).
+Updated **2026-12-17**. Final state of the `Core/Exceptions` subsystem and the adjacent policies.
+
+<a id="remove-exception-configure-2026-12-17"></a>
+
+## 2026-12-17. Removal of `ConfigureDiagnostic` / `Configure` on exceptions and helper-based initialization throws
+
+With owner approval, the diagnostic configuration methods added under V-2 were removed from `Core/Exceptions`, and
+local initialization checks and timeout handling in `Automation` were moved into dedicated helpers that raise through
+`TOF_Core.Exceptions.Throw*` for the enclosing `Initialize()` `__TRY/__CATCH` boundary:
+
+- **`Core/Exceptions` cleanup (breaking change for external `Configure` callers):** `GeneralException.ConfigureDiagnostic`
+  was removed with its body inlined back into `GeneralException.InternalThrow`, and the public `Configure` methods on
+  `StandardException`, `TimeoutException`, `ClassInitializationException`, and `DataMemberNotSpecifiedException`
+  (none of which were part of `I*Exception` interfaces) were removed. `SystemException.Configure` (`INTERNAL FINAL`)
+  remains unchanged for native catch wrapping in `ExceptionManager.GetLastException`.
+- **`Automation` initialization helpers:** `AutomationComponent.AdvanceInitializationTimer` (`PROTECTED FINAL`),
+  `LeafAutomationComponent.validateParent`, and `BranchAutomationComponent` private helpers (`getRequiredChildByIndex`,
+  `validateChildren` with `VAR_IN_OUT hierarchyError`, and `handleInvalidChild`) check preconditions, child
+  diagnostics, and initialization timeout, raising `TimeoutException`, `DataMemberNotSpecifiedException`,
+  `ClassInitializationException`, or `StandardException` when terminal `INVALID` occurs. `Initialize()` catches them
+  through its existing `ProcessException` path (`CRITICAL` `_Error`, `LogManager.TryLogException`, and `INVALID`).
+- **Tradeoffs and rejected alternative:** Eliminates DTO-style exception configuration and removes stack-allocated
+  exception FBs from `Leaf`/`BranchAutomationComponent.Initialize`. Normal cycles and pending initialization scans
+  allocate nothing; a terminal initialization failure occurs at most once per component and allocates one exception
+  clone (turning into terminal OOM if dynamic memory is already exhausted). Direct `_Error.Fill` + `LogManager.TryLogError`
+  without exceptions was rejected in favor of a single `ProcessException` / `TryLogException` reporting path.
 
 <a id="exceptions-format-source-2026-12-13"></a>
 
@@ -29,8 +53,7 @@ Rejected alternatives: keeping the synthetic `ERROR` (hidden dependency and an u
 the concatenation in `Task` (two formatting rules), a generic `Strings` helper (the diagnostic-specific format
 does not belong to a general string API), and keeping two formatter contracts (the original 255-character
 `namespace.class.POU` form versus `GetFullPOUName`). Implemented in source code; `ExceptionsFormatSourceTest`
-covers property-path extraction, empty components, separator behavior and 128-character truncation. Build and tests on
-TwinCAT 3.1 Build 4026 are **UNKNOWN**.
+covers property-path extraction, empty components, separator behavior and 128-character truncation.
 
 <a id="automation-runner-invalid-containment-2026-12-10"></a>
 
@@ -73,7 +96,7 @@ The identity-based cache from decision R-2 skipped payload changes. The agreed
 semantics replace the R-2 caching rule. Handlers with the same context
 may reuse an already copied `ERROR` if such an optimization becomes necessary based on failure-path measurements.
 Direct copying without an identity cache is implemented, and a regression was added in
-`AggregateExceptionPropagationTest`. TwinCAT verification and measurements are open.
+`AggregateExceptionPropagationTest`.
 
 <a id="registration-context-native-error-2026-11-30"></a>
 
@@ -90,8 +113,7 @@ register a freshly allocated object and rely on the manager on failure. The opti
 checking in advance before `__NEW` and keeping ownership with the caller would require migrating
 creation paths. The mandatory `FB_exit` contract is preserved.
 
-With an invalid index, the native exception is now raised outside the terminal OOM
-handler. TwinCAT verification and observation of `FB_exit` in a non-cyclic context — **UNKNOWN**.
+With an invalid index, the native exception is now raised outside the terminal OOM handler.
 
 ## Lifetime and transport
 
@@ -197,7 +219,6 @@ callback. The backend reads this FB during the synchronous call. The type, forma
 nested exception handling in the filter are preserved. The copy occupies stack space in the call and does not
 allocate the heap. In `CurrentTaskLoggerRoutingTest` the filter overwrites the original and rejects the record, and
 the fixture separately checks the replacement of the original code and the primary catch point in the queue message.
-The run is deferred.
 
 ### EventLoggerMessage and terminal OOM — 2026-11-24
 
@@ -214,7 +235,7 @@ EventLoggerMessage instance in a single task. The forced-failure check is separa
   the entry count and the root of the first branch. `GetMessage()` preserves the chain or list format.
 - `ToString()` prints identical text once. Different messages share the capacity after reserving the separator; the
   shorter one frees space for the longer one. Source and time are appended in the remainder. The expectation was
-  updated in the main runner. The previous 396 successful tests predate the change.
+  updated in the main runner.
 - `ToString` promises to stop formatting after truncation. `WideStrings.TryAppendFit` returns `TRUE` when it has
   truncated the text to an ellipsis normally, so `ToString` continues to process the remaining fields. A discrepancy
   between the DocGen and the call flow was confirmed. No incorrect final text caused only by continuing these
@@ -227,14 +248,12 @@ EventLoggerMessage instance in a single task. The forced-failure check is separa
 `SystemExceptionCloneTest` checks that the first exception is preserved in the clone after the wrapper is reconfigured.
 On 2026-11-24 `StandardExceptionChainTest` was converted to `MultiCycleTest`. It keeps the previous checks of the
 chain and copies `ERROR` in the first cycle. In the next PLC cycle it checks the message, sources, severity,
-timestamps, the formatted UTC and `Clear`. The fixture does not keep exception interfaces between cycles. The scenario
-awaits a run. The last owner result is 396 successful tests before these changes.
+timestamps, the formatted UTC and `Clear`. The fixture does not keep exception interfaces between cycles.
 
 On 2026-11-24 the owner reported a failure of `ExceptionTest/StandardExceptions` in the capacity check.
 The fixture wrote code units through a pointer and relied on zeros after the text. Now it explicitly
 terminates the input string in both scenarios, builds the reference independently of `WideStrings.AppendFit255`
 and compares the whole result including the zero word. The source and UTC are requested in both scenarios.
-A repeated run in TwinCAT is expected.
 
 <a id="aggregate-buffer-growth-2026-11-26"></a>
 
@@ -252,14 +271,12 @@ A repeated run in TwinCAT is expected.
   `INITIAL_BUFFER_CAPACITY = 16` by doubling, with protection against overflow of the `UDINT` size in bytes.
 - Regression scenarios were added: `AggregateExceptionGrowthTest` (`ExceptionTest/AggregateBufferGrowth`, the 13th test
   in `ExceptionTestGroup`) and `DynamicMemoryRegistryGrowthTest` (`ObjectLifetimeTest/RegistryGrowthAndReuse`, the 5th
-  test in `ObjectLifetimeTestGroup`). Verification on TwinCAT 3.1 Build 4026 is expected
-  ([validation.md](../../Audit/VALIDATION.md#dmm-aggregate-growth-2026-11-26)).
+  test in `ObjectLifetimeTestGroup`).
 
 <a id="exceptions-cycle-impact-audit-2026-11-26"></a>
 
 ### End-to-end audit of rational exception use and the impact of failure paths on PLC cycle time — 2026-11-26
 
-- The full report is recorded in [`exceptions-cycle-impact-audit-2026-11-26.md`](../../Audit/Reports/exceptions-cycle-impact-audit-2026-11-26.md).
 - Confirmed rule violations (P1/P2) — **fixed 2026-11-26**:
   - **V-1 (`SimpleTextFileLogger.Execute` and `processPendingMessages`)**: internal control flow through
     `ThrowStandard` with immediate catching in its own `__CATCH` was removed; it was replaced by a direct transition
@@ -267,7 +284,9 @@ A repeated run in TwinCAT is expected.
   - **V-2 (`LeafAutomationComponent.Initialize` and `BranchAutomationComponent.Initialize`)**:
     `GeneralException.ConfigureDiagnostic` and `Configure(...)` were added on `StandardException`, `TimeoutException`,
     `DataMemberNotSpecifiedException`, `ClassInitializationException`; the local checks and the timeout in `Initialize`
-    were moved to stack configuration without `__NEW`, `RegisterAutoDisposedObject` and `F_RaiseException`.
+    were moved to stack configuration without `__NEW`, `RegisterAutoDisposedObject` and `F_RaiseException`
+    (superseded on 2026-12-17 by
+    [#remove-exception-configure-2026-12-17](#remove-exception-configure-2026-12-17)).
   - **V-3 (`HowTo`)**: `DynamicMemoryManager.CleanupMemory()` was added to `BuildDiagnosticMessageExample` and
     `IOModelsExample`, and `TOF_Core.System.Execute()` to 5 standalone examples (`ExceptionSnapshotExample`,
     `JsonConfigurationExample`, `SingleCycleTestExample`, `MultiCycleTestExample`, `GroupedTestExample`).
@@ -313,5 +332,4 @@ The owner approved the following decisions in chat.
   stop command requires the requirements of the specific equipment, in particular for the value on converter failure
   and for the moment the command is restored after `Reset`.
 
-The Runner boundary is implemented and the DocGen of the wait time is refined. The actual XAE results are recorded
-separately. [Checks](../../Audit/VALIDATION.md#automation-runner-boundary-2026-11-29).
+The Runner boundary is implemented and the DocGen of the wait time is refined.

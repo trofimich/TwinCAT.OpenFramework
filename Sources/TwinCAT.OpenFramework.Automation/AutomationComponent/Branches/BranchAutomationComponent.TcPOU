@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="BranchAutomationComponent" Id="{179de9c8-6fc8-497c-b86e-77d22d7559c0}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -173,62 +173,27 @@ __CATCH(exceptionCode)
 __ENDTRY]]></ST>
       </Implementation>
     </Method>
-    <Method Name="doStop" Id="{15f6ef78-2e2a-4e13-b736-238af397f6d5}" FolderPath="Service methods\">
+    <Method Name="advanceStoppedChildren" Id="{fadbfe1d-ca09-4a95-993b-a39e08204bb6}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
-Advances stopped children while the branch remains enabled and stopped.
-
-OnBeforeChildrenStopped may call Reset. A state or enablement change ends this phase before remaining
-children or the after-stopped hook. Completed effects remain. Hook failures are logged; other failures may escape.
+Stops working children and executes stopped children while the branch remains enabled and stopped.
 *)
-METHOD PRIVATE FINAL doStop
+METHOD PRIVATE FINAL advanceStoppedChildren
 VAR
-	exceptionCode : __SYSTEM.ExceptionCode;
-	exception : TOF_Core.IException;	
-	exceptionReaction : TOF_Core.EXCEPTION_REACTION;
-
 	i : INT;
-	
 	child : IChildAutomationComponent;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[__TRY
-	OnBeforeChildrenStopped();
-__CATCH(exceptionCode)
-	// Terminal OOM bypasses component handling and propagates to the task boundary.
-	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
-
-	exception := TOF_Core.ExceptionManager.GetLastException(
-		exceptionCode := exceptionCode,
-		catchPointNamespaceName := NamespaceName,
-		catchPointPOUName := __POUNAME(),
-		catchPointPosition := __POSITION()
-	);	
-
-	exceptionReaction := OnHandleException(exception := exception, failedMethodName := 'OnBeforeChildrenStopped');
-
-	TOF_Core.LogManager.TryLogException(
-		exception := exception,
-		severity := GetErrorSeverityByExceptionReaction(exceptionReaction := exceptionReaction),
-		topic1 := "AutomationComponent",
-		topic2 := "AutomationComponent.OnBeforeChildrenStopped"
-	);
-__ENDTRY	
-
-IF NOT Enabled OR_ELSE _OperationalState <> OPERATIONAL_STATE.STOPPED THEN
-	RETURN;
-END_IF
-
-FOR i := 0 TO ChildCount - 1 DO
+        <ST><![CDATA[FOR i := 0 TO ChildCount - 1 DO
 	child := TryGetChildByIndex(index := i);
-	
+
 	IF child = 0 OR_ELSE NOT child.Enabled THEN
 		CONTINUE;
 	END_IF
-	
+
 	CASE child.OperationalState OF
-		OPERATIONAL_STATE.WORKING:			
+		OPERATIONAL_STATE.WORKING:
 			child.Stop(reason := TOF_Core.WideStrings.Concat255("Parent device (", Name, ") stopped"));
-		
+
 		OPERATIONAL_STATE.STOPPED:
 			child.Execute();
 	END_CASE
@@ -236,33 +201,97 @@ FOR i := 0 TO ChildCount - 1 DO
 	IF NOT Enabled OR_ELSE _OperationalState <> OPERATIONAL_STATE.STOPPED THEN
 		RETURN;
 	END_IF
-END_FOR
+END_FOR]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="advanceWorkingChildren" Id="{064247b2-257c-4328-8479-d9fd49acfb41}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Executes enabled working and stopped children and processes any resulting child critical errors.
+*)
+METHOD PRIVATE advanceWorkingChildren
+VAR
+	i : INT;
+	child : IChildAutomationComponent;
+	childCriticalErrorReaction : CHILD_CRITICAL_ERROR_REACTION;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[FOR i := 0 TO ChildCount - 1 DO
+	child := TryGetChildByIndex(index := i);
+
+	IF child <> 0
+		AND_THEN child.Enabled
+		AND_THEN (
+			child.OperationalState = OPERATIONAL_STATE.WORKING
+			OR_ELSE child.OperationalState = OPERATIONAL_STATE.STOPPED
+		)
+	THEN
+		child.Execute();
+
+		IF child.HasError AND_THEN child.Error.Severity = TOF_Core.ERROR_SEVERITY.CRITICAL THEN
+			childCriticalErrorReaction := HandleChildCriticalError(childWithError := child);
+
+			ProcessChildError(
+				childError := child.Error,
+				childErrorReaction := childCriticalErrorReaction,
+				childErrorSourceHint := TOF_Core.WideStrings.Concat255("Child[", TO_WSTRING(i), "](", child.Name, ").Execute error")
+			);
+
+			IF childCriticalErrorReaction = CHILD_CRITICAL_ERROR_REACTION.SET_ERROR_AND_STOP THEN
+				RETURN;
+			END_IF
+		END_IF
+	END_IF
+
+	IF NOT Enabled OR_ELSE _OperationalState <> OPERATIONAL_STATE.WORKING THEN
+		RETURN;
+	END_IF
+END_FOR]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="executeStoppedPhase" Id="{15f6ef78-2e2a-4e13-b736-238af397f6d5}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Advances stopped children while the branch remains enabled and stopped.
+
+OnBeforeChildrenStopped may call Reset. A state or enablement change ends this phase before remaining
+children or the after-stopped hook. Completed effects remain. Hook failures are logged; other failures may escape.
+*)
+METHOD PRIVATE FINAL executeStoppedPhase
+VAR
+	exceptionCode : __SYSTEM.ExceptionCode;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[__TRY
+	OnBeforeChildrenStopped();
+__CATCH(exceptionCode)
+	logStoppedHookException(
+		exceptionCode := exceptionCode,
+		failedMethodName := 'OnBeforeChildrenStopped',
+		logTopic2 := "AutomationComponent.OnBeforeChildrenStopped"
+	);
+__ENDTRY
+
+IF NOT Enabled OR_ELSE _OperationalState <> OPERATIONAL_STATE.STOPPED THEN
+	RETURN;
+END_IF
+
+advanceStoppedChildren();
+
+IF NOT Enabled OR_ELSE _OperationalState <> OPERATIONAL_STATE.STOPPED THEN
+	RETURN;
+END_IF
 
 __TRY
 	OnAfterChildrenStopped();
 __CATCH(exceptionCode)
-	// Terminal OOM bypasses component handling and propagates to the task boundary.
-	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
-
-	exception := TOF_Core.ExceptionManager.GetLastException(
+	logStoppedHookException(
 		exceptionCode := exceptionCode,
-		catchPointNamespaceName := NamespaceName,
-		catchPointPOUName := __POUNAME(),
-		catchPointPosition := __POSITION()
-	);	
-
-	exceptionReaction := OnHandleException(exception := exception, failedMethodName := 'OnAfterChildrenStopped');
-
-	TOF_Core.LogManager.TryLogException(
-		exception := exception,
-		severity := GetErrorSeverityByExceptionReaction(exceptionReaction := exceptionReaction),
-		topic1 := "AutomationComponent",
-		topic2 := "AutomationComponent.OnAfterChildrenStopped"
+		failedMethodName := 'OnAfterChildrenStopped',
+		logTopic2 := "AutomationComponent.OnAfterChildrenStopped"
 	);
 __ENDTRY]]></ST>
       </Implementation>
     </Method>
-    <Method Name="doWork" Id="{1d2f758e-1d18-4c35-861d-3d2b41e9834b}" FolderPath="Service methods\">
+    <Method Name="executeWorkingPhase" Id="{1d2f758e-1d18-4c35-861d-3d2b41e9834b}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
 Advances children according to the selected critical-error reaction.
 
@@ -272,30 +301,151 @@ OnRecover while any enabled child still holds a critical error handled with cont
 OnRecover always records a copied CRITICAL error and stops the branch without consulting
 ExceptionHandlingPolicy. State or enablement changes end the obsolete phase; completed effects remain.
 *)
-METHOD PRIVATE doWork
+METHOD PRIVATE executeWorkingPhase
 VAR
 	exceptionCode : __SYSTEM.ExceptionCode;
-	exception : TOF_Core.IException;	
-	exceptionReaction : TOF_Core.EXCEPTION_REACTION;
-
-	childCriticalErrorReaction : CHILD_CRITICAL_ERROR_REACTION;
-
-	i : INT;
-	
-	child : IChildAutomationComponent;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[// automatic non-critical error recovering
+        <ST><![CDATA[IF NOT recoverNonCriticalError() THEN
+	RETURN;
+END_IF
+
+IF NOT Enabled OR_ELSE _OperationalState <> OPERATIONAL_STATE.WORKING THEN
+	RETURN;
+END_IF
+
+__TRY
+	OnBeforeChildrenWorking();
+__CATCH(exceptionCode)
+	IF handleWorkingHookException(
+		exceptionCode := exceptionCode,
+		failedMethodName := 'OnBeforeChildrenWorking',
+		exceptionSourceHint := "OnBeforeChildrenWorking error"
+	) THEN
+		RETURN;
+	END_IF
+__ENDTRY
+
+IF NOT Enabled OR_ELSE _OperationalState <> OPERATIONAL_STATE.WORKING THEN
+	RETURN;
+END_IF
+
+advanceWorkingChildren();
+
+IF NOT Enabled OR_ELSE _OperationalState <> OPERATIONAL_STATE.WORKING THEN
+	RETURN;
+END_IF
+
+__TRY
+	OnAfterChildrenWorking();
+__CATCH(exceptionCode)
+	IF handleWorkingHookException(
+		exceptionCode := exceptionCode,
+		failedMethodName := 'OnAfterChildrenWorking',
+		exceptionSourceHint := "OnAfterChildrenWorking error"
+	) THEN
+		RETURN;
+	END_IF
+__ENDTRY]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="handleWorkingHookException" Id="{2990cd79-deb0-47e9-934d-5895004b48f7}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Captures and processes an exception thrown by a working-phase hook.
+
+Returns TRUE when the reaction stops the working phase. Terminal OOM propagates to the task boundary.
+*)
+METHOD PRIVATE handleWorkingHookException : BOOL
+VAR_INPUT
+	exceptionCode : __SYSTEM.ExceptionCode;
+	failedMethodName : STRING(128);
+	exceptionSourceHint : WSTRING(255);
+END_VAR
+VAR
+	exception : TOF_Core.IException;
+	exceptionReaction : TOF_Core.EXCEPTION_REACTION;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[// Terminal OOM bypasses component handling and propagates to the task boundary.
+TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
+exception := TOF_Core.ExceptionManager.GetLastException(
+	exceptionCode := exceptionCode,
+	catchPointNamespaceName := NamespaceName,
+	catchPointPOUName := __POUNAME(),
+	catchPointPosition := __POSITION()
+);
+
+exceptionReaction := OnHandleException(exception := exception, failedMethodName := failedMethodName);
+
+ProcessException(
+	exception := exception,
+	exceptionReaction := exceptionReaction,
+	exceptionSourceHint := exceptionSourceHint
+);
+
+handleWorkingHookException := exceptionReaction = TOF_Core.EXCEPTION_REACTION.SET_ERROR_AND_STOP;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="logStoppedHookException" Id="{bf85ed02-04d8-4a02-8ca7-a1c6a90220b2}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Captures and logs an exception thrown by a stopped-phase hook. Terminal OOM propagates to the task boundary.
+*)
+METHOD PRIVATE FINAL logStoppedHookException
+VAR_INPUT
+	exceptionCode : __SYSTEM.ExceptionCode;
+	failedMethodName : STRING(128);
+	logTopic2 : WSTRING(255);
+END_VAR
+VAR
+	exception : TOF_Core.IException;
+	exceptionReaction : TOF_Core.EXCEPTION_REACTION;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[// Terminal OOM bypasses component handling and propagates to the task boundary.
+TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
+exception := TOF_Core.ExceptionManager.GetLastException(
+	exceptionCode := exceptionCode,
+	catchPointNamespaceName := NamespaceName,
+	catchPointPOUName := __POUNAME(),
+	catchPointPosition := __POSITION()
+);
+
+exceptionReaction := OnHandleException(exception := exception, failedMethodName := failedMethodName);
+
+TOF_Core.LogManager.TryLogException(
+	exception := exception,
+	severity := GetErrorSeverityByExceptionReaction(exceptionReaction := exceptionReaction),
+	topic1 := "AutomationComponent",
+	topic2 := logTopic2
+);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="recoverNonCriticalError" Id="{c4fa42a4-701e-40d8-99dd-5657bff78dfa}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Clears a non-critical error and invokes OnRecover when no enabled child holds a continued critical error.
+
+Returns FALSE when OnRecover throws and stops the branch with a critical error. Terminal OOM propagates.
+*)
+METHOD PRIVATE recoverNonCriticalError : BOOL
+VAR
+	exceptionCode : __SYSTEM.ExceptionCode;
+	exception : TOF_Core.IException;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[recoverNonCriticalError := TRUE;
+
 IF _OperationalState = OPERATIONAL_STATE.WORKING
 	AND_THEN HasError
 	AND_THEN _Error.Severity <> TOF_Core.ERROR_SEVERITY.CRITICAL
 	AND_THEN NOT hasActiveChildCriticalError()
 THEN
 	_Error.Clear();
-	
+
 	__TRY
 		OnRecover();
-	__CATCH(exceptionCode)		
+	__CATCH(exceptionCode)
 		// Terminal OOM bypasses component handling and propagates to the task boundary.
 		TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 
@@ -313,101 +463,9 @@ THEN
 			exceptionSourceHint := "OnRecover error"
 		);
 
-		RETURN;
+		recoverNonCriticalError := FALSE;
 	__ENDTRY
-END_IF
-
-IF NOT Enabled OR_ELSE _OperationalState <> OPERATIONAL_STATE.WORKING THEN
-	RETURN;
-END_IF
-
-__TRY
-	OnBeforeChildrenWorking();
-__CATCH(exceptionCode)
-	// Terminal OOM bypasses component handling and propagates to the task boundary.
-	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
-
-	exception := TOF_Core.ExceptionManager.GetLastException(
-		exceptionCode := exceptionCode,
-		catchPointNamespaceName := NamespaceName,
-		catchPointPOUName := __POUNAME(),
-		catchPointPosition := __POSITION()
-	);	
-
-	exceptionReaction := OnHandleException(exception := exception, failedMethodName := 'OnBeforeChildrenWorking');
-
-	ProcessException(
-		exception := exception,
-		exceptionReaction := exceptionReaction,
-		exceptionSourceHint := "OnBeforeChildrenWorking error"
-	);
-
-	IF exceptionReaction = TOF_Core.EXCEPTION_REACTION.SET_ERROR_AND_STOP THEN
-		RETURN;		
-	END_IF
-__ENDTRY	
-
-IF NOT Enabled OR_ELSE _OperationalState <> OPERATIONAL_STATE.WORKING THEN
-	RETURN;
-END_IF
-
-FOR i := 0 TO ChildCount - 1 DO
-	child := TryGetChildByIndex(index := i);
-	
-	IF child <> 0
-		AND_THEN child.Enabled
-		AND_THEN (
-			child.OperationalState = OPERATIONAL_STATE.WORKING
-			OR_ELSE child.OperationalState = OPERATIONAL_STATE.STOPPED
-		)
-	THEN
-		child.Execute();
-		
-		IF child.HasError AND_THEN child.Error.Severity = TOF_Core.ERROR_SEVERITY.CRITICAL THEN
-			childCriticalErrorReaction := HandleChildCriticalError(childWithError := child);
-			
-			ProcessChildError(
-				childError := child.Error,
-				childErrorReaction := childCriticalErrorReaction,
-				childErrorSourceHint := TOF_Core.WideStrings.Concat255("Child[", TO_WSTRING(i), "](", child.Name, ").Execute error")
-			);
-			
-			IF childCriticalErrorReaction = CHILD_CRITICAL_ERROR_REACTION.SET_ERROR_AND_STOP THEN
-				RETURN;
-			END_IF
-		END_IF
-	END_IF
-
-	IF NOT Enabled OR_ELSE _OperationalState <> OPERATIONAL_STATE.WORKING THEN
-		RETURN;
-	END_IF
-END_FOR
-
-__TRY
-	OnAfterChildrenWorking();
-__CATCH(exceptionCode)
-	// Terminal OOM bypasses component handling and propagates to the task boundary.
-	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
-
-	exception := TOF_Core.ExceptionManager.GetLastException(
-		exceptionCode := exceptionCode,
-		catchPointNamespaceName := NamespaceName,
-		catchPointPOUName := __POUNAME(),
-		catchPointPosition := __POSITION()
-	);	
-
-	exceptionReaction := OnHandleException(exception := exception, failedMethodName := 'OnAfterChildrenWorking');
-
-	ProcessException(
-		exception := exception,
-		exceptionReaction := exceptionReaction,
-		exceptionSourceHint := "OnAfterChildrenWorking error"
-	);
-
-	IF exceptionReaction = TOF_Core.EXCEPTION_REACTION.SET_ERROR_AND_STOP THEN
-		RETURN;		
-	END_IF
-__ENDTRY]]></ST>
+END_IF]]></ST>
       </Implementation>
     </Method>
     <Method Name="Enable" Id="{b0e28423-49d5-443f-99e6-226254fcb577}">
@@ -649,10 +707,10 @@ IF runEnabledPhases AND_THEN Enabled THEN
 	IF runEnabledPhases AND_THEN Enabled THEN
 		CASE _OperationalState OF
 			OPERATIONAL_STATE.WORKING:
-				doWork();
+				executeWorkingPhase();
 
 			OPERATIONAL_STATE.STOPPED:
-				doStop();
+				executeStoppedPhase();
 		END_CASE
 	END_IF
 
@@ -720,6 +778,28 @@ ELSIF __QUERYINTERFACE(THIS^, thisAsChildAutomationComponent) THEN
 END_IF]]></ST>
       </Implementation>
     </Method>
+    <Method Name="getRequiredChildByIndex" Id="{6b2b21f8-9dc3-4d23-9364-44e23c9daa9d}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Returns a required child by index or raises DataMemberNotSpecifiedException when the slot is null. *)
+METHOD PRIVATE getRequiredChildByIndex : IChildAutomationComponent
+VAR_INPUT
+	index : TOF_Core.INT_INDEX;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[getRequiredChildByIndex := TryGetChildByIndex(index := index);
+
+IF getRequiredChildByIndex = 0 THEN
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
+	TOF_Core.Exceptions.ThrowDataMemberNotSpecified(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		dataMemberName := TOF_Core.Strings.Concat255('Child[', TO_STRING(index), ']')
+	);
+END_IF]]></ST>
+      </Implementation>
+    </Method>
     <Method Name="HandleChildCriticalError" Id="{839f293e-9205-4a6f-838b-d14dd86be61e}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*!
 <summary>Asks the effective child-error policy for a critical-error reaction.</summary>
@@ -747,6 +827,47 @@ IF effectiveChildCriticalErrorHandlingPolicy <> 0 THEN
 ELSE
 	HandleChildCriticalError := CHILD_CRITICAL_ERROR_REACTION.SET_ERROR_AND_STOP;
 END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="handleInvalidChild" Id="{1b8040b0-d421-4f60-a831-ed5f9fb3ab49}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Copies an invalid child's error and enters INVALID, or raises StandardException if diagnostics are absent. *)
+METHOD PRIVATE handleInvalidChild
+VAR_INPUT
+	child : IChildAutomationComponent;
+	childIndex : INT;
+END_VAR
+VAR
+	childError : REFERENCE TO TOF_Core.READ_ONLY_ERROR;
+	missingErrorChildMessage : TOF_Core.ERROR_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF child.HasError THEN
+	childError REF= child.Error;
+	_Error.Fill(
+		severity := TOF_Core.ERROR_SEVERITY.CRITICAL,
+		topSource := childError.TopSource,
+		rootSource := childError.RootSource,
+		topMessage := childError.TopMessage,
+		rootMessage := childError.RootMessage,
+		localTimestamp := childError.LocalTimestamp,
+		utcTimestamp := childError.UtcTimestamp
+	);
+	SetOperationalState(
+		state := OPERATIONAL_STATE.INVALID,
+		reason := TOF_Core.WideStrings.Concat255("Child[", TO_WSTRING(childIndex), "] initialization failed")
+	);
+
+	RETURN;
+END_IF
+
+missingErrorChildMessage := "A child entered INVALID during initialization without an error diagnostic.";
+TOF_Core.Exceptions.ThrowStandard(
+	sourceNamespaceName := NamespaceName,
+	sourceClassName := ClassName,
+	sourcePOUName := __POUNAME(),
+	sourcePosition := __POSITION(),
+	message := missingErrorChildMessage
+);]]></ST>
       </Implementation>
     </Method>
     <Method Name="hasActiveChildCriticalError" Id="{f90e4b47-83b5-464a-9e10-913d8591b8f2}" FolderPath="Service methods\">
@@ -801,24 +922,11 @@ Child types require a live constructor-bound parent.
 METHOD FINAL Initialize : BOOL
 VAR
 	i : INT;
-	previousIndex : INT;
-	expectedParent : IParentAutomationComponent;
-	childParent : IParentAutomationComponent;
 	hierarchyError : WSTRING(255);
-		
 	child : IChildAutomationComponent;
-	previousChild : IChildAutomationComponent;
 	childInitialized : BOOL;
-	
 	exceptionCode : __SYSTEM.ExceptionCode;
 	exception : TOF_Core.IException;
-
-	dataMemberNotSpecifiedException : TOF_Core.DataMemberNotSpecifiedException;
-	classInitializationException : TOF_Core.ClassInitializationException;
-	standardException : TOF_Core.StandardException;
-	timeoutException : TOF_Core.TimeoutException;
-	missingErrorChildMessage : TOF_Core.ERROR_MESSAGE;
-	childError : REFERENCE TO TOF_Core.READ_ONLY_ERROR;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF _OperationalState <> OPERATIONAL_STATE.INITIALIZING THEN
@@ -829,85 +937,7 @@ END_IF
 
 __TRY
 	Validate();
-	expectedParent := THIS^;
-
-	FOR i := 0 TO ChildCount - 1 DO
-		child := TryGetChildByIndex(index := i);
-
-		IF child = 0 THEN
-			dataMemberNotSpecifiedException.Configure(
-				sourceNamespaceName := NamespaceName,
-				sourceClassName := ClassName,
-				sourcePOUName := __POUNAME(),
-				sourcePosition := __POSITION(),
-				dataMemberName := TOF_Core.Strings.Concat255('Child[', TO_STRING(i), ']')
-			);
-
-			ProcessException(
-				exception := dataMemberNotSpecifiedException,
-				exceptionReaction := TOF_Core.EXCEPTION_REACTION.SET_ERROR_AND_CONTINUE,
-				exceptionSourceHint := "Initialization error"
-			);
-
-			RETURN;
-		END_IF
-
-		IF _ChildHierarchyValidated THEN
-			CONTINUE;
-		END_IF
-
-		childParent := child.Parent;
-
-		IF childParent <> expectedParent THEN
-			hierarchyError := TOF_Core.WideStrings.Concat255(
-				Name,
-				": Children[",
-				TO_WSTRING(i),
-				"] (",
-				child.Name,
-				") has a different Parent"
-			);
-		ELSE
-			FOR previousIndex := 0 TO i - 1 DO
-				previousChild := TryGetChildByIndex(index := previousIndex);
-
-				IF previousChild = child THEN
-					hierarchyError := TOF_Core.WideStrings.Concat255(
-						Name,
-						": Children[",
-						TO_WSTRING(i),
-						"] (",
-						child.Name,
-						") duplicates Children[",
-						TO_WSTRING(previousIndex),
-						"]"
-					);
-
-					EXIT;
-				END_IF
-			END_FOR
-		END_IF
-
-		IF hierarchyError <> TOF_Core.WideStrings.EMPTY THEN
-			classInitializationException.Configure(
-				sourceNamespaceName := NamespaceName,
-				sourceClassName := ClassName,
-				sourcePOUName := __POUNAME(),
-				sourcePosition := __POSITION(),
-				errorMessage := hierarchyError
-			);
-
-			ProcessException(
-				exception := classInitializationException,
-				exceptionReaction := TOF_Core.EXCEPTION_REACTION.SET_ERROR_AND_CONTINUE,
-				exceptionSourceHint := hierarchyError
-			);
-
-			RETURN;
-		END_IF
-	END_FOR
-
-	_ChildHierarchyValidated := TRUE;
+	validateChildren(hierarchyError := hierarchyError);
 	OnBeforeChildrenInitializing();
 
 	IF _InitializationTimer.PT = T#0S THEN
@@ -917,66 +947,12 @@ __TRY
 	Initialize := TRUE;
 
 	FOR i := 0 TO ChildCount - 1 DO
-		child := TryGetChildByIndex(index := i);
-
-		IF child = 0 THEN
-			Initialize := FALSE;
-
-			dataMemberNotSpecifiedException.Configure(
-				sourceNamespaceName := NamespaceName,
-				sourceClassName := ClassName,
-				sourcePOUName := __POUNAME(),
-				sourcePosition := __POSITION(),
-				dataMemberName := TOF_Core.Strings.Concat255('Child[', TO_STRING(i), ']')
-			);
-
-			ProcessException(
-				exception := dataMemberNotSpecifiedException,
-				exceptionReaction := TOF_Core.EXCEPTION_REACTION.SET_ERROR_AND_CONTINUE,
-				exceptionSourceHint := "Initialization error"
-			);
-
-			RETURN;
-		END_IF
-
+		child := getRequiredChildByIndex(index := i);
 		childInitialized := child.Initialize();
 
 		IF child.OperationalState = OPERATIONAL_STATE.INVALID THEN
 			Initialize := FALSE;
-
-			IF child.HasError THEN
-				childError REF= child.Error;
-				_Error.Fill(
-					severity := TOF_Core.ERROR_SEVERITY.CRITICAL,
-					topSource := childError.TopSource,
-					rootSource := childError.RootSource,
-					topMessage := childError.TopMessage,
-					rootMessage := childError.RootMessage,
-					localTimestamp := childError.LocalTimestamp,
-					utcTimestamp := childError.UtcTimestamp
-				);
-				SetOperationalState(
-					state := OPERATIONAL_STATE.INVALID,
-					reason := TOF_Core.WideStrings.Concat255("Child[", TO_WSTRING(i), "] initialization failed")
-				);
-
-				RETURN;
-			END_IF
-
-			missingErrorChildMessage := "A child entered INVALID during initialization without an error diagnostic.";
-			standardException.Configure(
-				sourceNamespaceName := NamespaceName,
-				sourceClassName := ClassName,
-				sourcePOUName := __POUNAME(),
-				sourcePosition := __POSITION(),
-				message := missingErrorChildMessage
-			);
-
-			ProcessException(
-				exception := standardException,
-				exceptionReaction := TOF_Core.EXCEPTION_REACTION.SET_ERROR_AND_CONTINUE,
-				exceptionSourceHint := "Initialization error"
-			);
+			handleInvalidChild(child := child, childIndex := i);
 
 			RETURN;
 		END_IF
@@ -993,24 +969,7 @@ __TRY
 	IF Initialize THEN
 		SetOperationalState(state := OPERATIONAL_STATE.WORKING, reason := "Successfull initialization");
 	ELSE
-		_InitializationTimer(IN := TRUE);
-		
-		IF _InitializationTimer.Q THEN		
-			timeoutException.Configure(
-				sourceNamespaceName := NamespaceName,
-				sourceClassName := ClassName,
-				sourcePOUName := __POUNAME(),
-				sourcePosition := __POSITION(),
-				timeoutValue := _InitializationTimer.PT,
-				operationName := "Initialization"
-			);
-
-			ProcessException(
-				exception := timeoutException,
-				exceptionReaction := TOF_Core.EXCEPTION_REACTION.SET_ERROR_AND_CONTINUE,
-				exceptionSourceHint := "Initialization error"
-			);
-		END_IF		
+		AdvanceInitializationTimer();
 	END_IF	
 __CATCH(exceptionCode)
 	// Terminal OOM bypasses component handling and propagates to the task boundary.
@@ -1495,6 +1454,76 @@ END_VAR]]></Declaration>
       <Declaration><![CDATA[METHOD PROTECTED ABSTRACT Validate]]></Declaration>
       <Implementation>
         <ST><![CDATA[]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="validateChildren" Id="{3bb6d0fc-5d41-4aeb-be36-396809977574}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Validates non-null child slots and checks parent bindings and duplicate slots once. *)
+METHOD PRIVATE validateChildren
+VAR_IN_OUT
+	hierarchyError : WSTRING(255);
+END_VAR
+VAR
+	i : INT;
+	previousIndex : INT;
+	expectedParent : IParentAutomationComponent;
+	childParent : IParentAutomationComponent;
+	child : IChildAutomationComponent;
+	previousChild : IChildAutomationComponent;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[expectedParent := THIS^;
+
+FOR i := 0 TO ChildCount - 1 DO
+	child := getRequiredChildByIndex(index := i);
+
+	IF _ChildHierarchyValidated THEN
+		CONTINUE;
+	END_IF
+
+	childParent := child.Parent;
+
+	IF childParent <> expectedParent THEN
+		hierarchyError := TOF_Core.WideStrings.Concat255(
+			Name,
+			": Children[",
+			TO_WSTRING(i),
+			"] (",
+			child.Name,
+			") has a different Parent"
+		);
+	ELSE
+		FOR previousIndex := 0 TO i - 1 DO
+			previousChild := TryGetChildByIndex(index := previousIndex);
+
+			IF previousChild = child THEN
+				hierarchyError := TOF_Core.WideStrings.Concat255(
+					Name,
+					": Children[",
+					TO_WSTRING(i),
+					"] (",
+					child.Name,
+					") duplicates Children[",
+					TO_WSTRING(previousIndex),
+					"]"
+				);
+
+				EXIT;
+			END_IF
+		END_FOR
+	END_IF
+
+	IF hierarchyError <> TOF_Core.WideStrings.EMPTY THEN
+		TOF_Core.Exceptions.ThrowClassInitialization(
+			sourceNamespaceName := NamespaceName,
+			sourceClassName := ClassName,
+			sourcePOUName := __POUNAME(),
+			sourcePosition := __POSITION(),
+			errorMessage := hierarchyError
+		);
+	END_IF
+END_FOR
+
+_ChildHierarchyValidated := TRUE;]]></ST>
       </Implementation>
     </Method>
   </POU>

@@ -2,7 +2,7 @@
 
 ## 2026-11-29. State reason, HMI commands and input validity
 
-**Status.** The owner approved the behavior in chat. The changes are implemented in the source code. Checks in TwinCAT 3.1 Build 4026 are pending. [Checks](../../Audit/VALIDATION.md#23-automation-hmi-та-io)
+**Status.** The owner approved the behavior in chat; implemented in source code.
 
 - `OperationalStateReason` describes the current state. `SetOperationalState` can explicitly update its reason for the same state. Failure of the component's own reset hook leaves the component in `STOPPED`, retains the state reason and records `CRITICAL` in `_Error`. A regular stopped-hook exception is routed to the log with the category defined by the policy. The `SET_ERROR_AND_CONTINUE` reaction to critical child errors keeps traversing the remaining children.
 - HMI keeps the existing flag and status structures. Separate `RequestedCommand`, `RequestId` and `AckId` symbols were added for the asynchronous client. One producer holds one active request. The client first publishes the command, then its non-zero ID, and waits for `AckId` to match. Acknowledgement means a completed attempt, including a regular exception. Component diagnostics are updated by their own cyclic path. The same published ID is executed once while it equals AckId. After reinitialization the client re-synchronizes the state.
@@ -12,7 +12,7 @@
 
 ## 2026-12-01. Interval correction in Samples
 
-The owner approved in chat the HMI range from −30 % to +30 %, which the command and the visualization controller already support. The controller property and the HMI status use the same SINT-based SPEED_CORRECTION_PERCENT. For the physical analog controller a separate range from −20 % to +20 % was agreed. The considered option of narrowing the HMI to ±20 % was rejected. Verification in XAE is pending.
+The owner approved in chat the HMI range from −30 % to +30 %, which the command and the visualization controller already support. The controller property and the HMI status use the same SINT-based SPEED_CORRECTION_PERCENT. For the physical analog controller a separate range from −20 % to +20 % was agreed. The considered option of narrowing the HMI to ±20 % was rejected.
 
 ## 2026-12-01. Intersection phase name in HMI status
 

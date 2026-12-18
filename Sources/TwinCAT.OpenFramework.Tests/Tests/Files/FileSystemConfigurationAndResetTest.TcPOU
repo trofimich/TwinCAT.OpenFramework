@@ -1,0 +1,735 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="FileSystemConfigurationAndResetTest" Id="{4ec2a6d8-4e84-4c4c-a71c-1399fb7e07a7}" SpecialFunc="None">
+    <Declaration><![CDATA[(*
+SPDX-FileCopyrightText: © 2026 Oleksandr Tiutyk <trofimich@gmail.com>
+SPDX-License-Identifier: MIT
+License: https://opensource.org/license/mit
+*)
+
+(*
+Checks non-READY setter rejection and Reset configuration preservation for FileContentManager and standalone tasks.
+
+Cancels every started task before its first Execute so no native filesystem I/O is ever submitted.
+The fixture belongs to the runner task and is kept between runs.
+*)
+
+{attribute 'no_assign'}
+{attribute 'no_explicit_call' := 'do not call this function block directly'}
+FUNCTION_BLOCK FileSystemConfigurationAndResetTest EXTENDS TOF_Testing.SingleCycleTest
+VAR_STAT
+	{attribute 'hide'}
+	_ClassName : STRING := __POUNAME();
+END_VAR
+VAR CONSTANT
+	INITIAL_FILE_PATH : Tc2_System.T_MaxString := 'initial-file.bin';
+	ALT_FILE_PATH : Tc2_System.T_MaxString := 'rejected-file.bin';
+	INITIAL_NEW_PATH : Tc2_System.T_MaxString := 'renamed-file.bin';
+	ALT_NEW_PATH : Tc2_System.T_MaxString := 'rejected-new-file.bin';
+	INITIAL_DIR_PATH : Tc2_System.T_MaxString := 'initial-dir';
+	ALT_DIR_PATH : Tc2_System.T_MaxString := 'rejected-dir';
+	INITIAL_AMS_NET_ID : Tc2_System.T_AmsNetID := '1.2.3.4.1.1';
+	ALT_AMS_NET_ID : Tc2_System.T_AmsNetID := '5.6.7.8.1.1';
+	INITIAL_MODE_FLAGS : DWORD := Tc2_System.Global_Variables.FOPEN_MODEWRITE
+		OR Tc2_System.Global_Variables.FOPEN_MODEBINARY;
+	ALT_MODE_FLAGS : DWORD := Tc2_System.Global_Variables.FOPEN_MODEREAD
+		OR Tc2_System.Global_Variables.FOPEN_MODETEXT;
+	INITIAL_PATH_TYPE : Tc2_System.E_OpenPath := Tc2_System.E_OpenPath.PATH_BOOTPATH;
+	ALT_PATH_TYPE : Tc2_System.E_OpenPath := Tc2_System.E_OpenPath.PATH_GENERIC;
+	INITIAL_TIMEOUT : TIME := T#3S;
+	ALT_TIMEOUT : TIME := T#7S;
+	INITIAL_BUFFER_SIZE : UDINT := 16;
+	ALT_BUFFER_SIZE : UDINT := 8;
+END_VAR
+VAR
+	_Manager : TOF_FileSystem.FileContentManager(name := "Config manager");
+	_DeleteFile : TOF_FileSystem.DeleteFile(name := "Config delete");
+	_LoadFile : TOF_FileSystem.LoadFile(name := "Config load");
+	_RenameFile : TOF_FileSystem.RenameFile(name := "Config rename");
+	_CreateDirectory : TOF_FileSystem.CreateDirectoryIfNotExists(name := "Config create dir");
+	_LoadBuffer : ARRAY [0..15] OF BYTE;
+	_AltLoadBuffer : ARRAY [0..7] OF BYTE;
+	_Tasks : ARRAY [0..4] OF TOF_Tasks.ITask :=
+	[
+		_Manager,
+		_DeleteFile,
+		_LoadFile,
+		_RenameFile,
+		_CreateDirectory
+	];
+END_VAR]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[]]></ST>
+    </Implementation>
+    <Folder Name="Overriden methods" Id="{3a5bc070-5265-4719-8724-f48d94739faf}" />
+    <Folder Name="Service methods" Id="{58fb9048-0718-499c-bc40-717c9bcaee74}" />
+    <Method Name="ExecuteTest" Id="{2bc91321-5b7e-4691-a660-fa291c54b469}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(*
+Configures each FileSystem task in READY, verifies setter rejection in RUNNING and STOPPED, and checks Reset.
+
+Every task is cancelled before submitting native I/O, then stepped once to STOPPED and reset back to READY.
+*)
+METHOD PROTECTED ExecuteTest]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[checkManagerConfiguration();
+checkDeleteFileConfiguration();
+checkLoadFileConfiguration();
+checkRenameFileConfiguration();
+checkCreateDirectoryConfiguration();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="OnAfterTest" Id="{39c33028-cae6-481d-a284-a0a64ea92849}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(* Cancels any unstopped test task without submitting I/O and resets all five fixtures back to READY. *)
+METHOD PROTECTED OnAfterTest
+VAR
+	i : DINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[FOR i := LOWER_BOUND(_Tasks, 1) TO UPPER_BOUND(_Tasks, 1) DO
+	IF _Tasks[i].State.Running THEN
+		IF _Tasks[i].StopReason.ExternalCancel OR_ELSE _Tasks[i].Cancel() THEN
+			_Tasks[i].Execute();
+		END_IF
+	END_IF
+
+	Assert.ThatBool(
+		actual := _Tasks[i].Reset(),
+		message := "FileSystem configuration fixture must return to READY after cleanup"
+	).IsTrue();
+END_FOR]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="checkManagerConfiguration" Id="{38f4ef38-9982-4170-927e-3d691c4398c7}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Checks non-READY setter rejection and Reset preservation for FileContentManager. *)
+METHOD PRIVATE checkManagerConfiguration]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Manager.FilePath := INITIAL_FILE_PATH;
+_Manager.ModeFlags := INITIAL_MODE_FLAGS;
+_Manager.PathType := INITIAL_PATH_TYPE;
+_Manager.AmsNetId := INITIAL_AMS_NET_ID;
+_Manager.Timeout := INITIAL_TIMEOUT;
+
+IF NOT _Manager.Start() THEN
+	RecordFailure(message := "FileContentManager must accept Start before configuration checks");
+	RETURN;
+END_IF
+
+checkManagerSettersRejected(phase := "RUNNING");
+
+IF NOT _Manager.Cancel() THEN
+	RecordFailure(message := "FileContentManager must accept pre-Execute Cancel");
+	RETURN;
+END_IF
+
+_Manager.Execute();
+Assert.ThatBool(actual := _Manager.State.Stopped, message := "Cancelled FileContentManager must reach STOPPED").IsTrue();
+
+IF NOT _Manager.State.Stopped THEN
+	RETURN;
+END_IF
+
+checkManagerSettersRejected(phase := "STOPPED");
+Assert.ThatBool(actual := _Manager.Reset(), message := "STOPPED FileContentManager must accept Reset").IsTrue();
+Assert.ThatBool(
+	actual := _Manager.State.Ready
+		AND_THEN _Manager.FilePath = INITIAL_FILE_PATH
+		AND_THEN _Manager.ModeFlags = INITIAL_MODE_FLAGS
+		AND_THEN _Manager.PathType = INITIAL_PATH_TYPE
+		AND_THEN _Manager.AmsNetId = INITIAL_AMS_NET_ID
+		AND_THEN _Manager.Timeout = INITIAL_TIMEOUT,
+	message := "FileContentManager.Reset must preserve FilePath, ModeFlags, PathType, AmsNetId and Timeout"
+).IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="checkManagerSettersRejected" Id="{3e3081d5-39bb-433b-8305-3b6012623416}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Verifies that every FileContentManager configuration setter rejects non-READY mutation without changing state. *)
+METHOD PRIVATE checkManagerSettersRejected
+VAR_INPUT
+	phase : WSTRING;
+END_VAR
+VAR
+	exceptionCode : __SYSTEM.ExceptionCode;
+	rejected : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[rejected := FALSE;
+
+__TRY
+	_Manager.FilePath := ALT_FILE_PATH;
+__CATCH(exceptionCode)
+	rejected := isInvalidStateException(exceptionCode := exceptionCode);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := rejected AND_THEN _Manager.FilePath = INITIAL_FILE_PATH,
+	message := TOF_Core.WideStrings.Concat255(phase, " FileContentManager.FilePath must reject mutation")
+).IsTrue();
+
+rejected := FALSE;
+
+__TRY
+	_Manager.ModeFlags := ALT_MODE_FLAGS;
+__CATCH(exceptionCode)
+	rejected := isInvalidStateException(exceptionCode := exceptionCode);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := rejected AND_THEN _Manager.ModeFlags = INITIAL_MODE_FLAGS,
+	message := TOF_Core.WideStrings.Concat255(phase, " FileContentManager.ModeFlags must reject mutation")
+).IsTrue();
+
+rejected := FALSE;
+
+__TRY
+	_Manager.PathType := ALT_PATH_TYPE;
+__CATCH(exceptionCode)
+	rejected := isInvalidStateException(exceptionCode := exceptionCode);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := rejected AND_THEN _Manager.PathType = INITIAL_PATH_TYPE,
+	message := TOF_Core.WideStrings.Concat255(phase, " FileContentManager.PathType must reject mutation")
+).IsTrue();
+
+rejected := FALSE;
+
+__TRY
+	_Manager.AmsNetId := ALT_AMS_NET_ID;
+__CATCH(exceptionCode)
+	rejected := isInvalidStateException(exceptionCode := exceptionCode);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := rejected AND_THEN _Manager.AmsNetId = INITIAL_AMS_NET_ID,
+	message := TOF_Core.WideStrings.Concat255(phase, " FileContentManager.AmsNetId must reject mutation")
+).IsTrue();
+
+rejected := FALSE;
+
+__TRY
+	_Manager.Timeout := ALT_TIMEOUT;
+__CATCH(exceptionCode)
+	rejected := isInvalidStateException(exceptionCode := exceptionCode);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := rejected AND_THEN _Manager.Timeout = INITIAL_TIMEOUT,
+	message := TOF_Core.WideStrings.Concat255(phase, " FileContentManager.Timeout must reject mutation")
+).IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="checkDeleteFileConfiguration" Id="{b144a438-988f-4147-8003-83651fdf083c}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Checks non-READY setter rejection and Reset preservation for DeleteFile. *)
+METHOD PRIVATE checkDeleteFileConfiguration
+VAR
+	exceptionCode : __SYSTEM.ExceptionCode;
+	rejected : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_DeleteFile.FilePath := INITIAL_FILE_PATH;
+_DeleteFile.AmsNetId := INITIAL_AMS_NET_ID;
+_DeleteFile.PathType := INITIAL_PATH_TYPE;
+_DeleteFile.Timeout := INITIAL_TIMEOUT;
+
+IF NOT _DeleteFile.Start() THEN
+	RecordFailure(message := "DeleteFile must accept Start before configuration checks");
+	RETURN;
+END_IF
+
+rejected := FALSE;
+
+__TRY
+	_DeleteFile.FilePath := ALT_FILE_PATH;
+__CATCH(exceptionCode)
+	rejected := isInvalidStateException(exceptionCode := exceptionCode);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := rejected AND_THEN _DeleteFile.FilePath = INITIAL_FILE_PATH,
+	message := "RUNNING DeleteFile.FilePath must reject mutation"
+).IsTrue();
+
+rejected := FALSE;
+
+__TRY
+	_DeleteFile.AmsNetId := ALT_AMS_NET_ID;
+__CATCH(exceptionCode)
+	rejected := isInvalidStateException(exceptionCode := exceptionCode);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := rejected AND_THEN _DeleteFile.AmsNetId = INITIAL_AMS_NET_ID,
+	message := "RUNNING DeleteFile.AmsNetId must reject mutation"
+).IsTrue();
+
+rejected := FALSE;
+
+__TRY
+	_DeleteFile.PathType := ALT_PATH_TYPE;
+__CATCH(exceptionCode)
+	rejected := isInvalidStateException(exceptionCode := exceptionCode);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := rejected AND_THEN _DeleteFile.PathType = INITIAL_PATH_TYPE,
+	message := "RUNNING DeleteFile.PathType must reject mutation"
+).IsTrue();
+
+rejected := FALSE;
+
+__TRY
+	_DeleteFile.Timeout := ALT_TIMEOUT;
+__CATCH(exceptionCode)
+	rejected := isInvalidStateException(exceptionCode := exceptionCode);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := rejected AND_THEN _DeleteFile.Timeout = INITIAL_TIMEOUT,
+	message := "RUNNING DeleteFile.Timeout must reject mutation"
+).IsTrue();
+
+IF NOT _DeleteFile.Cancel() THEN
+	RecordFailure(message := "DeleteFile must accept pre-Execute Cancel");
+	RETURN;
+END_IF
+
+_DeleteFile.Execute();
+Assert.ThatBool(actual := _DeleteFile.State.Stopped, message := "Cancelled DeleteFile must reach STOPPED").IsTrue();
+
+IF NOT _DeleteFile.State.Stopped THEN
+	RETURN;
+END_IF
+
+rejected := FALSE;
+
+__TRY
+	_DeleteFile.FilePath := ALT_FILE_PATH;
+__CATCH(exceptionCode)
+	rejected := isInvalidStateException(exceptionCode := exceptionCode);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := rejected AND_THEN _DeleteFile.FilePath = INITIAL_FILE_PATH,
+	message := "STOPPED DeleteFile.FilePath must reject mutation"
+).IsTrue();
+
+Assert.ThatBool(actual := _DeleteFile.Reset(), message := "STOPPED DeleteFile must accept Reset").IsTrue();
+Assert.ThatBool(
+	actual := _DeleteFile.State.Ready
+		AND_THEN _DeleteFile.FilePath = INITIAL_FILE_PATH
+		AND_THEN _DeleteFile.AmsNetId = INITIAL_AMS_NET_ID
+		AND_THEN _DeleteFile.PathType = INITIAL_PATH_TYPE
+		AND_THEN _DeleteFile.Timeout = INITIAL_TIMEOUT,
+	message := "DeleteFile.Reset must preserve FilePath, AmsNetId, PathType and Timeout"
+).IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="checkLoadFileConfiguration" Id="{50d48ab0-c5f0-4487-be85-bef52c621794}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Checks non-READY setter rejection and Reset preservation for LoadFile. *)
+METHOD PRIVATE checkLoadFileConfiguration
+VAR
+	exceptionCode : __SYSTEM.ExceptionCode;
+	rejected : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_LoadFile.FilePath := INITIAL_FILE_PATH;
+_LoadFile.AmsNetId := INITIAL_AMS_NET_ID;
+_LoadFile.TargetBuffer := ADR(_LoadBuffer);
+_LoadFile.TargetBufferSize := INITIAL_BUFFER_SIZE;
+_LoadFile.Timeout := INITIAL_TIMEOUT;
+
+IF NOT _LoadFile.Start() THEN
+	RecordFailure(message := "LoadFile must accept Start before configuration checks");
+	RETURN;
+END_IF
+
+rejected := FALSE;
+
+__TRY
+	_LoadFile.FilePath := ALT_FILE_PATH;
+__CATCH(exceptionCode)
+	rejected := isInvalidStateException(exceptionCode := exceptionCode);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := rejected AND_THEN _LoadFile.FilePath = INITIAL_FILE_PATH,
+	message := "RUNNING LoadFile.FilePath must reject mutation"
+).IsTrue();
+
+rejected := FALSE;
+
+__TRY
+	_LoadFile.AmsNetId := ALT_AMS_NET_ID;
+__CATCH(exceptionCode)
+	rejected := isInvalidStateException(exceptionCode := exceptionCode);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := rejected AND_THEN _LoadFile.AmsNetId = INITIAL_AMS_NET_ID,
+	message := "RUNNING LoadFile.AmsNetId must reject mutation"
+).IsTrue();
+
+rejected := FALSE;
+
+__TRY
+	_LoadFile.TargetBuffer := ADR(_AltLoadBuffer);
+__CATCH(exceptionCode)
+	rejected := isInvalidStateException(exceptionCode := exceptionCode);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := rejected AND_THEN _LoadFile.TargetBuffer = ADR(_LoadBuffer),
+	message := "RUNNING LoadFile.TargetBuffer must reject mutation"
+).IsTrue();
+
+rejected := FALSE;
+
+__TRY
+	_LoadFile.TargetBufferSize := ALT_BUFFER_SIZE;
+__CATCH(exceptionCode)
+	rejected := isInvalidStateException(exceptionCode := exceptionCode);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := rejected AND_THEN _LoadFile.TargetBufferSize = INITIAL_BUFFER_SIZE,
+	message := "RUNNING LoadFile.TargetBufferSize must reject mutation"
+).IsTrue();
+
+rejected := FALSE;
+
+__TRY
+	_LoadFile.Timeout := ALT_TIMEOUT;
+__CATCH(exceptionCode)
+	rejected := isInvalidStateException(exceptionCode := exceptionCode);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := rejected AND_THEN _LoadFile.Timeout = INITIAL_TIMEOUT,
+	message := "RUNNING LoadFile.Timeout must reject mutation"
+).IsTrue();
+
+IF NOT _LoadFile.Cancel() THEN
+	RecordFailure(message := "LoadFile must accept pre-Execute Cancel");
+	RETURN;
+END_IF
+
+_LoadFile.Execute();
+Assert.ThatBool(actual := _LoadFile.State.Stopped, message := "Cancelled LoadFile must reach STOPPED").IsTrue();
+
+IF NOT _LoadFile.State.Stopped THEN
+	RETURN;
+END_IF
+
+rejected := FALSE;
+
+__TRY
+	_LoadFile.TargetBufferSize := ALT_BUFFER_SIZE;
+__CATCH(exceptionCode)
+	rejected := isInvalidStateException(exceptionCode := exceptionCode);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := rejected AND_THEN _LoadFile.TargetBufferSize = INITIAL_BUFFER_SIZE,
+	message := "STOPPED LoadFile.TargetBufferSize must reject mutation"
+).IsTrue();
+
+Assert.ThatBool(actual := _LoadFile.Reset(), message := "STOPPED LoadFile must accept Reset").IsTrue();
+Assert.ThatBool(
+	actual := _LoadFile.State.Ready
+		AND_THEN _LoadFile.FilePath = INITIAL_FILE_PATH
+		AND_THEN _LoadFile.AmsNetId = INITIAL_AMS_NET_ID
+		AND_THEN _LoadFile.TargetBuffer = ADR(_LoadBuffer)
+		AND_THEN _LoadFile.TargetBufferSize = INITIAL_BUFFER_SIZE
+		AND_THEN _LoadFile.Timeout = INITIAL_TIMEOUT,
+	message := "LoadFile.Reset must preserve FilePath, AmsNetId, TargetBuffer, TargetBufferSize and Timeout"
+).IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="checkRenameFileConfiguration" Id="{98cbb379-61cf-4f43-8245-8977de321788}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Checks non-READY setter rejection and Reset preservation for RenameFile. *)
+METHOD PRIVATE checkRenameFileConfiguration
+VAR
+	exceptionCode : __SYSTEM.ExceptionCode;
+	rejected : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_RenameFile.OldFilePath := INITIAL_FILE_PATH;
+_RenameFile.NewFilePath := INITIAL_NEW_PATH;
+_RenameFile.AmsNetId := INITIAL_AMS_NET_ID;
+_RenameFile.PathType := INITIAL_PATH_TYPE;
+_RenameFile.Timeout := INITIAL_TIMEOUT;
+
+IF NOT _RenameFile.Start() THEN
+	RecordFailure(message := "RenameFile must accept Start before configuration checks");
+	RETURN;
+END_IF
+
+rejected := FALSE;
+
+__TRY
+	_RenameFile.OldFilePath := ALT_FILE_PATH;
+__CATCH(exceptionCode)
+	rejected := isInvalidStateException(exceptionCode := exceptionCode);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := rejected AND_THEN _RenameFile.OldFilePath = INITIAL_FILE_PATH,
+	message := "RUNNING RenameFile.OldFilePath must reject mutation"
+).IsTrue();
+
+rejected := FALSE;
+
+__TRY
+	_RenameFile.NewFilePath := ALT_NEW_PATH;
+__CATCH(exceptionCode)
+	rejected := isInvalidStateException(exceptionCode := exceptionCode);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := rejected AND_THEN _RenameFile.NewFilePath = INITIAL_NEW_PATH,
+	message := "RUNNING RenameFile.NewFilePath must reject mutation"
+).IsTrue();
+
+rejected := FALSE;
+
+__TRY
+	_RenameFile.AmsNetId := ALT_AMS_NET_ID;
+__CATCH(exceptionCode)
+	rejected := isInvalidStateException(exceptionCode := exceptionCode);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := rejected AND_THEN _RenameFile.AmsNetId = INITIAL_AMS_NET_ID,
+	message := "RUNNING RenameFile.AmsNetId must reject mutation"
+).IsTrue();
+
+rejected := FALSE;
+
+__TRY
+	_RenameFile.PathType := ALT_PATH_TYPE;
+__CATCH(exceptionCode)
+	rejected := isInvalidStateException(exceptionCode := exceptionCode);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := rejected AND_THEN _RenameFile.PathType = INITIAL_PATH_TYPE,
+	message := "RUNNING RenameFile.PathType must reject mutation"
+).IsTrue();
+
+rejected := FALSE;
+
+__TRY
+	_RenameFile.Timeout := ALT_TIMEOUT;
+__CATCH(exceptionCode)
+	rejected := isInvalidStateException(exceptionCode := exceptionCode);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := rejected AND_THEN _RenameFile.Timeout = INITIAL_TIMEOUT,
+	message := "RUNNING RenameFile.Timeout must reject mutation"
+).IsTrue();
+
+IF NOT _RenameFile.Cancel() THEN
+	RecordFailure(message := "RenameFile must accept pre-Execute Cancel");
+	RETURN;
+END_IF
+
+_RenameFile.Execute();
+Assert.ThatBool(actual := _RenameFile.State.Stopped, message := "Cancelled RenameFile must reach STOPPED").IsTrue();
+
+IF NOT _RenameFile.State.Stopped THEN
+	RETURN;
+END_IF
+
+rejected := FALSE;
+
+__TRY
+	_RenameFile.NewFilePath := ALT_NEW_PATH;
+__CATCH(exceptionCode)
+	rejected := isInvalidStateException(exceptionCode := exceptionCode);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := rejected AND_THEN _RenameFile.NewFilePath = INITIAL_NEW_PATH,
+	message := "STOPPED RenameFile.NewFilePath must reject mutation"
+).IsTrue();
+
+Assert.ThatBool(actual := _RenameFile.Reset(), message := "STOPPED RenameFile must accept Reset").IsTrue();
+Assert.ThatBool(
+	actual := _RenameFile.State.Ready
+		AND_THEN _RenameFile.OldFilePath = INITIAL_FILE_PATH
+		AND_THEN _RenameFile.NewFilePath = INITIAL_NEW_PATH
+		AND_THEN _RenameFile.AmsNetId = INITIAL_AMS_NET_ID
+		AND_THEN _RenameFile.PathType = INITIAL_PATH_TYPE
+		AND_THEN _RenameFile.Timeout = INITIAL_TIMEOUT,
+	message := "RenameFile.Reset must preserve OldFilePath, NewFilePath, AmsNetId, PathType and Timeout"
+).IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="checkCreateDirectoryConfiguration" Id="{06b94d14-bdfc-4357-8db4-75ea28fb6eb2}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Checks non-READY setter rejection and Reset preservation for CreateDirectoryIfNotExists. *)
+METHOD PRIVATE checkCreateDirectoryConfiguration
+VAR
+	exceptionCode : __SYSTEM.ExceptionCode;
+	rejected : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_CreateDirectory.DirectoryPath := INITIAL_DIR_PATH;
+_CreateDirectory.AmsNetId := INITIAL_AMS_NET_ID;
+_CreateDirectory.PathType := INITIAL_PATH_TYPE;
+_CreateDirectory.Timeout := INITIAL_TIMEOUT;
+
+IF NOT _CreateDirectory.Start() THEN
+	RecordFailure(message := "CreateDirectoryIfNotExists must accept Start before configuration checks");
+	RETURN;
+END_IF
+
+rejected := FALSE;
+
+__TRY
+	_CreateDirectory.DirectoryPath := ALT_DIR_PATH;
+__CATCH(exceptionCode)
+	rejected := isInvalidStateException(exceptionCode := exceptionCode);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := rejected AND_THEN _CreateDirectory.DirectoryPath = INITIAL_DIR_PATH,
+	message := "RUNNING CreateDirectoryIfNotExists.DirectoryPath must reject mutation"
+).IsTrue();
+
+rejected := FALSE;
+
+__TRY
+	_CreateDirectory.AmsNetId := ALT_AMS_NET_ID;
+__CATCH(exceptionCode)
+	rejected := isInvalidStateException(exceptionCode := exceptionCode);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := rejected AND_THEN _CreateDirectory.AmsNetId = INITIAL_AMS_NET_ID,
+	message := "RUNNING CreateDirectoryIfNotExists.AmsNetId must reject mutation"
+).IsTrue();
+
+rejected := FALSE;
+
+__TRY
+	_CreateDirectory.PathType := ALT_PATH_TYPE;
+__CATCH(exceptionCode)
+	rejected := isInvalidStateException(exceptionCode := exceptionCode);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := rejected AND_THEN _CreateDirectory.PathType = INITIAL_PATH_TYPE,
+	message := "RUNNING CreateDirectoryIfNotExists.PathType must reject mutation"
+).IsTrue();
+
+rejected := FALSE;
+
+__TRY
+	_CreateDirectory.Timeout := ALT_TIMEOUT;
+__CATCH(exceptionCode)
+	rejected := isInvalidStateException(exceptionCode := exceptionCode);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := rejected AND_THEN _CreateDirectory.Timeout = INITIAL_TIMEOUT,
+	message := "RUNNING CreateDirectoryIfNotExists.Timeout must reject mutation"
+).IsTrue();
+
+IF NOT _CreateDirectory.Cancel() THEN
+	RecordFailure(message := "CreateDirectoryIfNotExists must accept pre-Execute Cancel");
+	RETURN;
+END_IF
+
+_CreateDirectory.Execute();
+Assert.ThatBool(
+	actual := _CreateDirectory.State.Stopped,
+	message := "Cancelled CreateDirectoryIfNotExists must reach STOPPED"
+).IsTrue();
+
+IF NOT _CreateDirectory.State.Stopped THEN
+	RETURN;
+END_IF
+
+rejected := FALSE;
+
+__TRY
+	_CreateDirectory.DirectoryPath := ALT_DIR_PATH;
+__CATCH(exceptionCode)
+	rejected := isInvalidStateException(exceptionCode := exceptionCode);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := rejected AND_THEN _CreateDirectory.DirectoryPath = INITIAL_DIR_PATH,
+	message := "STOPPED CreateDirectoryIfNotExists.DirectoryPath must reject mutation"
+).IsTrue();
+
+Assert.ThatBool(
+	actual := _CreateDirectory.Reset(),
+	message := "STOPPED CreateDirectoryIfNotExists must accept Reset"
+).IsTrue();
+Assert.ThatBool(
+	actual := _CreateDirectory.State.Ready
+		AND_THEN _CreateDirectory.DirectoryPath = INITIAL_DIR_PATH
+		AND_THEN _CreateDirectory.AmsNetId = INITIAL_AMS_NET_ID
+		AND_THEN _CreateDirectory.PathType = INITIAL_PATH_TYPE
+		AND_THEN _CreateDirectory.Timeout = INITIAL_TIMEOUT,
+	message := "CreateDirectoryIfNotExists.Reset must preserve DirectoryPath, AmsNetId, PathType and Timeout"
+).IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="isInvalidStateException" Id="{c69477f8-3c15-49fa-9e1b-e1fa4e383c4e}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Resolves the caught exception payload in this cycle and reports whether it implements IInvalidStateException. *)
+METHOD PRIVATE isInvalidStateException : BOOL
+VAR_INPUT
+	exceptionCode : __SYSTEM.ExceptionCode;
+END_VAR
+VAR
+	caught : TOF_Core.IException;
+	invalidState : TOF_Core.IInvalidStateException;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[caught := TOF_Core.ExceptionManager.GetLastException(
+	exceptionCode := exceptionCode,
+	catchPointNamespaceName := NamespaceName,
+	catchPointPOUName := __POUNAME(),
+	catchPointPosition := __POSITION()
+);
+isInvalidStateException := caught <> 0 AND_THEN __QUERYINTERFACE(caught, invalidState);]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="ClassName" Id="{9a57c1e6-67e4-4375-a733-0ca970df6111}">
+      <Declaration><![CDATA[// Borrows the concrete class name for the lifetime of this instance; callers must not modify it.
+{attribute 'monitoring' := 'call'}
+PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{91a6efe1-c43b-4888-b5f6-3adf595561dd}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[ClassName REF= _ClassName;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="NamespaceName" Id="{39fe7090-e42d-4ef8-82cc-bc3e9f77ee37}">
+      <Declaration><![CDATA[// Borrows the compiler-initialized namespace; callers must not modify the returned reference.
+{attribute 'monitoring' := 'call'}
+PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{5a3a3edd-9a2a-4d2f-a93a-59f44767a40c}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[NamespaceName REF= CurrentNamespace.Name;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="SelfSize" Id="{31ee3fcf-6c70-42df-be99-458741a28444}">
+      <Declaration><![CDATA[// Reports the complete concrete instance size, excluding separately allocated storage.
+{attribute 'monitoring' := 'call'}
+PROPERTY SelfSize : ULINT]]></Declaration>
+      <Get Name="Get" Id="{2547a46f-97a7-48f3-a3e7-b4e63d109ad4}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[SelfSize := XSIZEOF(THIS^);]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+  </POU>
+</TcPlcObject>

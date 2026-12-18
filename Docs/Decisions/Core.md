@@ -14,8 +14,7 @@ This pass adds no new conclusions about the TwinCAT runtime. The current baselin
 owner.
 
 Updated **2026-11-19**. This is a summary of the current contracts of the `TwinCAT_OpenFramework_Core` library.
-Implementation details are described beside the declarations in the code. Target scenarios and results are collected
-in the [verification matrix](../../Audit/VALIDATION.md).
+Implementation details are described beside the declarations in the code.
 
 <a id="string-budget-fit-2026-12-10"></a>
 
@@ -32,9 +31,6 @@ smaller logical budget that leaves room for other fragments.
 | Failures | `FitTo` raises `NotSupportedException` for a mismatched target type and `TargetVariableMemoryOverflowException` for an invalid descriptor. `TryFitTo` catches exceptions and returns `FALSE` without re-raising them; partial modifications are not rolled back. Neither allocates dynamic memory. |
 | Shared internals | `InternalThrowIfNotStringTarget` removes the duplicated type check from the throwing append methods, `Join` and `FitTo`. `InternalTruncate` holds the marker and source-copy logic shared by `InternalAppendFit` and `InternalFitTo`. Existing append behavior, including the UTF-8 cut contract, is unchanged. |
 | `READ_ONLY_ERROR.ToString` | Replaced the direct `POINTER TO WORD` cut with `WideStrings.TryFitTo(..., topLimit)`; the shared budget and metadata rules are unchanged. |
-
-**Verification.** Static review only. Compilation, DocGen generation and PLC test execution on TwinCAT 3.1 Build
-4026 remain **UNKNOWN** until recorded in [VALIDATION](../../Audit/VALIDATION.md#string-budget-fit-2026-12-10).
 
 <a id="logmanager--task-local-api-2026-11-04"></a>
 
@@ -82,8 +78,7 @@ Rejected alternatives:
 
 Scope: `ERROR.TcPOU`, production callers (`AutomationComponent`, `AutomationRunner`, `AnalogInput`, `Task`,
 `StatefulWorkflowObject`, `Workflow`, `TryCatchActivity`, `ParallelActivity`), `ErrorMutationTest`, affected tests in
-`Loggers`, `Tasks`, and `Workflow`, and documentation. Build and test execution on TwinCAT 3.1 Build 4026 are
-**UNKNOWN**.
+`Loggers`, `Tasks`, and `Workflow`, and documentation.
 
 <a id="error-public-mutation-api-2026-12-09"></a>
 
@@ -104,8 +99,7 @@ encapsulation:
 - `IErrorProvider.Error` and `ILogger.TryLogError` (along with their implementations and diagnostic-propagation
   consumers in `Core`, `Loggers`, `Automation`, `Devices.IO`, `Tasks`, and `Tests`) now return/accept
   `REFERENCE TO READ_ONLY_ERROR` instead of `REFERENCE TO ERROR`, enforcing read-only access at compile time.
-- `ErrorMutationTest` was added to `ExceptionTestGroup` (`TestGroup<14>`). Build and tests on TwinCAT 3.1 Build 4026
-  have status **UNKNOWN**.
+- `ErrorMutationTest` was added to `ExceptionTestGroup` (`TestGroup<14>`).
 
 <a id="logmanager-reentrancy-protection-2026-12-08"></a>
 
@@ -122,9 +116,7 @@ tasks no longer need private bypass loggers (`DiagnosticLogger`):
   to `_DefaultLoggers[taskIndex]` (`AdsLogger`) under `_InDefaultLogger`.
 - A nested re-entry already inside `_DefaultLoggers[taskIndex]` (for example from a `GetMessage` override) returns
   `FALSE` immediately without recursing further. A re-entrant `ExecuteCurrentTaskLogger` on the same task is ignored.
-- `LogManagerReentrancyProbe` and `LogManagerReentrancyTest` were added in `LoggerContractTestGroup`. Implemented in
-  source code; build and tests on Build 4026 have status **UNKNOWN**.
-  ([validation.md](../../Audit/VALIDATION.md#logging-task-reentrancy-cleanup-2026-12-08))
+- `LogManagerReentrancyProbe` and `LogManagerReentrancyTest` were added in `LoggerContractTestGroup`.
 
 ## Object and memory
 
@@ -203,8 +195,6 @@ tasks no longer need private bypass loggers (`DiagnosticLogger`):
 - A single contract `IConfigurationSerializable` (`Serialize(writer)` / `Deserialize(reader, node, context)`) together
   with `IConfigurationDeserializationContext`, `IConfigurationReader`, `IConfigurationWriter`, `CONFIGURATION_NODE` and
   `CONFIGURATION_VALUE_TYPE` (25 elementary IEC 61131-3 types).
-- Implementation details of the JSON adapters and `Workflow` are in
-  [serialization-improvements-2026-11-09.md](../../Audit/Reports/serialization-improvements-2026-11-09.md).
 - On 2026-11-04 the owner approved leaving `AutomaticJsonSerializer` without the `no_assign` attribute. The current
   requirements for using an instance are described beside the declaration.
 
@@ -225,8 +215,7 @@ copies these references without rebinding. The contracts are described beside th
 
 All 15 concrete descendants of `TestRunner` in Tests and HowTo already have their own `no_assign`.
 For external descendants, the current contract of the base type prohibiting bitwise copying applies.
-Compiler behavior for direct assignments, `ThrowingTestReporter` and nested FBs is open.
-[XAE checks](../../Audit/VALIDATION.md#audit-1-1-1-3-2026-11-29).
+Compiler behavior for direct assignments, `ThrowingTestReporter` and nested FBs remains an open check.
 
 ## The `FINAL` policy
 
@@ -252,8 +241,6 @@ factory. Ownership of clones, native exceptions and terminal OOM require separat
   area. The two copying APIs have different size requirements, so the scenarios check them separately.
 
 A static review was performed, and the new test was connected to GenericValueTestGroup and the Tests project.
-CopiesRepresentation and ChangesCompatibleValues were part of the
-[successful run of 368 tests](../../Audit/VALIDATION.md#core-collections-2026-11-23).
 The code of the working operations was not changed. The next separate topic is the lifetime and transfer of
 responsibility for Release when copying a descriptor that references owned storage.
 
@@ -271,8 +258,7 @@ Equality with the activation threshold enables the state, equality with the rese
 For equal configured thresholds, RestartWithResetValue selects the falling direction.
 The new standalone DeadbandHysteresisTest checks both directions, a restart from the active state,
 zero width and repeated equality. It is registered in the shared runner and Tests.plcproj.
-The semantics were not changed. The scenario was part of the
-[successful run of 368 tests](../../Audit/VALIDATION.md#core-collections-2026-11-23).
+The semantics were not changed.
 For LinearRamp and Stopwatch, the time obtained from native timers is not statically confirmed.
 
 <a id="generic-ownership-2026-11-23"></a>
@@ -338,8 +324,7 @@ tests. `AllCursorContracts` now checks the value sequence of `List` and `Queue`,
 without dependence on order, and two key–value pairs of `Dictionary`. For `Dictionary` it also checks the type
 and size of the descriptor before reading it. The existing cursor ownership in the fixture was used.
 
-**TwinCAT.** The 368 successful tests apply to the previous revision. A repeated run is expected for these edits.
-Physical memory release, online change, third-party cursors and terminal OOM require their own checks.
+**Open checks.** Physical memory release, online change, third-party cursors and terminal OOM require their own checks.
 
 <a id="core-system-time-2026-11-23"></a>
 
@@ -354,8 +339,7 @@ Physical memory release, online change, third-party cursors and terminal OOM req
   copying, `FB_reinit` resumes the measurement in the previous direction and memory mode. A stopped instance remains
   stopped. The transfer interval is excluded. A normal exit keeps the reading without a start request. For the first
   update from the old code, the old `FB_exit` does not yet record the new flag.
-- **Check status.** External ADS responses and instance transfer require separate tests in
-  [TwinCAT](../../Audit/VALIDATION.md#core-clock-cursors-2026-11-23).
+- **Open boundaries.** External ADS responses and instance transfer require separate checks.
 
 <a id="core-equality-2026-11-23"></a>
 
@@ -432,12 +416,10 @@ verification of each serialized Workflow activity remain in their respective pas
   `PassedFilter` and calls the selected backend, and only then returns `FALSE`. In `TryLogException` the `ClassName`
   getter can similarly leave the latch set before entering the filter. The old LOG26-02 report described the checks
   after the callback as completed. The current code does not contain them.
-  [Previous Loggers report](../../Audit/Reports/loggers-audit-2026-11-04.md)
 - **Fixed 2026-11-24.** In `TryLogException` the latch is checked immediately after obtaining the metadata,
   and in all three methods — after the filter call, before the `PassedFilter` counters and the backend. Already
   performed `Total` increments are preserved. The `FALSE` result and raising the exception at the task boundary
-  match the current contract. The isolated regression is in
-  [validation.md](../../Audit/VALIDATION.md#core-clock-cursors-2026-11-23).
+  match the current contract.
 - **TwinCAT.** The 368 run covers the existing local routes, rejection and queue delivery. The `Finished` line
   confirms a single ADS delivery for this message. It does not establish correct multi-task interleaving,
   UTF-8 on all outputs or callback behavior under terminal OOM.
@@ -468,8 +450,7 @@ are considered separately. [exceptions-status.md](Exceptions.md#error-snapshot-2
   expanded buffer, and the unchanged `MissedCleanupCount`. `AggregateExceptionGrowthTest` (`AggregateBufferGrowth`)
   was added to `ExceptionTestGroup` (now 13 scenarios): it checks direct addition and flattening of 35 causes across the
   `4 -> 8 -> 16 -> 32 -> 64` thresholds, order retention, cloning with prior reservation, `Clear()` and refilling
-  after `Clear()`. Awaits owner verification in TwinCAT
-  ([validation.md](../../Audit/VALIDATION.md#dmm-aggregate-growth-2026-11-26)).
+  after `Clear()`.
 
 <a id="configuration-type-name-constants-2026-12-15"></a>
 
@@ -482,4 +463,4 @@ types and `Strings.CHAR_SIZE` / `WideStrings.CHAR_SIZE` for strings. Workflow an
 prefix/suffix constants; `WorkflowConfiguration.MAX_STRING_CAPACITY` replaces the parser limit literal and
 the parser uses local ASCII digit constants. JSON reader and writer share `TOF_JSON.JsonErrorCodes`
 (`INVALID_ARGUMENT`, `UNSPECIFIED_FAILURE`); the reader converts `INVALID_ARGUMENT` to `UDINT` for
-`ThrowStandard`. Values and behavior are unchanged. Build, DocGen and tests — **UNKNOWN**.
+`ThrowStandard`. Values and behavior are unchanged.

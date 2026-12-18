@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="AutomationRunner" Id="{91ad6e09-e217-437d-b360-1103f460a0a5}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -205,17 +205,91 @@ IF cleanupFailed AND_THEN NOT wasInvalidOnEntry THEN
 END_IF]]></ST>
       </Implementation>
     </Method>
+    <Method Name="advanceSystemDataWait" Id="{472b86f0-27eb-411d-954e-a03eeaf3740d}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Advances the system-data wait state and logs a diagnostic once the wait delay elapses. *)
+METHOD PRIVATE advanceSystemDataWait
+VAR_OUTPUT
+	allocationFailed : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF TOF_Core.System.SystemDataValid THEN
+	_State := AUTOMATION_RUNNER_STATE.INITIALIZING;
+	RETURN;
+END_IF
+
+_SystemDataWaitTimer(IN := TRUE, PT := Parameters.SYSTEM_DATA_WAIT_DIAGNOSTIC_DELAY);
+_SystemDataWaitTime := TO_LTIME(_SystemDataWaitTimer.ET);
+
+IF _SystemDataWaitTimer.Q AND_THEN NOT _SystemDataWaitDiagnosticLogged THEN
+	_SystemDataWaitDiagnosticLogged := TRUE;
+	logSystemDataWaitDiagnostic();
+
+	IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
+		allocationFailed := TRUE;
+	END_IF
+END_IF]]></ST>
+      </Implementation>
+    </Method>
     <Method Name="executeCycle" Id="{83fd7c00-6c65-4c2e-8f4b-3da1a716099c}" FolderPath="Service methods\">
       <Declaration><![CDATA[// Advances task services and the roots. Sets allocationFailed to TRUE on a fatal allocation observation.
 METHOD PRIVATE executeCycle
+VAR_OUTPUT
+	allocationFailed : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[executeTaskServices(allocationFailed => allocationFailed);
+
+IF allocationFailed THEN
+	RETURN;
+END_IF
+
+IF _State = AUTOMATION_RUNNER_STATE.WAITING_FOR_SYSTEM_DATA THEN
+	advanceSystemDataWait(allocationFailed => allocationFailed);
+
+	IF allocationFailed THEN
+		RETURN;
+	END_IF
+END_IF
+
+CASE _State OF
+	AUTOMATION_RUNNER_STATE.INITIALIZING:
+		initializeComponents(allocationFailed => allocationFailed);
+
+	AUTOMATION_RUNNER_STATE.RUNNING:
+		executeRunningComponents(allocationFailed => allocationFailed);
+END_CASE]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="executeRunningComponents" Id="{d893d709-b1f2-4eed-890e-facd40e96ccb}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Executes all non-null root components in the RUNNING state. *)
+METHOD PRIVATE executeRunningComponents
 VAR_OUTPUT
 	allocationFailed : BOOL;
 END_VAR
 VAR
 	i : LINT;
 	component : IAutomationComponent;
-	initialized : BOOL;
-	errorMessage : TOF_Core.ERROR_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[FOR i := _FirstIndex TO _LastIndex DO
+	component := _Components[TO_UDINT(i - _FirstIndex)];
+
+	IF component <> 0 THEN
+		component.Execute();
+
+		IF i < _LastIndex AND_THEN TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
+			allocationFailed := TRUE;
+			RETURN;
+		END_IF
+	END_IF
+END_FOR]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="executeTaskServices" Id="{7164c6a7-799d-4ab0-9e6d-6ebd2ea5cc05}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Advances core task system and logging services, reporting fatal allocation failure. *)
+METHOD PRIVATE executeTaskServices
+VAR_OUTPUT
+	allocationFailed : BOOL;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[TOF_Core.System.Execute();
@@ -229,118 +303,95 @@ TOF_Core.LogManager.ExecuteCurrentTaskLogger();
 
 IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
 	allocationFailed := TRUE;
-	RETURN;
-END_IF
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="initializeComponents" Id="{fba1739c-58f9-4bf1-9dd2-a76893ee3427}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Validates root configuration once and advances component initialization until all roots are ready. *)
+METHOD PRIVATE initializeComponents
+VAR_OUTPUT
+	allocationFailed : BOOL;
+END_VAR
+VAR
+	i : LINT;
+	component : IAutomationComponent;
+	initialized : BOOL;
+	errorMessage : TOF_Core.ERROR_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF NOT _RootsValidated THEN
+	errorMessage := getRootConfigurationError();
 
-IF _State = AUTOMATION_RUNNER_STATE.WAITING_FOR_SYSTEM_DATA THEN
-	IF TOF_Core.System.SystemDataValid THEN
-		_State := AUTOMATION_RUNNER_STATE.INITIALIZING;
-	ELSE
-		_SystemDataWaitTimer(IN := TRUE, PT := Parameters.SYSTEM_DATA_WAIT_DIAGNOSTIC_DELAY);
-		_SystemDataWaitTime := TO_LTIME(_SystemDataWaitTimer.ET);
-
-		IF _SystemDataWaitTimer.Q AND_THEN NOT _SystemDataWaitDiagnosticLogged THEN
-			_SystemDataWaitDiagnosticLogged := TRUE;
-			logSystemDataWaitDiagnostic();
-
-			IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-				allocationFailed := TRUE;
-				RETURN;
-			END_IF
-		END_IF
+	IF errorMessage <> TOF_Core.WideStrings.EMPTY THEN
+		failInitialization(
+			failedComponent := 0,
+			message := errorMessage,
+			allocationFailed => allocationFailed
+		);
+		RETURN;
 	END_IF
+
+	_RootsValidated := TRUE;
 END_IF
 
-CASE _State OF
-	AUTOMATION_RUNNER_STATE.INITIALIZING:
-		IF NOT _RootsValidated THEN
-			errorMessage := getRootConfigurationError();
+initialized := TRUE;
 
-			IF errorMessage <> TOF_Core.WideStrings.EMPTY THEN
-				failInitialization(
-					failedComponent := 0,
-					message := errorMessage,
-					allocationFailed => allocationFailed
+FOR i := _FirstIndex TO _LastIndex DO
+	component := _Components[TO_UDINT(i - _FirstIndex)];
+
+	IF component = 0 THEN
+		errorMessage := TOF_Core.WideStrings.Concat255("controller[", TO_WSTRING(i), "] is null");
+		failInitialization(
+			failedComponent := 0,
+			message := errorMessage,
+			allocationFailed => allocationFailed
+		);
+		RETURN;
+	END_IF
+
+	component.Initialize();
+
+	IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
+		allocationFailed := TRUE;
+		RETURN;
+	END_IF
+
+	CASE component.OperationalState OF
+		OPERATIONAL_STATE.INVALID:
+			IF TOF_Core.WideStrings.IsNullOrWhiteSpace(stringToCheck := component.OperationalStateReason) THEN
+				errorMessage := TOF_Core.WideStrings.Concat255(
+					"controller[",
+					TO_WSTRING(i),
+					"] (",
+					component.Name,
+					") failed"
 				);
-				RETURN;
-			END_IF
-
-			_RootsValidated := TRUE;
-		END_IF
-
-		initialized := TRUE;
-		
-		FOR i := _FirstIndex TO _LastIndex DO
-			component := _Components[TO_UDINT(i - _FirstIndex)];
-
-			IF component = 0 THEN
-				errorMessage := TOF_Core.WideStrings.Concat255("controller[", TO_WSTRING(i), "] is null");
-				failInitialization(
-					failedComponent := 0,
-					message := errorMessage,
-					allocationFailed => allocationFailed
+			ELSE
+				errorMessage := TOF_Core.WideStrings.Concat255(
+					"controller[",
+					TO_WSTRING(i),
+					"] (",
+					component.Name,
+					") failed: ",
+					component.OperationalStateReason
 				);
-				RETURN;
 			END_IF
 
-			component.Initialize();
+			failInitialization(
+				failedComponent := component,
+				message := errorMessage,
+				allocationFailed => allocationFailed
+			);
+			RETURN;
 
-			IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-				allocationFailed := TRUE;
-				RETURN;
-			END_IF
+		OPERATIONAL_STATE.INITIALIZING:
+			initialized := FALSE;
+	END_CASE
+END_FOR
 
-			CASE component.OperationalState OF
-				OPERATIONAL_STATE.INVALID:
-					IF TOF_Core.WideStrings.IsNullOrWhiteSpace(stringToCheck := component.OperationalStateReason) THEN
-						errorMessage := TOF_Core.WideStrings.Concat255(
-							"controller[",
-							TO_WSTRING(i),
-							"] (",
-							component.Name,
-							") failed"
-						);
-					ELSE
-						errorMessage := TOF_Core.WideStrings.Concat255(
-							"controller[",
-							TO_WSTRING(i),
-							"] (",
-							component.Name,
-							") failed: ",
-							component.OperationalStateReason
-						);
-					END_IF
-
-					failInitialization(
-						failedComponent := component,
-						message := errorMessage,
-						allocationFailed => allocationFailed
-					);
-					RETURN;
-					
-				OPERATIONAL_STATE.INITIALIZING:
-					initialized := FALSE;						
-			END_CASE
-		END_FOR		
-		
-		IF initialized THEN
-			_State := AUTOMATION_RUNNER_STATE.RUNNING;
-		END_IF
-	
-	AUTOMATION_RUNNER_STATE.RUNNING:
-		FOR i := _FirstIndex TO _LastIndex DO
-			component := _Components[TO_UDINT(i - _FirstIndex)];
-
-			IF component <> 0 THEN
-				component.Execute();
-
-				IF i < _LastIndex AND_THEN TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-					allocationFailed := TRUE;
-					RETURN;
-				END_IF
-			END_IF
-		END_FOR		
-END_CASE]]></ST>
+IF initialized THEN
+	_State := AUTOMATION_RUNNER_STATE.RUNNING;
+END_IF]]></ST>
       </Implementation>
     </Method>
     <Method Name="failInitialization" Id="{afb0ac18-039c-49b0-a443-98f9b14d24c5}" FolderPath="Service methods\">

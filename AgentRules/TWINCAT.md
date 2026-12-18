@@ -4,86 +4,86 @@
 
 ### Exception Usage
 
-- Use return values or state for expected outcomes (allowable absence, pending work, Try failure); use exceptions to
-  interrupt and propagate failures outside those outcomes, regardless of frequency. Check invalid arguments, mandatory
-  preconditions, and terminal OOM — do not relax validations or bulk-replace agreed exceptions with error codes.
-  See [Rational Exception Handling](../Concepts/Exceptions/ExceptionsConcept.md#when-to-use-exceptions).
-- Justify new `Throw` or `TRY/CATCH` usage (propagation, handling, or no-throw guarantee). Never throw solely to catch
-  an expected outcome and convert it to a status code.
-- Every `CATCH` must recover, clean up, convert into a result/diagnostic, or rethrow with context. If execution
-  continues after catching, define the post-exception component state — catching alone does not restore invariants.
-- `__TRY ... __FINALLY ... __ENDTRY` without `__CATCH` fails to compile, and `__FINALLY` does not run if a secondary
-  exception occurs inside `__CATCH`.
+- Use return values or state for expected outcomes (allowable absence, pending work, Try failure) and exceptions for
+  failures outside them, regardless of frequency. Validate arguments, preconditions, and terminal OOM; do not relax
+  checks or bulk-replace agreed exceptions with error codes
+  ([Rational Exception Handling](../Concepts/Exceptions/ExceptionsConcept.md#when-to-use-exceptions)).
+- Justify new `Throw` or `TRY/CATCH` usage (propagation, handling, or no-throw guarantee); never throw an expected
+  outcome just to catch and convert it to a status code.
+- Every `CATCH` must recover, clean up, convert to a result/diagnostic, or rethrow with context, and define
+  post-exception state if execution continues (catching alone does not restore invariants).
+- `__TRY ... __FINALLY ... __ENDTRY` requires `__CATCH` to compile, and `__FINALLY` is skipped if `__CATCH` raises a
+  secondary exception.
 
 ### Try Methods and Terminal OOM
 
-- No exception may escape a Try method, including from nested calls or callbacks. Assess resource cleanup, ownership,
-  and post-failure state against this contract.
-- On terminal OOM, a Try method returns failure with the fatal allocation latch left set.
-- Call `DynamicMemoryManager.RaiseIfAllocationFailed` at every task boundary outside Try methods and recoverable
-  handlers (`AutomationRunner` does this for tasks it runs; other tasks must call it explicitly).
+- Try method: any method starting with `Try` (regardless of case or visibility). No exception may escape it, including
+  from nested calls or callbacks; verify cleanup, ownership, and post-failure state against this contract.
+- Terminal OOM: failed dynamic allocation after which normal execution cycles must not continue.
+  `DynamicMemoryManager.RaiseAllocationFailure` sets the application-wide fatal allocation latch before raising; only
+  application reinitialization clears it (never manual reset). On terminal OOM, a Try method returns failure with the
+  latch left set.
+- `DynamicMemoryManager.RaiseIfAllocationFailed` throws while the latch is set; call it at every task boundary outside
+  Try methods and recoverable handlers (`AutomationRunner` calls it for managed tasks; other tasks must call it
+  explicitly).
 
 ### Lifecycle Methods
 
 - `FB_init`, `FB_exit`, `FB_reinit`, and their helpers must complete without creating or raising exceptions and must
   not use throwing paths for routine failures.
 - TwinCAT calls base `FB_init` implicitly and forwards matching parameter names even when a derived FB extends the
-  parameter list; omitting explicit `SUPER^.FB_init` or duplicate base-parameter copying is expected.
+  parameter list; omit explicit `SUPER^.FB_init` and duplicate base-parameter copying.
 - In base `FB_init`, do not call overridable methods or properties that read uninitialized derived instance fields.
-  Initialized `VAR_STAT` fields (`_ClassName := __POUNAME()`) are already ready, so a side-effect-free `ClassName`
-  getter returning `_ClassName` is safe in `FB_init` without lazy flags.
-- In `FB_init`, parameter defaults compile on declarations but cannot be omitted at call sites. Do not declare
-  defaults; pass all extra arguments explicitly at every initialization site, including null references for optional
-  dependencies.
-- The runtime does not invoke `FB_init` or `FB_exit` automatically on `PROGRAM` start or unload; manage program
-  resources via a nested FB instance or explicit calls.
-- Online Change relocation runs `FB_exit(bInCopyCode := TRUE)` (old instance) -> `FB_init(..., bInCopyCode := TRUE)`
-  (new instance, before copy) -> bitwise field copy -> `FB_reinit()`. Design FBs assuming relocation unless
-  documented as non-relocatable:
-  - In `FB_exit`, guard heap buffers, dynamic children, and retained state behind `IF NOT bInCopyCode`; if a native
-    resource cannot survive bitwise copy (`FB_TcMessage`), release it and reset its tracking flag (`_Created := FALSE`)
-    so execution lazily recreates it.
-  - In `FB_init`, guard initial configuration, side effects, and internal self-address/sub-object bindings behind
-    `IF NOT bInCopyCode` (writes to ordinary fields are overwritten by copy anyway).
-  - Use `{attribute 'no_copy'}` on borrowed dependencies assigned solely from `FB_init` inputs (validators,
-    comparers, `parent`, fixed strategy references) that must reflect relocated targets; assign them unconditionally
-    in `FB_init`, and never apply `{attribute 'no_copy'}` to heap pointers or runtime-mutated fields.
-  - When an FB stores internal addresses (`ADR(_Static*)`, `REF=` to own/fallback fields, interfaces to embedded
-    sub-objects, or raw pointers to own nodes), implement `FB_reinit()` to rebind them after copy, and call
-    `SUPER^.FB_reinit()` in derived `FB_reinit()` overrides.
+  Initialized `VAR_STAT` fields (`_ClassName := __POUNAME()`) are ready, so a side-effect-free `ClassName` getter
+  returning `_ClassName` is safe without lazy flags.
+- `FB_init` parameter defaults compile on declarations but cannot be omitted at call sites: do not declare defaults;
+  pass all extra arguments explicitly, including null references for optional dependencies.
+- `PROGRAM` start/unload does not invoke `FB_init` or `FB_exit` automatically; manage program resources via a nested FB
+  instance or explicit calls.
+- Online Change relocation runs `FB_exit(bInCopyCode := TRUE)` (old) -> `FB_init(..., bInCopyCode := TRUE)` (new,
+  before copy) -> bitwise field copy -> `FB_reinit()`. Assume relocation unless documented as non-relocatable:
+  - `FB_exit`: guard heap buffers, dynamic children, and retained state with `IF NOT bInCopyCode`; release native
+    resources that cannot survive bitwise copy (`FB_TcMessage`) and reset their flag (`_Created := FALSE`) for lazy
+    recreation.
+  - `FB_init`: guard initial configuration, side effects, and internal self-address/sub-object bindings with
+    `IF NOT bInCopyCode`.
+  - Apply `{attribute 'no_copy'}` only to borrowed dependencies assigned unconditionally from `FB_init` inputs
+    (validators, comparers, `parent`, fixed strategies) so they track relocated targets; never apply it to heap pointers
+    or runtime-mutated fields.
+  - If an FB stores internal addresses (`ADR(_Static*)`, `REF=` to own/fallback fields, interfaces to embedded
+    sub-objects, or raw pointers to own nodes), rebind them in `FB_reinit()` and call `SUPER^.FB_reinit()` in derived
+    overrides.
 
 ### Memory and Ownership
 
-- TwinCAT skips `FB_exit` for intermediate stack FBs when an exception escapes their method (CODESYS CDS-94841). Use a
-  cleanup-dependent local FB only if the method catches all escaping exceptions; otherwise keep it in a persistent
-  FB/PROGRAM field or managed heap storage, restricting locals to passive types (`ERROR_MESSAGE`) or FBs with trivial
-  `FB_exit`.
+- TwinCAT skips `FB_exit` for intermediate stack FBs when an exception escapes their method (CODESYS CDS-94841). Keep a
+  cleanup-dependent local FB only when catching all escaping exceptions; otherwise store it in a persistent FB/`PROGRAM`
+  field or managed heap storage, restricting locals to passive types (`ERROR_MESSAGE`) or FBs with trivial `FB_exit`.
 - `__DELETE(ptr)` calls `FB_exit` only via a concrete `POINTER TO FB_Type`; deleting via `PVOID` or an interface frees
-  memory without `FB_exit`, risking resource/handle leaks.
-- Store `__NEW(DerivedFB)` in `POINTER TO DerivedFB` (assigning to `POINTER TO BaseFB` fails with C0032), and check for
-  null/OOM before dereferencing into an interface (`itf := derivedPtr^`) or base reference.
+  memory without `FB_exit`.
+- Store `__NEW(DerivedFB)` in `POINTER TO DerivedFB` (`POINTER TO BaseFB` fails with C0032), and check for null/OOM
+  before dereferencing into an interface (`itf := derivedPtr^`) or base reference.
 - If `FB_exit` violates its contract during `TryRelease`, the helper clears the passed pointer/interface and returns
-  `FALSE` without guaranteeing deallocation or clearing aliases; never use or re-delete that partially destroyed object
-  via other references.
-- Value assignment of FBs performs a bitwise copy without `FB_init` or `FB_exit`, aliasing pointers, references, and
-  interfaces. Avoid copying unless documented as supported, and document any non-copyable contract at the declaration
-  (it applies even without attributes).
-- Apply `{attribute 'no_assign'}` when copying breaks ownership, address bindings, or internal relationships (a
-  borrowed dependency alone is insufficient), assessing impact on descendants and callers while preserving valid APIs;
-  if a hard error blocks required usage, Build 4026 provides `{attribute 'no_assign_warning'}` (review resulting
-  warnings). Obtain owner approval before adding, removing, or switching `no_assign` / `no_assign_warning` on existing
-  types; never change them in bulk.
+  `FALSE` without guaranteeing deallocation or clearing aliases; never use or re-delete that object via other
+  references.
+- FB value assignment performs a bitwise copy without `FB_init` or `FB_exit`, aliasing pointers, references, and
+  interfaces. Avoid undocumented copying and document non-copyable contracts at the declaration (they apply even without
+  attributes).
+- Apply `{attribute 'no_assign'}` when copying breaks ownership, address bindings, or internal relationships (borrowed
+  dependencies alone do not require it); use `{attribute 'no_assign_warning'}` in Build 4026 only when a hard error
+  blocks valid usage (review resulting warnings). Obtain owner approval before adding, removing, or switching
+  `no_assign` / `no_assign_warning` on existing types; never change them in bulk.
 
 ### Exception Objects
 
-- In `Clone`, register dynamic exceptions via `DynamicMemoryManager.RegisterAutoDisposedObject` right after `__NEW` and
-  the null guard, before copying payload (plain `__NEW` does not transfer ownership).
-- Register outside lifecycle methods (no `FB_init` or deferred OOM registrars). `DynamicMemoryManager` owns registered
-  dynamic exceptions until task cleanup; static instances remain caller-owned.
-- When adding an exception type or payload, verify that `Clone` preserves the concrete type and all payload rather than
-  assuming an inherited `Clone` suffices.
-- Never retain exception references past task cleanup or pass them across tasks; copy error state into the Core `ERROR`
-  FB (`Data/Errors/ERROR`) for independent long-term diagnostics.
+- In `Clone`, call `DynamicMemoryManager.RegisterAutoDisposedObject` right after `__NEW` and the null guard, before
+  copying payload (plain `__NEW` does not transfer ownership). Register outside lifecycle methods (no `FB_init` or
+  deferred OOM registrars); `DynamicMemoryManager` owns registered dynamic exceptions until task cleanup, while static
+  instances remain caller-owned.
+- Verify that `Clone` preserves the concrete type and all payload on every new or extended exception type rather than
+  relying on an inherited `Clone`.
+- Never retain exception references past task cleanup or pass them across tasks; copy diagnostics into the Core `ERROR`
+  FB (`Data/Errors/ERROR`).
 
 ## TwinCAT
 
@@ -132,6 +132,10 @@
   assign the invalid value to a local of the underlying integer type and pass that local.
 - `TO_STRING` / `TO_WSTRING` return 80 characters for short results and 255 for longer ones, never more; they truncate
   only beyond 255, so `STRING(255)` / `WSTRING(255)` values convert without loss.
+- `STRING` and `WSTRING` variables (including `VAR_IN_OUT`, `VAR_IN_OUT CONSTANT`, and `REFERENCE TO STRING` /
+  `REFERENCE TO WSTRING` after `__ISVALIDREF`) support zero-based index access `str[i]` directly (`BYTE` for `STRING`,
+  `WORD` for `WSTRING`); do not declare intermediate `POINTER TO BYTE`/`WORD`/`STRING`/`WSTRING` locals via `ADR` just
+  for indexing.
 - Generic FBs (`VAR_GENERIC CONSTANT`):
   - Initialize every declaration in `VAR_GENERIC CONSTANT`, even when all instances pass explicit arguments. Build 4026
     can report zero `FB_init` inputs for a specialization relying on inherited custom inputs; for reusable tests varying
@@ -171,4 +175,4 @@ For a `PROGRAM`, use the service group.
   `PlaceholderResolution` without explicit instruction.
 - Actual library resolution differs from source files, and valid XML does not imply ST compilation.
 - For I/O models, derive data types, field widths, and mailbox/CoE support from the exact device revision and selected
-  PDOs — never from ADC resolution or EL/EP prefixes alone.
+  PDOs — never from ADC resolution or EL/EP prefixes alone (see [IOModels.md](../Guides/IOModels.md)).

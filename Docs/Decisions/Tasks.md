@@ -56,11 +56,6 @@ With owner approval (without backward compatibility), the two-view stop reason m
   - Adding a base retry counter for `OnStopping` exceptions: rejected because `TASK_STOPPING_RESULT.BUSY` already
     models explicit multi-scan cleanup and deterministic exceptions cannot be cured by blind cycle retries.
 
-Implemented in source code; build and tests on TwinCAT 3.1 Build 4026 have status **UNKNOWN**.
-[Inventory](../../Audit/Reports/task-stop-reason-error-inventory-2026-12-09.md) ·
-[Plan](../../Audit/PLAN.md#task-stop-reason-and-error-provider-2026-12-09) ·
-[Checks](../../Audit/VALIDATION.md#task-stop-reason-and-error-provider-2026-12-09)
-
 <a id="task-diagnostic-logger-removal-2026-12-08"></a>
 
 ## 2026-12-08. Removing Task.DiagnosticLogger, Task automatic logging, and SimpleTextFileLogger FileSystem coupling
@@ -82,9 +77,6 @@ With owner approval, the diagnostic-logger bypass and automatic task logging wer
   `FB_FileWrite`, `FB_FileClose` + `TEXT_FILE_LOGGER_DIRECTORY_STEP`) protected by `LogManager` re-entry handling.
 - **`Samples`**: removed the obsolete `Timer` topic suppression workaround from `LogFilter`.
 
-Implemented in source code; build and tests on TwinCAT 3.1 Build 4026 have status **UNKNOWN**.
-([validation.md](../../Audit/VALIDATION.md#logging-task-reentrancy-cleanup-2026-12-08))
-
 <a id="task-mapping-visibility-2026-12-08"></a>
 
 ## 2026-12-08. Narrowing Task state/stop-reason mapping helpers to PRIVATE
@@ -97,8 +89,6 @@ With owner approval, the two `PROTECTED` conversion helpers on `Task` were remov
   as `METHOD PRIVATE getProcessingStateByStopReason` (called only by `TaskQueue.OnRunning`).
 - Decisions on `Task.TryLogDiagnosticMessage` (currently called by three `FileSystem` directory tasks) and
   `Task.TryLogDiagnosticException` (currently unused) were deferred unchanged.
-Implemented in the source code. Build and tests on Build 4026 have status **UNKNOWN**.
-[Checks](../../Audit/VALIDATION.md#task-mapping-visibility-2026-12-08)
 
 <a id="task-onrunning-return-value-2026-12-08"></a>
 
@@ -113,8 +103,6 @@ and the `Workflow.Activity` hooks.
   typed step outcome directly, with `BUSY` (`0`) remaining the implicit default on early `RETURN`.
 - Updated `Task`, `TaskQueue`, `Timer`, all 16 `FileSystem` task classes (including `FileContentManager`'s
   `SUPER^.OnRunning` call), `CopyValueTask`, and 6 test tasks.
-Implemented in the source code. Build and tests on Build 4026 have status **UNKNOWN**.
-[Checks](../../Audit/VALIDATION.md#task-onrunning-return-value-2026-12-08)
 
 <a id="task-hook-simplification-2026-12-08"></a>
 
@@ -136,8 +124,6 @@ callers) and `OnCancelRequest` (duplicated `TaskQueue.OnStopping` forwarding) we
   internal backing fields.
 - Preserved `OnRunning`'s existing `VAR_OUTPUT` signature to avoid churning all descendants; `Timer` keeps
   `OnBeforeStart` to anchor positive intervals at `Start`.
-Implemented in the source code. Build and tests on Build 4026 have status **UNKNOWN**.
-[Checks](../../Audit/VALIDATION.md#task-hook-simplification-2026-12-08)
 
 <a id="task-queue-fixed-capacity-2026-12-03"></a>
 
@@ -152,7 +138,6 @@ the existing `List` failure through `StaticCollectionFullException`.
 The protected `EnqueueTask` keeps descendant control over admission, in particular binding of a file
 resource. `ClearWaitingTasks` keeps the current entry during `STOPPING`; the implementation of the method was verified
 and preserved. Static slots reuse `List` without a separate storage mechanism.
-The build and run on Build 4026 have status **UNKNOWN**. [Checks](../../Audit/VALIDATION.md#task-queue-fixed-capacity-2026-12-03)
 
 <a id="task-lifecycle-direction"></a>
 
@@ -166,16 +151,14 @@ universal ResourceTask is deferred until an independent consumer with the same f
 
 The owner also approved a typed OnStopping result with three states: stop in progress, completed, or completed with an
 error. The last result publishes FAILURE with its own diagnostics and retains the primary cause and its message. This
-contract allows a one-shot close attempt with an unknown physical outcome to be completed. Migration details are in
-the [plan](../../Audit/PLAN.md#task-lifecycle-simplification). The migration is implemented in the source code. The
-build and execution on Build 4026 have status **UNKNOWN**. [Consumer guide](../../Guides/TaskLifecycleMigration.md)
+contract allows a one-shot close attempt with an unknown physical outcome to be completed.
+[Consumer guide](../../Guides/TaskLifecycleMigration.md)
 
 ## 2026-12-03. Numeric encoding of Task sub-states
 
 The owner approved `PROCESSING = 0` and `STOPPING = 1` in chat, so that the two work phases have consecutive values
 starting from zero. The previous option kept `1` and `3` for ADS compatibility. The new encoding requires updating the
-numeric mappings of ADS clients together with the libraries. Implemented in the source code. The build, tests and ADS
-displays on the target have status **UNKNOWN**.
+numeric mappings of ADS clients together with the libraries.
 [Consumer guide](../../Guides/TaskLifecycleMigration.md#update-ads-and-online-change-clients)
 
 ## 2026-11-30. Propagating a child error during stop
@@ -189,8 +172,6 @@ The next child remains `READY`.
 one-shot submitted close completes. After a terminal exception of close, the physical result is unknown.
 If a child also failed, the summary text identifies both failures even when details are truncated.
 A regular `close.bError` is logged with `nErrId` under the current best-effort contract.
-Implemented in the source code. The build, tests and independent I/O observation — **UNKNOWN**.
-[Checks](../../Audit/VALIDATION.md#task-lifecycle-audit-fixes-2026-11-30)
 
 ## Plan step 3 — completion, restart and I/O
 
@@ -213,10 +194,10 @@ cover these paths.
   means only that the message was accepted. Processing happens once in the owner task; the backend is called outside
   the lock. No new guarantees are established for cross-task access to other loggers or for online change.
 
-Runtime draining, physical closing and multi-task operation are tracked in [validation.md](../../Audit/VALIDATION.md).
+Runtime draining, physical closing and multi-task operation remain separate target checks.
 
 Updated **2026-11-19**. This is a summary of the agreed contracts of the `Tasks`, `Timers`, `FileSystem` subsystems
-and their integration with `Loggers`. [Tasks and Timers checks](../../Audit/VALIDATION.md#task-lifecycle-simplification) · [FileSystem audit](../../Audit/Reports/filesystem-audit-2026-11-04.md) · [Loggers audit](../../Audit/Reports/loggers-audit-2026-11-04.md)
+and their integration with `Loggers`.
 
 ## Task diagnostics (no built-in logger)
 
@@ -297,4 +278,4 @@ The owner approved first measuring the available static memory budget on the tar
 configuration the limit of a full package is 50 102 bytes per instance. If the budget allows,
 the recommended full static package preserves the number of write operations. A smaller package requires
 a throughput estimate and a new decision on the size. The manager's child task queue
-has its own dynamic storage. [Scenarios and calculation](../../Audit/VALIDATION.md#audit-file-format-1-6-2026-11-29).
+has its own dynamic storage.

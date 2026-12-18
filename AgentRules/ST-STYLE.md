@@ -38,12 +38,11 @@
   without owner approval (remaining deviations are tracked in `BACKLOG.md`).
 - `UPPER_SNAKE_CASE`: type aliases, structs, unions, enum types/values, and data-record/descriptor FBs that neither
   directly nor indirectly inherit from `Object` (e.g. `ERROR`, `READ_ONLY_ERROR`, `GENERIC_VALUE`).
-- `UPPER_SNAKE_CASE` for constants declared in `VAR CONSTANT`, `VAR_OUTPUT CONSTANT`, `VAR_GLOBAL CONSTANT`, and
-  `VAR_GENERIC CONSTANT`, including local, private, and test constants; omit leading underscores. `VAR_INPUT CONSTANT`
-  and `VAR_IN_OUT CONSTANT` declare parameters and follow the parameter convention. Tool-generated `stLibVersion_*`
-  identifiers in `Global_Version` GVLs are exempt.
-- Keep constants in the narrowest owning scope; for serialized schema fields follow `DESIGN.md#architecture--design`
-  (shared fields in the common configuration type, element-specific fields in the declaring FB or nearest common base).
+- `UPPER_SNAKE_CASE` for constants in `VAR CONSTANT`, `VAR_OUTPUT CONSTANT`, `VAR_GLOBAL CONSTANT`, and
+  `VAR_GENERIC CONSTANT` (including local, private, and test constants; omit leading underscores; tool-generated
+  `stLibVersion_*` in `Global_Version` GVLs are exempt). `VAR_INPUT CONSTANT` and `VAR_IN_OUT CONSTANT` declare
+  parameters (`camelCase`). Keep constants in the narrowest owning scope (see
+  [DESIGN.md](DESIGN.md#architecture--design) for schema fields).
 - `PascalCase`: all other FBs/classes without type prefixes (`List`, `AutomationRunner`); interfaces with a leading `I`
   named for a client-facing role noun or `-able` capability without implementation details (`IAutomationComponent`);
   public, protected, and internal methods and properties.
@@ -54,23 +53,20 @@
   only for simple integer loop counters. Preserve TwinCAT lifecycle parameter names (`bInitRetains`, `bInCopyCode` in
   `FB_init` and `FB_exit`).
 - Name executable members (methods, actions, functions, including private/test helpers `test*`, `check*`, `assert*`)
-  with a verb or verb phrase, never a bare noun (`GetConfigurationValueType`, not `ConfigurationValueType`). Describe
-  the contracted action and side effects rather than internal mechanisms unless contracted. Use one verb family per
-  meaning:
-  - `Get`: returns an existing value or deterministic mapping; invalid input may raise.
-  - `Find`: searches; absence is an expected outcome reported via the return value.
-  - `Try<Verb>`: obeys the Try contract (never raises).
-  - `Create` allocates/constructs; `Parse`/`Format` convert between text and values; `Read`/`Write` consume or produce
-    stream/document/cursor data; `Validate`/`Check` verify; `Request<Action>` asks for a refusable lifecycle transition.
-  - Side-effect-free `BOOL` predicates start with `Is`, `Has`, `Can`, `Are`, `Should`, or use third-person verbs
-    (`Contains`, `Equals`).
-  - Framework hooks and event handlers use `On<Event>`, including `OnBefore<Phase>` and `OnAfter<Phase>` (never bare
-    `Before*`/`After*`); members that initiate an action never start with `On`.
-  - Conversions: `To<Target>` when the owner or single argument defines the source (`ToString`, `ToError`);
-    `As<Target>` to read the stored value as another type (`AsBool`); `Convert<Source>To<Target>` when the source must
-    be named (never bare `<Source>To<Target>`).
-  - `From<Source>` is restricted to factory/value-helper programs whose type name supplies the noun
-    (`GenericValueFactory.FromIntValue`), and fluent `That*` / `ToBe` chains to the Testing assertion API.
+  with a verb or verb phrase describing contracted behavior rather than internal mechanics (`GetConfigurationValueType`,
+  never a bare noun):
+  - `Get` returns an existing value or deterministic mapping (invalid/missing input may raise); `Find` searches (absence
+    is an expected return outcome); `Try<Verb>` obeys the Try contract (never raises).
+  - `Create` constructs/allocates; `Parse`/`Format` convert text <-> values; `Read`/`Write` handle stream/document/cursor
+    I/O; `Validate`/`Check` verify; `Request<Action>` asks for a refusable lifecycle transition.
+  - Side-effect-free `BOOL` predicates use `Is`, `Has`, `Can`, `Are`, `Should`, or third-person verbs (`Contains`,
+    `Equals`).
+  - Hooks and event handlers use `On<Event>`, `OnBefore<Phase>`, `OnAfter<Phase>` (never bare `Before*`/`After*`, and
+    never `On*` on action initiators).
+  - Conversions: `To<Target>` when the owner or single argument defines the source (`ToString`, `ToError`); `As<Target>`
+    to reinterpret a stored value (`AsBool`); `Convert<Source>To<Target>` when naming the source (never bare
+    `<Source>To<Target>`); `From<Source>` only on factory/helper programs whose name supplies the noun
+    (`GenericValueFactory.FromIntValue`). Fluent `That*` / `ToBe` chains belong only to Testing assertions.
   - Follow helper prefixes (`Internal`, `safeCall`) directly with a verb (`InternalAppend`).
 - Name properties, `VAR_OUTPUT` values, and state variables with a noun, adjective, or state predicate (`State`,
   `Busy`, `HasError`), not an action; boolean options and policy instances are allowed (`UsePersistentMemory`,
@@ -83,7 +79,6 @@
 - `INamed.Name` display names use `WSTRING` (80 chars) across the API, including constructor name inputs, backing
   storage, and per-test reporter name parameters (longer inputs truncate per IEC rules). Composed paths and diagnostic
   messages keep their separately documented capacities.
-- Use the project terms in names, comments and DocGen of ADS and workflow code: `workflow variable` for a named local
-  variable of a workflow (not `operand`), `expected type` for the element type, byte size and array length that an ADS request
-  must match (not `shape`), `symbol info` for the index group and offset read from a symbol (not `lookup`), and `request`
-  for one ADS command (not `transfer`). `Get` returns the value and raises when the variable is missing or unsupported.
+- In ADS and workflow names, comments, and DocGen, use `workflow variable` (not `operand`) for a named workflow
+  variable, `expected type` (not `shape`) for the type class and byte size an ADS request must match, `symbol info` (not
+  `lookup`) for a symbol's index group and offset, and `request` (not `transfer`) for one ADS command.

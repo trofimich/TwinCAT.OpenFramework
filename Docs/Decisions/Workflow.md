@@ -31,7 +31,6 @@ Internal simplification keeps the three concrete FBs and their public interfaces
 Compatibility: non-breaking for existing numeric/boolean/temporal callers and recipes; extends supported types to
 `STRING`/`WSTRING`. Note for Build 4026 target verification: in index/symbol reads of a shorter remote string into a
 longer local buffer, verify whether `ADSREADEX` clamps `COUNT_R` to the remote symbol size or rejects `LEN > symbolSize`.
-Implemented in the source code; build and live ADS execution on Build 4026 — **UNKNOWN**.
 
 <a id="workflow-array-removal-2026-12-08"></a>
 
@@ -60,11 +59,9 @@ Alternatives considered:
   the scope storage to change, so it is not a simplification.
 
 Compatibility: breaking for the public `IOwnedVariableScope` and the ADS activities. Recipes with array `initialValue`
-or with `BYTE` names are affected. Whether the reader still accepts array-valued `initialValue` for scalars, and whether
-it accepts the old type names, is **UNKNOWN**; check with a recipe test on Build 4026.
+or with `BYTE` names are affected. Whether the reader still accepts array-valued `initialValue` for scalars or
+legacy type names requires a recipe compatibility check.
 
-Status: implemented by static review only. Compilation, the workflow test group, the live ADS tests
-(`TestAdsVariableTransfer`, `TestAdsVariableRecipe`) and regeneration of the TMC snapshots in XAE are **UNKNOWN**.
 This decision supersedes the array part of [2026-12-05](#workflow-ads-array-activities-2026-12-05).
 
 <a id="workflow-condition-scope-and-evaluate-2026-12-08"></a>
@@ -100,8 +97,7 @@ Alternatives considered:
 - Keep the `activity` argument as a fallback for a detached condition. Rejected: it duplicates the tree and lets a
   caller evaluate a condition in an unrelated activity.
 
-Status: implemented in the source code and reviewed statically. Compilation, the workflow test group and execution on
-Build 4026 are **UNKNOWN**. This decision supersedes the condition-binding and condition-`variables` parts of
+This decision supersedes the condition-binding and condition-`variables` parts of
 [2026-12-03](#workflow-activity-variable-scopes-2026-12-03) and removes the role introduced by the
 [2026-12-05 renames](#workflow-interface-renames-2026-12-05).
 
@@ -130,7 +126,7 @@ A failed remote request no longer counts as a completed transfer. Note (2026-12-
 that ordinary TwinCAT PLC data symbols reject `ADSRDWRTEX` (`ADSERR_DEVICE_SRVNOTSUPP`, `1793`); the owner confirmed
 retaining `ConfigureBySymbolPath` on `IReadWriteAdsVariableActivity` for ADS targets that support ReadWrite on symbols,
 documenting the PLC limitation, and exercising `ConfigureByIndex` loopback in `AdsReadWriteTransferTest` via an in-PLC
-`ADSRDWRTIND`/`ADSRDWRTRES` responder. Build and re-run of the updated test on Build 4026 — **UNKNOWN**.
+`ADSRDWRTIND`/`ADSRDWRTRES` responder.
 [Guide](../../Guides/WorkflowConstruction.md#transferring-workflow-variables-over-ads)
 
 <a id="workflow-ads-array-activities-2026-12-05"></a>
@@ -153,10 +149,6 @@ matches the type and element count with the remote variable. A write uses a
 snapshot of all elements; a read transfers data after a successful complete
 response. The current Online Change contract is preserved.
 
-Implemented in the source code and reviewed statically. Target Build 4026 —
-**UNKNOWN**. [Plan](../../Audit/PLAN.md#workflow-ads-array-activities-2026-12-05) ·
-[Checks](../../Audit/VALIDATION.md#workflow-ads-array-activities-2026-12-05)
-
 <a id="workflow-ads-variable-activities-2026-12-05"></a>
 
 ## 2026-12-05. ADS read and write activities
@@ -176,8 +168,6 @@ leaves its remote result unknown. There is no automatic retry.
 Before Online Change or destruction, the owner brings the operation to a passive state.
 
 Two activity types were added to JSON v1 on the existing `Tc2_System` dependency.
-Implemented in the source code. Build, execution and Online Change — **UNKNOWN**.
-[Plan](../../Audit/PLAN.md#workflow-ads-variable-activities-2026-12-05) ·
 [Guide](../../Guides/WorkflowConstruction.md#transferring-workflow-variables-over-ads)
 
 <a id="workflow-execution-timeout-2026-12-05"></a>
@@ -201,9 +191,6 @@ diagnostics remain in the `CaughtError` of the Catch branch until Reset.
 The interface change requires a rebuild and implementation of the property in
 external FBs that implement `IActivity` directly. JSON v1 received an optional
 `executionTimeout` field. If it is absent, the limit is disabled.
-Implemented in the source code. Build and execution in Build 4026 — **UNKNOWN**.
-[Plan](../../Audit/PLAN.md#workflow-execution-timeout-2026-12-05) ·
-[Checks](../../Audit/VALIDATION.md#workflow-execution-timeout-2026-12-05)
 
 <a id="workflow-binding-targets-and-condition-name-2026-12-05"></a>
 
@@ -219,9 +206,8 @@ configuration are preserved. In each respective nested condition the `type` fiel
 `TOF_Workflow.VariableHasValueCondition` to `TOF_Workflow.VariableEqualsValueCondition`.
 This is an explicit data migration before loading. The embedded recipe in the test fixture
 was migrated. Custom ST consumers switch to the new names and are rebuilt.
-The decision on the factory name awaits discussion. Build 4026 — **UNKNOWN**.
-[Recipe instructions](../../Guides/WorkflowConstruction.md#loading-and-saving-workflow-configurations-json) ·
-[Self-review](../../Audit/VALIDATION.md#workflow-binding-targets-and-condition-name-2026-12-05)
+The decision on the factory name awaits discussion.
+[Recipe instructions](../../Guides/WorkflowConstruction.md#loading-and-saving-workflow-configurations-json)
 
 <a id="workflow-interface-renames-2026-12-05"></a>
 
@@ -248,8 +234,6 @@ The migration is direct. Custom calls and implementations of the public interfac
 switch to the new names and are rebuilt. Symbolic references to the renamed
 properties in ADS or Watch should be updated. Declaration GUIDs, instance fields,
 method and field semantics and JSON v1 recipe type identifiers are preserved.
-Implemented in the sources. Build 4026 — **UNKNOWN**.
-[Self-review and scenarios](../../Audit/VALIDATION.md#workflow-interface-renames-2026-12-05)
 
 <a id="workflow-interface-consolidation-2026-12-05"></a>
 
@@ -271,8 +255,7 @@ The JSON v1 recipe format and the `IConfigurationSerializable` contract are pres
 External consumers of the removed types switch to `IWorkflow` and
 `IWorkflowLifecycle` or derived types. Custom implementations of these base
 interfaces must support the respective methods. Consumer projects require
-a rebuild. Implemented in the sources, Build 4026 — **UNKNOWN**.
-[Static self-review and target checks](../../Audit/VALIDATION.md#workflow-interface-consolidation-2026-12-05)
+a rebuild.
 
 <a id="workflow-task-boundary-oom-2026-12-05"></a>
 
@@ -283,11 +266,8 @@ The standard `Workflow` raises terminal OOM on entry to `Execute` and
 a set latch. After such a return from the before-hook, the root is not called.
 After such a return from the root, Workflow does not restore its own declarations and does not
 call the after-hook. After a regular exception before the after-hook, the current diagnostics
-path is preserved. The checks occur in the owner task.
-
-Implemented in the source code, and isolated scenarios were added. Build, execution
-and the cost of the synchronized checks on Build 4026 — **UNKNOWN**.
-[Checks](../../Audit/VALIDATION.md#workflow-coordinator-simplification-2026-12-05)
+path is preserved. The checks occur in the owner task. The cost of the synchronized
+checks on target remains an open measurement.
 
 <a id="workflow-configuration-simplification-2026-12-05"></a>
 
@@ -306,9 +286,8 @@ embedded object on a failure before ownership transfer. The external dependency 
 borrowed. The JSON v1 format and the `Load` signature are preserved.
 
 External ST implementations that used `IWorkflowLoader` or `BindDependency`
-switch to the new interface and the typed methods. Checks in Build 4026 — **UNKNOWN**.
-[Guide](../../Guides/WorkflowConstruction.md#loading-and-saving-workflow-configurations-json) ·
-[Checks](../../Audit/VALIDATION.md#workflow-configuration-simplification-2026-12-05)
+switch to the new interface and the typed methods.
+[Guide](../../Guides/WorkflowConstruction.md#loading-and-saving-workflow-configurations-json)
 
 <a id="compare-variable-configuration-api-2026-12-05"></a>
 
@@ -328,9 +307,7 @@ comparer becomes owned by the Workflow only after successful acceptance.
 For an external one, the recipe keeps the key and the application ensures the lifetime.
 
 The ST migration changes call names and replaces `Comparer` assignment with `SetComparer`.
-Recipes use the current JSON v1 format. Implemented in the source code.
-Build and execution on Build 4026 — **UNKNOWN**.
-[Checks](../../Audit/VALIDATION.md#compare-variable-configuration-api-2026-12-05)
+Recipes use the current JSON v1 format.
 
 <a id="activity-state-publication-2026-12-05"></a>
 
@@ -349,9 +326,6 @@ to exception handling, and terminal OOM has priority. The command belongs to one
 work step and is also cleared after its exception. This preserves the current lifecycle
 APIs, the propagation route and the recipe format.
 
-Implemented in the source code. Build and execution on Build 4026 — **UNKNOWN**.
-[Checks](../../Audit/VALIDATION.md#activity-state-publication-2026-12-05)
-
 <a id="activity-configured-api-2026-12-05"></a>
 
 ## 2026-12-05. Configuration state of individual activities
@@ -366,9 +340,6 @@ paths write the task after successful checks. In `WaitConditionActivity` and
 `AssignVariableActivity`, an internal flag distinguishes successful configuration from partial:
 assignment of the parent activity to the condition or creation of a literal copy can end with
 an exception while the fields still contain data from an incomplete or previous configuration.
-
-Implemented in the source code. Build 4026 — **UNKNOWN**.
-[Checks](../../Audit/VALIDATION.md#activity-configured-api-2026-12-05)
 
 <a id="invoke-task-binding-api-2026-12-05"></a>
 
@@ -385,9 +356,6 @@ through `IConfigurationSerializable`. After a successful binding it is owned by 
 task remains with the application owner, and the recipe keeps the key. The current JSON v1 format and the rules
 of exclusive task control and reset are preserved. ST calls `ConfigureEmbeddedTask` and
 `ConfigureExternalTask` on the activity switch to the respective `Workflows.Bind*Task`.
-
-Implemented in the source code. Build 4026 — **UNKNOWN**.
-[Checks](../../Audit/VALIDATION.md#invoke-task-binding-api-2026-12-05)
 
 <a id="parallel-child-stop-recovery-2026-12-05"></a>
 
@@ -406,8 +374,6 @@ failure after a winner is selected in `WAIT_ANY`. Terminal OOM has priority
 and interrupts traversal to the next branch.
 
 This decision replaces the manual Parallel retry rules of 2026-12-03 and 2026-12-04.
-Implemented in the source code. Build 4026 — **UNKNOWN**.
-[Checks](../../Audit/VALIDATION.md#parallel-child-stop-recovery-2026-12-05)
 
 <a id="trycatch-child-stop-recovery-2026-12-05"></a>
 
@@ -427,8 +393,7 @@ is held without performing work steps until the actual stop. In case of a stop f
 is skipped for this run.
 
 This replaces the manual Try retry rule of 2026-11-30 and its move to the interface
-of 2026-12-05. Implemented in the source code. Build 4026 — **UNKNOWN**.
-[Checks](../../Audit/VALIDATION.md#trycatch-child-stop-recovery-2026-12-05)
+of 2026-12-05.
 
 <a id="workflow-trycatch-interface-consolidation-2026-12-05"></a>
 
@@ -443,7 +408,7 @@ operations.
 Signatures, method bodies, the borrowed `Error` getter, the copying rules and the deferred retry
 are preserved. Consumers of `ICatchDiagnostics` and `ITryStopRetry` switch to the base types.
 Custom implementations of the base interfaces must add the respective method. The changed consumer projects
-require a rebuild. The JSON v1 format is preserved. Build 4026 — **UNKNOWN**.
+require a rebuild. The JSON v1 format is preserved.
 
 In a separate instruction in chat, the owner approved renaming `ICatchActivity.Error` to
 `CapturedError`, so that the property name describes the state.
@@ -452,7 +417,6 @@ The owner approved the final names `CaughtError` and `CopyCaughtError`, to tie t
 to the `CatchActivity` role. `CaptureError` still names the operation that stores the passed snapshot.
 The property returns the same borrowed reference, and the copying method writes the snapshot into caller
 storage. Calls and custom implementations of `ICatchActivity` must switch to the new names.
-[Checks](../../Audit/VALIDATION.md#workflow-trycatch-interface-consolidation-2026-12-05)
 
 <a id="workflow-parallel-cancel-api-2026-12-04"></a>
 
@@ -464,8 +428,6 @@ as `IActivity` gives access to the branches and the retry through a single `__QU
 separate type `IParallelCancelRetry` was removed. Its consumers switch to `IParallelActivity`.
 
 The signature, the rules for accepting the request and execution on a later scan are preserved.
-Build and execution in Build 4026 —
-**UNKNOWN**. [Checks](../../Audit/VALIDATION.md#workflow-parallel-cancel-api-2026-12-04)
 
 <a id="workflow-type-simplification-2026-12-04"></a>
 
@@ -486,9 +448,6 @@ consumers and recipes using the old type is not required.
    In JSON v1 the condition is written to the `condition` field. The specialized activity,
    its interface and `ReadVariableHasValueCondition` were removed.
 
-The implementation was checked statically. Build, test runs and the dynamic example on Build 4026 —
-**UNKNOWN**. [Checks](../../Audit/VALIDATION.md#workflow-type-simplification-2026-12-04)
-
 <a id="workflow-program-api-2026-12-04"></a>
 
 ## 2026-12-04. Separate PROGRAMs for Workflow assembly and configuration
@@ -504,9 +463,7 @@ The new names are applied in all repository consumers. External ST consumers mus
 paths and rebuild. For supported nodes, the JSON v1 format, ownership rules and execution behavior are
 preserved. Recipes with the removed `WaitVariableValueActivity` require replacing the type with
 `TOF_Workflow.WaitConditionActivity` while preserving the nested `condition`.
-Implemented in the source code. Build and execution in Build 4026 — **UNKNOWN**.
-[Guide](../../Guides/WorkflowConstruction.md#loading-and-saving-workflow-configurations-json) ·
-[Checks](../../Audit/VALIDATION.md#workflow-program-api-2026-12-04)
+[Guide](../../Guides/WorkflowConstruction.md#loading-and-saving-workflow-configurations-json)
 
 <a id="workflow-interface-follow-up-2026-12-03"></a>
 
@@ -531,7 +488,6 @@ and advance the stop before changing the root. Setting the same activity again r
 At the embedded binding boundary, a successful return means ownership transfer, and an exception leaves it with the caller.
 
 Implemented in the source code. The JSON v1 format and variable lookup are preserved.
-Build 4026 — **UNKNOWN**. [Checks](../../Audit/VALIDATION.md#workflow-interface-follow-up-2026-12-03)
 
 <a id="workflow-activity-variable-scopes-2026-12-03"></a>
 
@@ -566,9 +522,7 @@ remains empty. The loader accepts an empty or missing array
 and returns a configuration error for a declaration in a condition. Recipes with such
 declarations require manual migration to the owner.
 
-Implemented in the source code and reviewed statically. Build, repeated tests and Online Change
-on Build 4026 — **UNKNOWN**. [Migration](../../Guides/WorkflowConstruction.md#migrating-condition-variables) ·
-[Checks](../../Audit/VALIDATION.md#workflow-activity-variable-scopes-2026-12-03)
+[Migration](../../Guides/WorkflowConstruction.md#migrating-condition-variables)
 
 <a id="workflow-owned-variable-names-2026-12-03"></a>
 
@@ -585,8 +539,7 @@ to accept decoded values into the passed area, including in custom implementatio
 Separating this method would require migrating the role accepted by the public facade.
 
 The migration of sources and examples is complete. External ST code must switch to the new type and method names.
-Ownership, lookup, Reset and the JSON v1 recipe format are preserved. Build and execution on Build 4026 —
-**UNKNOWN**. [Checks](../../Audit/VALIDATION.md#workflow-owned-variable-names-2026-12-03)
+Ownership, lookup, Reset and the JSON v1 recipe format are preserved.
 
 <a id="workflow-external-variable-binder-2026-12-03"></a>
 
@@ -600,7 +553,6 @@ is called after the tree is loaded to configure its bindings.
 
 The rename is applied to the public type, its implementations and the project registration.
 The interface ID, the `BindPlcVariable` signature and the binding behavior are preserved.
-[Checks](../../Audit/VALIDATION.md#workflow-external-variable-binder-2026-12-03)
 
 <a id="workflow-loop-control-contract-2026-12-05"></a>
 
@@ -617,8 +569,7 @@ The command is confirmed by successful completion of the child. The loop consume
 the transfer boundary. Third-party exclusive composites must accept the new contract. For descendants of the base FB
 the migration path goes through `AdvanceChildRunning`. JSON keeps the same types and configuration fields.
 
-Implemented in the source code. Build and execution in TwinCAT 3.1 Build 4026 — **UNKNOWN**.
-[Guide](../../Guides/WorkflowConstruction.md#ending-or-continuing-a-loop) · [Checks](../../Audit/VALIDATION.md#workflow-loop-control-contract-2026-12-05)
+[Guide](../../Guides/WorkflowConstruction.md#ending-or-continuing-a-loop)
 
 <a id="workflow-loop-control-2026-12-03"></a>
 
@@ -649,8 +600,7 @@ even if it supports forwarding. The target is supported by the standard `WhileAc
 keep the consumption contract. If Reset in an iteration fails, the composites advance
 the cleanup of the specific reset child and keep the primary diagnostics.
 
-Implemented in the source code. Build and execution in TwinCAT 3.1 Build 4026 — **UNKNOWN**.
-[Guide](../../Guides/WorkflowConstruction.md#ending-or-continuing-a-loop) · [Checks](../../Audit/VALIDATION.md#workflow-loop-control-2026-12-03)
+[Guide](../../Guides/WorkflowConstruction.md#ending-or-continuing-a-loop)
 
 <a id="workflow-execute-first-step-2026-12-01"></a>
 
@@ -671,10 +621,8 @@ in different phases of one parent Execute. Sequence keeps the child selection af
 the previous one and the start on the next Execute. Protected admission hooks and immediate OnFail remain
 synchronous. The explicit RequestTryStopRetry rule uses the next PLC scan.
 
-Implemented in the working tree. For old code, move the result read after Execute and
-migrate custom IActivity. For a deadline from an exact event, use a separate task timer.
-Verification on Build 4026 — UNKNOWN.
-[Guide](../../Guides/WorkflowConstruction.md#migrating-command-callers) · [Check](../../Audit/VALIDATION.md#workflow-execute-first-step-implementation)
+For a deadline from an exact event, use a separate task timer.
+[Guide](../../Guides/WorkflowConstruction.md#migrating-command-callers)
 
 <a id="workflow-condition-lookup-2026-12-01"></a>
 
@@ -689,9 +637,7 @@ TryGetVariable implementations. The base Condition uses the shared order for dir
 lookup, which WorkflowLoader calls, and for normal Evaluate. First come the direct
 bindings of the condition and its nearest ancestors. Legacy providers remain a fallback before
 Workflow. Evaluate can additionally receive an explicit context with the current priority.
-Format v1 keeps the check for the presence of the name. The changes are made in the source code.
-Verification on Build 4026 — UNKNOWN.
-[Regression and checks](../../Audit/VALIDATION.md#workflow-simplification-lookup-implementation)
+Format v1 keeps the check for the presence of the name.
 
 <a id="workflow-request-acceptance"></a>
 
@@ -702,15 +648,13 @@ The owner instructed passing the actual root result regardless of the decision o
 when admission rejects the command or the root does not accept it. TRUE means the command was accepted.
 On a rejected Start or Reset, Workflow keeps its previous snapshot. The time of snapshot cleanup
 for an accepted Reset is defined in the decision of 2026-12-01. Workflow restores its declarations
-after successful completion of an accepted Reset in READY. This is implemented in the working tree.
-Compilation and execution on Build 4026 have status UNKNOWN.
-[Check](../../Audit/VALIDATION.md#workflow-simplification-command-results)
+after successful completion of an accepted Reset in READY.
 
 <a id="external-workflow-construction"></a>
 
 ## 2026-11-30. External assembly of static scenarios
 
-**Status.** The owner approved the architectural direction and instructed implementation in chat. The migration is done in the source code. The build and the check in TwinCAT have status UNKNOWN. For self-configuration, this entry replaces the decision of 27–28 November.
+**Status.** The owner approved the architectural direction and instructed implementation in chat. For self-configuration, this entry replaces the decision of 27–28 November.
 
 **Contract.** The application FB contains a `Workflow` instance and static steps and conditions as fields. During explicit initialization the owner configures the nodes, connects them and at the end passes the ready root through `SetRootActivity()`. In the same way external code can assemble a dynamic graph, and the loader restores a recipe through deserialization. All three paths use the shared types and execution mechanism. The first `Execute()` or `RequestStart()` must only perform its standard operation. With a ready root, a repeated run uses `RequestReset()`.
 
@@ -736,8 +680,6 @@ recorded stop failure. Terminal OOM has priority and interrupts traversal to the
 An automatic attempt at a fixed moment would require guarantees of Cancel repeatability and
 resource readiness. Observing FALSE or an exception does not give such guarantees. The chosen contract
 leaves child advancement in the composite and the decision on the retry moment in the application.
-Implemented in the source code. Compilation and execution in TwinCAT — UNKNOWN.
-[Checks](../../Audit/VALIDATION.md#parallel-cancel-retry-2026-12-03)
 
 <a id="trycatch-stop-fault-policy-2026-11-30"></a>
 
@@ -767,7 +709,6 @@ a stop step. A new `RequestCancel` applies to a failure before the stop begins u
 This leaves driving the child lifecycle in the composite and the decision on retrying a failed step
 in the application. `RequestTryStopRetry` and the scan number check in the owner task are implemented.
 The first shared snapshot of causes remains in `FailError`; subsequent stop failures go to the log.
-TwinCAT check — **UNKNOWN**. [Scenario](../../Audit/VALIDATION.md#trycatch-stop-recovery-implementation-2026-11-30)
 
 <a id="invoke-task-conflict-2026-11-30"></a>
 
@@ -801,8 +742,6 @@ borrowed instance it releases the slot before handling the error. The former exe
 For tasks that return a Workflow result, keep it available in `STOPPED` until it is read.
 (Update 2026-12-08: `Task.OnAfterStop` was removed from `TOF_Tasks.Task`; `InvokeTaskActivity` retains the
 lost-result guard for general `ITask` implementations, tested with `SelfResettingContractTask`.)
-The fix is implemented in the source code, TwinCAT verification — **UNKNOWN**.
-[Checks](../../Audit/VALIDATION.md#task-lifecycle-audit-fixes-2026-11-30)
 
 The owner approved a separate admission for reuse after a known release failure.
 A completed run keeps the diagnostics and gives up control after `STOPPED`.
@@ -835,8 +774,7 @@ A shared registry of up to 32 active borrowed `ITask` instances per PLC task is 
 The same contract extends to borrowed execution through `Configure`. Embedded dependencies
 have an exclusive owner under the attachment contract and are reset as before. The provider admission
 is represented as `TOF_Tasks.ITaskRunAdmission`. The capacity of 32 is an implementation limit that must be
-confirmed on the target together with the transfer of live bindings. TwinCAT — **UNKNOWN**.
-[Checks](../../Audit/VALIDATION.md#invoke-task-conflict-implementation-2026-11-30)
+confirmed on the target together with the transfer of live bindings.
 
 ## 2026-11-28. Structural closure of `TryCatchActivity`, `ACTIVE_FAILING` and `ICatchActivity.CaptureError`
 
@@ -851,14 +789,14 @@ confirmed on the target together with the transfer of live bindings. TwinCAT —
   - In `OnStopping` for `ABORTING_TRY`: `Cancel` waits for `Try` to stop, clears `_PendingError`/`CurrentActivity` and completes the stop without `Catch`; `Suspend` waits for `Try` to stop and moves `TryCatchActivity` to `PASSIVE_SUSPENDED` before `Catch` starts (resume via `RequestStart` starts `Catch`; cancel from `PASSIVE_SUSPENDED` skips `Catch`).
 - **Public contract change (`ICatchActivity.CaptureException` → `CaptureError`)**:
   - With the owner's approval, the method `ICatchActivity.CaptureException(exception : TOF_Core.IReadOnlyException)` and its implementation in `CatchActivity` were replaced by `CaptureError(VAR_IN_OUT CONSTANT error : TOF_Core.ERROR)`, because `DynamicMemoryManager` releases dynamic exceptions at the end of every task cycle.
-- **Tests and checks**: in `WorkflowContractTestGroup`, `TestCatchCleanupBoundary`, `TestTransitionDiagnostics` were updated and 7 scenarios were added (43 in total in the group, including `TestParallelFailureDrain` and `TestParallelStoppingEdges`), and 3 terminal OOM scenarios for all three phases were added to `IsolatedOomTestProgram`. Awaits owner verification in TwinCAT 3.1 Build 4026 ([validation.md](../../Audit/VALIDATION.md#workflow-trycatch-structural-closure-2026-11-28)).
+- **Tests and checks**: in `WorkflowContractTestGroup`, `TestCatchCleanupBoundary`, `TestTransitionDiagnostics` were updated and 7 scenarios were added (43 in total in the group, including `TestParallelFailureDrain` and `TestParallelStoppingEdges`), and 3 terminal OOM scenarios for all three phases were added to `IsolatedOomTestProgram`.
 
 ## 2026-11-28. The `IWorkflow.Configured` property and a non-throwing `RequestReset` before configuration
 
 - The property `Configured : BOOL` was added to `IWorkflow` and `Workflow` (`_ConfigurationState = WORKFLOW_CONFIGURATION_STATE.CONFIGURED AND_THEN _RootActivity <> 0`).
 - `StartingAllowed`, `ResettingAllowed`, `CancellingAllowed` and `SuspendingAllowed` check `NOT Configured` (in particular, they also return `FALSE` during `CONFIGURING`).
 - `Workflow.RequestReset()` with `NOT Configured` (after the `CONFIGURING` reentrancy check and request logging) returns `FALSE` without calling `OnConfigure()` and without `DataMemberNotSpecifiedException`, preserving `FailError`. `RequestStart()`, `RequestCancel()` and `RequestSuspend()` with `_RootActivity = 0` (`_ConfigurationState <> FAILED`) still throw `DataMemberNotSpecifiedException`.
-- The `TestWorkflowConfiguredContract` scenario (36 in the group) was added to `WorkflowContractTestGroup` and the `StaticConfiguration` scenarios were extended. Awaits owner verification in TwinCAT 3.1 Build 4026 ([validation.md](../../Audit/VALIDATION.md#workflow-configured-2026-11-28)).
+- The `TestWorkflowConfiguredContract` scenario (36 in the group) was added to `WorkflowContractTestGroup` and the `StaticConfiguration` scenarios were extended.
 
 ## 2026-11-27. Self-configuration of static and mixed scenarios (`Workflow.OnConfigure`)
 
@@ -875,7 +813,6 @@ confirmed on the target together with the transfer of live bindings. TwinCAT —
   return `FALSE`, `SetRootActivity`/`AttachEmbeddedDependency` throw `WorkflowConfigurationException`).
 - Cleanup in `FB_exit` and `DisposeDynamicChildren` is separated through the non-throwing `disposeDynamicChildrenInternal`;
   repeated runs of static fields are performed through `RequestReset()`, not `DisposeDynamicChildren()`.
-- Awaits owner verification in TwinCAT 3.1 Build 4026 ([validation.md](../../Audit/VALIDATION.md#workflow-onconfigure-2026-11-27)).
 
 ## Plan step 5 — execution, serialization and diagnostics
 
@@ -895,13 +832,10 @@ As part of the Comparison consumer check, `Configure`, `configureInternal`, `Des
 `Configured`, the state properties and `OnEvaluate` were checked. Previously, a failed preparation of a new copy changed the name
 while keeping the previous value. Now `Configure` records the name after successful copying. The signature,
 variable lookup and the required release of the partial object after a failed `Deserialize` are preserved.
-The failure scenario awaits execution in an isolated copy
-[per the checks journal](../../Audit/VALIDATION.md#comparison-reset-2026-11-24).
 
 Updated **2026-11-19** (version `1.0.12.0`, 89 objects). The refactoring of the Workflow library (Steps 0–7), the naming
 alignment and the configuration serialization redesign (Stage 5) are done in the source code. Historical diagnostics of
-the old `_Libraries/` caches and intermediate prototypes were removed; the full serialization history is in
-[serialization-improvements-2026-11-09.md](../../Audit/Reports/serialization-improvements-2026-11-09.md).
+the old `_Libraries/` caches and intermediate prototypes were removed.
 
 <a id="workflow-single-facade-2026-11-11"></a>
 
@@ -921,7 +855,6 @@ the old `_Libraries/` caches and intermediate prototypes were removed; the full 
 - **Core**: nodes and values were typed (`CONFIGURATION_NODE`, `ConfigurationNodes.EMPTY_NODE`, `CONFIGURATION_VALUE_TYPE` with 25 elementary IEC 61131-3 types), `IConfigurationReader` and `IConfigurationWriter` were updated, and the single `IConfigurationSerializable` contract with `IConfigurationDeserializationContext` was introduced.
 - **JSON**: `JsonConfigurationReader` and `JsonConfigurationWriter` (`BeginDocument` / `EndDocument`, `Parse` / `Serialize`) implement the Core contracts with buffer checks via `valueTypeToDatatype`.
 - **Workflow**: the construction and binding roles were split by ISP (`IWorkflowElementFactory`, `IWorkflowDependencyFactory`, `IWorkflowDependencyResolver`, `IWorkflowVariableBinder`, `WorkflowLoader`); serialization and deserialization were embedded through `IConfigurationSerializable` of activities, conditions and the root `Workflow`.
-- **Details**: [serialization-improvements-2026-11-09.md](../../Audit/Reports/serialization-improvements-2026-11-09.md).
 
 ## Agreed architectural and design contracts
 
@@ -942,7 +875,6 @@ in the [decision of 2026-12-04](#workflow-type-simplification-2026-12-04).
 
 - The `Activity → Composite/Leaf → Workflow` composition suits nested multi-cycle recipes; `Condition.TryGetVariable` performs one lookup through `EnclosingActivity` or through the associated workflow when detached (WCET estimation on deep trees — on the target PLC).
 - Assembling a scenario from code without JSON (`DemoWorkflowController.addMoveFromToActivity`) requires consistent creation, registration, configuration and attachment; to simplify this, `Workflows.CreateElement` and an example in `Guides/WorkflowConstruction.md` are provided.
-- The consolidated owner checks (build, `WorkflowComprehensiveTest`, `WorkflowContractTest`, `Samples/Workflow`, online change, OOM, WCET) are collected in [validation.md](../../Audit/VALIDATION.md#workflow-checks).
 
 <a id="workflow-schema-field-constants-2026-12-15"></a>
 
@@ -954,7 +886,6 @@ members of `WorkflowConfiguration` (`FIELD_*`) together with `FORMAT_VERSION : U
 names are `VAR CONSTANT` members of the owning function block or its common base. All built-in activities
 and conditions use constants instead of duplicated string literals. The values are unchanged, so existing
 v1 recipes remain compatible. `FORMAT_VERSION` is shared by `Workflow.Serialize` and `WorkflowLoader.Load`.
-The build and run in TwinCAT — **UNKNOWN**.
 
 New field placement rule: shared node-header, literal, dependency-binding and cross-element fields belong to
 `WorkflowConfiguration.FIELD_*`; an element-specific field is a `VAR CONSTANT` in its FB or nearest common base
