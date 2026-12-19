@@ -8,18 +8,19 @@ License: https://opensource.org/license/mit
 *)
 
 (*!
-<summary>Provides fluent assertions on a copied STRING(255) value.</summary>
+<summary>Provides fluent assertions on a borrowed STRING of arbitrary length.</summary>
 <description>
-Copies actual into persistent instance storage before the entry method returns; literals and expression
-results therefore remain valid throughout the immediate chain. Owns no heap allocation or pointed-to resource.
+Borrows the address of actual until the next Prepare call; no copy or heap allocation is made.
+Keep the borrowed storage alive and unchanged throughout the immediate assertion chain.
+Because parameters use VAR_IN_OUT CONSTANT, variables and string literals are accepted, while expression
+and call results are not. Strings of any length are compared in full by byte code unit; only failure
+diagnostics are truncated to ERROR_MESSAGE capacity (255 wide characters).
+A null borrowed address records an assertion failure without dereferencing.
 The message prefixes every failure until the next preparation. Finish one chain before starting another on
 the owning Assertions provider. Use only from the owning test callback on one task, without reentry.
 Obtain this context from the owning provider; direct unprepared use is unsupported.
-Expected arguments use the declared IEC type; ordinary compiler conversions happen before comparison.
 This context does not depend on another assertion context.
 Object metadata is available before preparation; inherited equality compares instance identity.
-Actual and expected strings are limited to 255 characters; normal IEC parameter conversion may truncate
-longer inputs. Use the generic That entry with live variables for longer strings. Comparison is by code unit.
 </description>
 *)
 
@@ -30,7 +31,7 @@ VAR_STAT
 	_ClassName : STRING := __POUNAME();
 END_VAR
 VAR
-	_Actual : STRING(255);
+	_Actual : POINTER TO STRING;
 	_TestCase : ITestCase;
 	_Message : WSTRING(255);
 END_VAR]]></Declaration>
@@ -57,29 +58,32 @@ PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
     </Property>
     <Method Name="compareExpected" Id="{e9a2f320-177b-4a11-a359-2413d7700479}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
-Compares the copied string with a typed boundary by code unit.
+Compares the borrowed string with a boundary of arbitrary length by byte code unit.
 
-Both typed operands provide terminated storage. Reads through the first differing code unit or
+Requires tryVerifyActual() to succeed before calling. Reads through the first differing byte or
 terminator; does not allocate, convert encodings or retain the expected storage.
 
-expected — Same-encoding boundary alive for this call.
+expected — Same-encoding boundary borrowed for this call.
 *)
 METHOD PRIVATE compareExpected : TOF_Core.COMPARISON_RESULT
-VAR_INPUT
-	expected : STRING(255);
+VAR_IN_OUT CONSTANT
+	expected : STRING;
 END_VAR
 VAR
+	actualText : REFERENCE TO STRING;
 	characterIndex : UDINT;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[WHILE TRUE DO
-	IF _Actual[characterIndex] < expected[characterIndex] THEN
+        <ST><![CDATA[actualText REF= _Actual^;
+
+WHILE TRUE DO
+	IF actualText[characterIndex] < expected[characterIndex] THEN
 		compareExpected := TOF_Core.COMPARISON_RESULT.FIRST_LESS_THAN_SECOND;
 		RETURN;
-	ELSIF _Actual[characterIndex] > expected[characterIndex] THEN
+	ELSIF actualText[characterIndex] > expected[characterIndex] THEN
 		compareExpected := TOF_Core.COMPARISON_RESULT.FIRST_GREATER_THAN_SECOND;
 		RETURN;
-	ELSIF _Actual[characterIndex] = TO_BYTE(TOF_Core.UnsignedInt16.MIN_VALUE) THEN
+	ELSIF actualText[characterIndex] = TO_BYTE(TOF_Core.UnsignedInt16.MIN_VALUE) THEN
 		compareExpected := TOF_Core.COMPARISON_RESULT.FIRST_EQUAL_TO_SECOND;
 		RETURN;
 	END_IF
@@ -92,16 +96,19 @@ END_WHILE]]></ST>
       <Declaration><![CDATA[(*
 Formats a failed typed predicate and reports it with the chain message.
 
-Does not change operands or chain state. The receiver retains its first failure. Reporting exceptions
-propagate to the enclosing test callback handler; an unprepared receiver is a configuration error.
+Requires tryVerifyActual() to succeed before calling. Does not change operands or chain state.
+Diagnostic excerpts are truncated to 255 wide characters. The receiver retains its first failure.
+Reporting exceptions propagate to the enclosing test callback handler.
 
-expected — Typed expected operand used only for this diagnostic.
+expected — Expected text borrowed only for this diagnostic.
 expectation — Prefix identifying the failed predicate.
 *)
 METHOD PRIVATE failComparison
 VAR_INPUT
-	expected : STRING(255);
 	expectation : WSTRING(40);
+END_VAR
+VAR_IN_OUT CONSTANT
+	expected : STRING;
 END_VAR
 VAR
 	actualText : WSTRING(255);
@@ -111,7 +118,7 @@ END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[Tc2_Utilities.STRING_TO_WSTRING2(
 	pDstWSTRING := ADR(actualText),
-	pSrcSTRING := ADR(_Actual),
+	pSrcSTRING := _Actual,
 	nDstSize := SIZEOF(actualText)
 );
 Tc2_Utilities.STRING_TO_WSTRING2(
@@ -135,23 +142,125 @@ TestServices.ReportAssertionFailure(
 );]]></ST>
       </Implementation>
     </Method>
-    <Method Name="IsGreaterThan" Id="{b54283d3-79ac-487b-b3de-4d4ddfcc4721}">
+    <Method Name="failQuotedComparison" Id="{86c9b815-f2b6-43a1-a7ff-b63e052e6664}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Formats a failed quoted text-predicate assertion and reports it with the chain message.
+
+Requires tryVerifyActual() to succeed before calling. Does not change operands or chain state.
+Diagnostic excerpts are truncated to 255 wide characters. The receiver retains its first failure.
+Reporting exceptions propagate to the enclosing test callback handler.
+
+expected — Expected text borrowed only for this diagnostic.
+expectation — Prefix identifying the failed predicate before the quoted expected operand.
+*)
+METHOD PRIVATE failQuotedComparison
+VAR_INPUT
+	expectation : WSTRING(40);
+END_VAR
+VAR_IN_OUT CONSTANT
+	expected : STRING;
+END_VAR
+VAR
+	actualText : WSTRING(255);
+	expectedText : WSTRING(255);
+	diagnostic : TOF_Core.ERROR_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[Tc2_Utilities.STRING_TO_WSTRING2(
+	pDstWSTRING := ADR(actualText),
+	pSrcSTRING := _Actual,
+	nDstSize := SIZEOF(actualText)
+);
+Tc2_Utilities.STRING_TO_WSTRING2(
+	pDstWSTRING := ADR(expectedText),
+	pSrcSTRING := ADR(expected),
+	nDstSize := SIZEOF(expectedText)
+);
+
+diagnostic := TOF_Core.WideStrings.Concat255(
+	expectation,
+	"'",
+	expectedText,
+	"', but was: '",
+	actualText,
+	"'"
+);
+
+TestServices.ReportAssertionFailure(
+	testCase := _TestCase,
+	message := _Message,
+	sourceClassName := ClassName,
+	defaultMessage := diagnostic
+);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="IsEmpty" Id="{8b8f7f0a-cddc-4230-a3e5-c9fb54de33b8}">
       <Declaration><![CDATA[(*!
-<summary>Asserts that the actual value is strictly greater than expected.</summary>
+<summary>Asserts that the borrowed string is empty.</summary>
 <description>
 Records failure without interrupting the callback; preserves the message for the rest of the chain.
+A null borrowed address records failure without dereferencing. Diagnostics are bounded to ERROR_MESSAGE.
 </description>
-<param name="expected">Expected value converted by the compiler to STRING(255).</param>
+*)
+METHOD FINAL IsEmpty : REFERENCE TO StringAssertionContext
+VAR
+	actualText : WSTRING(255);
+	diagnostic : TOF_Core.ERROR_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF NOT tryVerifyActual() THEN
+	IsEmpty REF= THIS^;
+	RETURN;
+END_IF
+
+IF _Actual^[0] <> 0 THEN
+	Tc2_Utilities.STRING_TO_WSTRING2(
+		pDstWSTRING := ADR(actualText),
+		pSrcSTRING := _Actual,
+		nDstSize := SIZEOF(actualText)
+	);
+
+	diagnostic := TOF_Core.WideStrings.Concat255(
+		"Expected empty text, but was: '",
+		actualText,
+		"'"
+	);
+
+	TestServices.ReportAssertionFailure(
+		testCase := _TestCase,
+		message := _Message,
+		sourceClassName := ClassName,
+		defaultMessage := diagnostic
+	);
+END_IF
+
+IsEmpty REF= THIS^;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="IsGreaterThan" Id="{b54283d3-79ac-487b-b3de-4d4ddfcc4721}">
+      <Declaration><![CDATA[(*!
+<summary>Asserts that the borrowed string is strictly greater than expected.</summary>
+<description>
+Compares full strings by byte code unit; only failure diagnostics are truncated to ERROR_MESSAGE.
+Records failure without interrupting the callback; preserves the message for the rest of the chain.
+A null borrowed address records failure without dereferencing.
+</description>
+<param name="expected">Borrowed STRING variable or literal; expression results are not accepted.</param>
 *)
 METHOD FINAL IsGreaterThan : REFERENCE TO StringAssertionContext
-VAR_INPUT
-	expected : STRING(255);
+VAR_IN_OUT CONSTANT
+	expected : STRING;
 END_VAR
 VAR
 	comparison : TOF_Core.COMPARISON_RESULT;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[comparison := compareExpected(expected := expected);
+        <ST><![CDATA[IF NOT tryVerifyActual() THEN
+	IsGreaterThan REF= THIS^;
+	RETURN;
+END_IF
+
+comparison := compareExpected(expected := expected);
 
 IF comparison <> TOF_Core.COMPARISON_RESULT.FIRST_GREATER_THAN_SECOND THEN
 	failComparison(
@@ -165,21 +274,28 @@ IsGreaterThan REF= THIS^;]]></ST>
     </Method>
     <Method Name="IsGreaterThanOrEquals" Id="{30ec6789-f746-4bdc-b641-9a35ac5cdfce}">
       <Declaration><![CDATA[(*!
-<summary>Asserts that the actual value meets the inclusive lower boundary.</summary>
+<summary>Asserts that the borrowed string meets the inclusive lower boundary.</summary>
 <description>
+Compares full strings by byte code unit; only failure diagnostics are truncated to ERROR_MESSAGE.
 Records failure without interrupting the callback; preserves the message for the rest of the chain.
+A null borrowed address records failure without dereferencing.
 </description>
-<param name="expected">Expected value converted by the compiler to STRING(255).</param>
+<param name="expected">Borrowed STRING variable or literal; expression results are not accepted.</param>
 *)
 METHOD FINAL IsGreaterThanOrEquals : REFERENCE TO StringAssertionContext
-VAR_INPUT
-	expected : STRING(255);
+VAR_IN_OUT CONSTANT
+	expected : STRING;
 END_VAR
 VAR
 	comparison : TOF_Core.COMPARISON_RESULT;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[comparison := compareExpected(expected := expected);
+        <ST><![CDATA[IF NOT tryVerifyActual() THEN
+	IsGreaterThanOrEquals REF= THIS^;
+	RETURN;
+END_IF
+
+comparison := compareExpected(expected := expected);
 
 IF comparison = TOF_Core.COMPARISON_RESULT.FIRST_LESS_THAN_SECOND THEN
 	failComparison(
@@ -193,21 +309,28 @@ IsGreaterThanOrEquals REF= THIS^;]]></ST>
     </Method>
     <Method Name="IsLessThan" Id="{c8c2c727-fc89-48b9-b8d8-a0b0a422d8fe}">
       <Declaration><![CDATA[(*!
-<summary>Asserts that the actual value is strictly less than expected.</summary>
+<summary>Asserts that the borrowed string is strictly less than expected.</summary>
 <description>
+Compares full strings by byte code unit; only failure diagnostics are truncated to ERROR_MESSAGE.
 Records failure without interrupting the callback; preserves the message for the rest of the chain.
+A null borrowed address records failure without dereferencing.
 </description>
-<param name="expected">Expected value converted by the compiler to STRING(255).</param>
+<param name="expected">Borrowed STRING variable or literal; expression results are not accepted.</param>
 *)
 METHOD FINAL IsLessThan : REFERENCE TO StringAssertionContext
-VAR_INPUT
-	expected : STRING(255);
+VAR_IN_OUT CONSTANT
+	expected : STRING;
 END_VAR
 VAR
 	comparison : TOF_Core.COMPARISON_RESULT;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[comparison := compareExpected(expected := expected);
+        <ST><![CDATA[IF NOT tryVerifyActual() THEN
+	IsLessThan REF= THIS^;
+	RETURN;
+END_IF
+
+comparison := compareExpected(expected := expected);
 
 IF comparison <> TOF_Core.COMPARISON_RESULT.FIRST_LESS_THAN_SECOND THEN
 	failComparison(
@@ -221,21 +344,28 @@ IsLessThan REF= THIS^;]]></ST>
     </Method>
     <Method Name="IsLessThanOrEquals" Id="{7deb968c-b038-4ae8-9b97-bf0040269ce2}">
       <Declaration><![CDATA[(*!
-<summary>Asserts that the actual value meets the inclusive upper boundary.</summary>
+<summary>Asserts that the borrowed string meets the inclusive upper boundary.</summary>
 <description>
+Compares full strings by byte code unit; only failure diagnostics are truncated to ERROR_MESSAGE.
 Records failure without interrupting the callback; preserves the message for the rest of the chain.
+A null borrowed address records failure without dereferencing.
 </description>
-<param name="expected">Expected value converted by the compiler to STRING(255).</param>
+<param name="expected">Borrowed STRING variable or literal; expression results are not accepted.</param>
 *)
 METHOD FINAL IsLessThanOrEquals : REFERENCE TO StringAssertionContext
-VAR_INPUT
-	expected : STRING(255);
+VAR_IN_OUT CONSTANT
+	expected : STRING;
 END_VAR
 VAR
 	comparison : TOF_Core.COMPARISON_RESULT;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[comparison := compareExpected(expected := expected);
+        <ST><![CDATA[IF NOT tryVerifyActual() THEN
+	IsLessThanOrEquals REF= THIS^;
+	RETURN;
+END_IF
+
+comparison := compareExpected(expected := expected);
 
 IF comparison = TOF_Core.COMPARISON_RESULT.FIRST_GREATER_THAN_SECOND THEN
 	failComparison(
@@ -245,6 +375,33 @@ IF comparison = TOF_Core.COMPARISON_RESULT.FIRST_GREATER_THAN_SECOND THEN
 END_IF
 
 IsLessThanOrEquals REF= THIS^;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="IsNotEmpty" Id="{eecfeac8-ebd5-4c96-9bc8-c5a25085cf9b}">
+      <Declaration><![CDATA[(*!
+<summary>Asserts that the borrowed string contains at least one byte.</summary>
+<description>
+Records failure without interrupting the callback; preserves the message for the rest of the chain.
+A null borrowed address records failure without dereferencing.
+</description>
+*)
+METHOD FINAL IsNotEmpty : REFERENCE TO StringAssertionContext]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF NOT tryVerifyActual() THEN
+	IsNotEmpty REF= THIS^;
+	RETURN;
+END_IF
+
+IF _Actual^[0] = 0 THEN
+	TestServices.ReportAssertionFailure(
+		testCase := _TestCase,
+		message := _Message,
+		sourceClassName := ClassName,
+		defaultMessage := "Expected non-empty text, but was empty"
+	);
+END_IF
+
+IsNotEmpty REF= THIS^;]]></ST>
       </Implementation>
     </Method>
     <Property Name="NamespaceName" Id="{28bed6b7-9a34-427c-b66e-80e69d282798}">
@@ -266,21 +423,28 @@ PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
     </Property>
     <Method Name="NotToBe" Id="{d71ecfd7-7902-4a98-9c82-ed9b9a82f1e7}">
       <Declaration><![CDATA[(*!
-<summary>Asserts inequality with the expected value.</summary>
+<summary>Asserts inequality with the expected string.</summary>
 <description>
+Compares full strings by byte code unit; only failure diagnostics are truncated to ERROR_MESSAGE.
 Records failure without interrupting the callback; preserves the message for the rest of the chain.
+A null borrowed address records failure without dereferencing.
 </description>
-<param name="expected">Expected value converted by the compiler to STRING(255).</param>
+<param name="expected">Borrowed STRING variable or literal; expression results are not accepted.</param>
 *)
 METHOD FINAL NotToBe : REFERENCE TO StringAssertionContext
-VAR_INPUT
-	expected : STRING(255);
+VAR_IN_OUT CONSTANT
+	expected : STRING;
 END_VAR
 VAR
 	comparison : TOF_Core.COMPARISON_RESULT;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[comparison := compareExpected(expected := expected);
+        <ST><![CDATA[IF NOT tryVerifyActual() THEN
+	NotToBe REF= THIS^;
+	RETURN;
+END_IF
+
+comparison := compareExpected(expected := expected);
 
 IF comparison = TOF_Core.COMPARISON_RESULT.FIRST_EQUAL_TO_SECOND THEN
 	failComparison(
@@ -292,27 +456,58 @@ END_IF
 NotToBe REF= THIS^;]]></ST>
       </Implementation>
     </Method>
+    <Method Name="NotToContain" Id="{0addef31-9a27-4ae1-b1a8-10b690307c0f}">
+      <Declaration><![CDATA[(*!
+<summary>Asserts that the borrowed string does not contain the specified substring.</summary>
+<description>
+Uses exact byte code-unit matching over the full strings; only failure diagnostics are truncated to
+ERROR_MESSAGE. Retains the chain message after the assertion. An empty substring matches every string and
+therefore fails this assertion. A null borrowed address records failure without dereferencing.
+</description>
+<param name="substring">Borrowed STRING variable or literal; expression results are not accepted.</param>
+*)
+METHOD FINAL NotToContain : REFERENCE TO StringAssertionContext
+VAR_IN_OUT CONSTANT
+	substring : STRING;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF NOT tryVerifyActual() THEN
+	NotToContain REF= THIS^;
+	RETURN;
+END_IF
+
+IF TOF_Core.Strings.Contains(stringToSearchIn := _Actual^, stringToFind := substring) THEN
+	failQuotedComparison(
+		expected := substring,
+		expectation := "Expected text not to contain "
+	);
+END_IF
+
+NotToContain REF= THIS^;]]></ST>
+      </Implementation>
+    </Method>
     <Method Name="Prepare" Id="{7cd6d2de-736c-44d6-93e8-1051429b8408}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
-Copies the actual operand and replaces the chain-wide message.
+Borrows the actual string address and replaces the chain-wide message.
 
 Called by the owning Assertions provider after it verifies the running test case.
-No pointer to this method's input storage is retained. The receiver is borrowed until the next preparation;
-the owning provider keeps it alive throughout the immediate chain.
+The caller must keep actual alive and unchanged until the immediate chain ends.
 
 testCase — Borrowed failure receiver for the immediate chain.
-actual — Value copied into this context.
+actual — Live STRING storage or literal borrowed without copying.
 message — Copied diagnostic prefix, including empty to clear the previous prefix.
 *)
 METHOD INTERNAL FINAL Prepare
 VAR_INPUT
 	testCase : ITestCase;
-	actual : STRING(255);
 	message : WSTRING(255);
+END_VAR
+VAR_IN_OUT CONSTANT
+	actual : STRING;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[_TestCase := testCase;
-_Actual := actual;
+_Actual := ADR(actual);
 _Message := message;]]></ST>
       </Implementation>
     </Method>
@@ -335,21 +530,28 @@ PROPERTY SelfSize : ULINT]]></Declaration>
     </Property>
     <Method Name="ToBe" Id="{b615d5da-888a-4797-b1fa-97f86d4f7e20}">
       <Declaration><![CDATA[(*!
-<summary>Asserts equality with the expected value.</summary>
+<summary>Asserts equality with the expected string.</summary>
 <description>
+Compares full strings by byte code unit; only failure diagnostics are truncated to ERROR_MESSAGE.
 Records failure without interrupting the callback; preserves the message for the rest of the chain.
+A null borrowed address records failure without dereferencing.
 </description>
-<param name="expected">Expected value converted by the compiler to STRING(255).</param>
+<param name="expected">Borrowed STRING variable or literal; expression results are not accepted.</param>
 *)
 METHOD FINAL ToBe : REFERENCE TO StringAssertionContext
-VAR_INPUT
-	expected : STRING(255);
+VAR_IN_OUT CONSTANT
+	expected : STRING;
 END_VAR
 VAR
 	comparison : TOF_Core.COMPARISON_RESULT;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[comparison := compareExpected(expected := expected);
+        <ST><![CDATA[IF NOT tryVerifyActual() THEN
+	ToBe REF= THIS^;
+	RETURN;
+END_IF
+
+comparison := compareExpected(expected := expected);
 
 IF comparison <> TOF_Core.COMPARISON_RESULT.FIRST_EQUAL_TO_SECOND THEN
 	failComparison(
@@ -363,51 +565,113 @@ ToBe REF= THIS^;]]></ST>
     </Method>
     <Method Name="ToContain" Id="{4423e68d-7399-451f-86c5-411bdbfc276c}">
       <Declaration><![CDATA[(*!
-<summary>Asserts that the copied string contains the specified substring.</summary>
+<summary>Asserts that the borrowed string contains the specified substring.</summary>
 <description>
-Uses the context's string encoding and retains the chain message after the assertion.
+Uses exact byte code-unit matching over the full strings; only failure diagnostics are truncated to
+ERROR_MESSAGE. Retains the chain message after the assertion. An empty substring matches every string.
+A null borrowed address records failure without dereferencing.
 </description>
-<param name="substring">Substring of at most 255 characters in the same encoding.</param>
+<param name="substring">Borrowed STRING variable or literal; expression results are not accepted.</param>
 *)
 METHOD FINAL ToContain : REFERENCE TO StringAssertionContext
-VAR_INPUT
-	substring : STRING(255);
-END_VAR
-VAR
-	actualText : WSTRING(255);
-	expectedText : WSTRING(255);
-	diagnostic : TOF_Core.ERROR_MESSAGE;
+VAR_IN_OUT CONSTANT
+	substring : STRING;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF NOT TOF_Core.Strings.Contains(stringToSearchIn := _Actual, stringToFind := substring) THEN
-	Tc2_Utilities.STRING_TO_WSTRING2(
-		pDstWSTRING := ADR(actualText),
-		pSrcSTRING := ADR(_Actual),
-		nDstSize := SIZEOF(actualText)
-	);
-	Tc2_Utilities.STRING_TO_WSTRING2(
-		pDstWSTRING := ADR(expectedText),
-		pSrcSTRING := ADR(substring),
-		nDstSize := SIZEOF(expectedText)
-	);
+        <ST><![CDATA[IF NOT tryVerifyActual() THEN
+	ToContain REF= THIS^;
+	RETURN;
+END_IF
 
-	diagnostic := TOF_Core.WideStrings.Concat255(
-		"Expected text to contain '",
-		expectedText,
-		"', but was: '",
-		actualText,
-		"'"
-	);
-
-	TestServices.ReportAssertionFailure(
-		testCase := _TestCase,
-		message := _Message,
-		sourceClassName := ClassName,
-		defaultMessage := diagnostic
+IF NOT TOF_Core.Strings.Contains(stringToSearchIn := _Actual^, stringToFind := substring) THEN
+	failQuotedComparison(
+		expected := substring,
+		expectation := "Expected text to contain "
 	);
 END_IF
 
 ToContain REF= THIS^;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="ToEndWith" Id="{167be392-e918-4426-a053-d0ef3fc2ae3e}">
+      <Declaration><![CDATA[(*!
+<summary>Asserts that the borrowed string ends with the specified suffix.</summary>
+<description>
+Uses exact byte code-unit matching over the full strings; only failure diagnostics are truncated to
+ERROR_MESSAGE. Retains the chain message after the assertion. An empty suffix matches every string.
+A null borrowed address records failure without dereferencing.
+</description>
+<param name="suffix">Borrowed STRING variable or literal; expression results are not accepted.</param>
+*)
+METHOD FINAL ToEndWith : REFERENCE TO StringAssertionContext
+VAR_IN_OUT CONSTANT
+	suffix : STRING;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF NOT tryVerifyActual() THEN
+	ToEndWith REF= THIS^;
+	RETURN;
+END_IF
+
+IF NOT TOF_Core.Strings.EndsWith(stringToSearchIn := _Actual^, suffix := suffix) THEN
+	failQuotedComparison(
+		expected := suffix,
+		expectation := "Expected text to end with "
+	);
+END_IF
+
+ToEndWith REF= THIS^;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="ToStartWith" Id="{1baca29f-0506-4fb8-b99d-a0821d8e74d5}">
+      <Declaration><![CDATA[(*!
+<summary>Asserts that the borrowed string begins with the specified prefix.</summary>
+<description>
+Uses exact byte code-unit matching over the full strings; only failure diagnostics are truncated to
+ERROR_MESSAGE. Retains the chain message after the assertion. An empty prefix matches every string.
+A null borrowed address records failure without dereferencing.
+</description>
+<param name="prefix">Borrowed STRING variable or literal; expression results are not accepted.</param>
+*)
+METHOD FINAL ToStartWith : REFERENCE TO StringAssertionContext
+VAR_IN_OUT CONSTANT
+	prefix : STRING;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF NOT tryVerifyActual() THEN
+	ToStartWith REF= THIS^;
+	RETURN;
+END_IF
+
+IF NOT TOF_Core.Strings.StartsWith(stringToSearchIn := _Actual^, prefix := prefix) THEN
+	failQuotedComparison(
+		expected := prefix,
+		expectation := "Expected text to start with "
+	);
+END_IF
+
+ToStartWith REF= THIS^;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="tryVerifyActual" Id="{75c3972f-b17e-4e26-93cf-99f0c44d9982}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Checks that the borrowed STRING address is non-null before dereferencing it.
+
+Returns FALSE after recording an assertion failure when the address is null.
+*)
+METHOD PRIVATE tryVerifyActual : BOOL]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _Actual = 0 THEN
+	TestServices.ReportAssertionFailure(
+		testCase := _TestCase,
+		message := _Message,
+		sourceClassName := ClassName,
+		defaultMessage := "Expected a live STRING operand, but address was null"
+	);
+	RETURN;
+END_IF
+
+tryVerifyActual := TRUE;]]></ST>
       </Implementation>
     </Method>
   </POU>

@@ -464,3 +464,39 @@ prefix/suffix constants; `WorkflowConfiguration.MAX_STRING_CAPACITY` replaces th
 the parser uses local ASCII digit constants. JSON reader and writer share `TOF_JSON.JsonErrorCodes`
 (`INVALID_ARGUMENT`, `UNSPECIFIED_FAILURE`); the reader converts `INVALID_ARGUMENT` to `UDINT` for
 `ThrowStandard`. Values and behavior are unchanged.
+
+<a id="strings-find-first-last-2026-12-18"></a>
+
+## 2026-12-18. Positional substring search (FindFirst / FindLast)
+
+**Owner decision 2026-12-18, implemented.** Without backward compatibility for the former `Find` method,
+`Strings` and `WideStrings` replace `Find` with `FindFirst` and `FindLast` under the `Find\` POU folder:
+
+- **`FindFirst(stringToSearchIn, stringToFind, startPosition := 1, position =>) : BOOL`:** performs an exact,
+  case-sensitive code-unit search (`BYTE` for `STRING`, `WORD` for `WSTRING`) without dynamic allocation or
+  exceptions. Resets `position := 0` on entry and returns the absolute 1-based position relative to the start of
+  `stringToSearchIn` (or `0` on `FALSE`). `startPosition = 0` returns `FALSE`; an empty `stringToFind` matches at
+  `startPosition` when `1 <= startPosition <= sourceLength + 1` (checked without `UDINT` overflow via
+  `startOffset := startPosition - 1` and `startOffset <= sourceLength`); nonempty `stringToFind` delegates to
+  `InternalFind` on the remaining slice and adds `startOffset`.
+- **`FindLast(stringToSearchIn, stringToFind, position =>) : BOOL`:** performs an exact, case-sensitive reverse
+  search across the entire string without a `startPosition` parameter, dynamic allocation, or exceptions. Resets
+  `position := 0` on entry; an empty `stringToFind` matches at `sourceLength + 1` (`1` for an empty source);
+  nonempty `stringToFind` scans backward via `candidateOffset := lastOffset - i` (`i := 0 TO lastOffset`) with
+  `Tc2_System.MEMCMP` so unsigned indices never underflow.
+- **Internal callers:** `InternalFind` keeps its existing contract (nonempty search only, serving `FindFirst`,
+  `InternalReplaceInSource`, and `*SplittingEnumerator.MoveNext`); `Contains` delegates to `FindFirst`.
+
+Rejected and deferred alternatives:
+
+1. **`FindFromStart` / `FindFromEnd`:** rejected because the names describe traversal mechanics rather than the
+   matched occurrence.
+2. **Separate `FindFrom`:** rejected in favor of `startPosition : UDINT := 1` on `FindFirst`.
+3. **Positional parameter on `FindLast` with `0 = entire string`:** rejected due to the infinite-loop trap when
+   stepping `position - 1` after a match at position `1` (`1 - 1 = 0`).
+4. **Windowed `FindFirstInRange` / `FindLastInRange`:** deferred until a concrete zero-copy windowed parser
+   consumer requires it.
+
+Scope: `Strings.TcPOU`, `WideStrings.TcPOU`, `StringAppendTest.TcPOU`, `AutomationComponentTestFixture.TcPOU`,
+`StringFindTest.TcPOU`, `WideStringFindTest.TcPOU`, `StringsTestGroup.TcPOU`, `WideStringsTestGroup.TcPOU`,
+`TwinCAT_OpenFramework_Tests.plcproj`, and `Guides/ChoosingAPIs.md`.

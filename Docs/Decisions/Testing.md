@@ -116,3 +116,52 @@ default. A consuming PLC project may override the prefix in the Library Manager;
 constant that changes the emitted text for every `AdsLogReporter` instance in that project and consumes space
 in the bounded diagnostics. Only the prefix is parameterized; the summary labels and `<unnamed>` remain
 literals.
+
+<a id="by-ref-string-assertions-and-simplified-generic-context-2026-12-18"></a>
+
+## 2026-12-18. By-reference string assertion contexts and simplified `AssertionContext`
+
+The owner approved a breaking public API change in `TwinCAT.OpenFramework.Testing`:
+
+- `StringAssertionContext` and `WideStringAssertionContext` (and `Assertions.ThatString` /
+  `Assertions.ThatWideString`) now accept `actual` and all string assertion parameters (`expected`, `substring`,
+  `prefix`, `suffix`, and private helpers) as `VAR_IN_OUT CONSTANT` (`STRING` / `WSTRING`). The contexts store a
+  borrowed pointer (`POINTER TO STRING` / `POINTER TO WSTRING`) for the duration of the immediate fluent chain
+  instead of copying into `STRING(255)` / `WSTRING(255)`, enabling comparisons and predicates over strings of
+  arbitrary length while checking for a null borrowed address before dereferencing. Diagnostic messages remain
+  bounded to `ERROR_MESSAGE` (255 wide characters).
+- The owner confirmed that Build 4026 keeps string literals in compiler-generated storage that outlives the
+  method chain. As an accepted tradeoff, `actual` (and string expected arguments) can no longer be direct
+  expression, value-property, or call results; callers store those in a local variable first.
+- `AssertionContext` is restricted to operations valid across arbitrary operand types: `ToBe`, `NotToBe`,
+  `IsNull`, and `IsNotNull`. String methods (`IsEmpty`, `IsNotEmpty`, `ToContain`, `NotToContain`, `ToStartWith`,
+  `ToEndWith`), boolean predicates (`IsTrue`, `IsFalse`), and ordering comparisons (`IsGreaterThan`,
+  `IsGreaterThanOrEquals`, `IsLessThan`, `IsLessThanOrEquals`) were removed; callers use `ThatString`,
+  `ThatWideString`, `ThatBool`, and the typed ordering contexts instead.
+
+<a id="byte-buffer-assertions-and-safe-generic-diagnostics-2026-12-18"></a>
+
+## 2026-12-18. Byte buffer assertion context and safe `AssertionContext` diagnostics
+
+The owner approved adding a single borrowed byte-buffer context in `TwinCAT.OpenFramework.Testing` and fixing
+unsafe diagnostic formatting in `AssertionContext`:
+
+- **No byte-array category in `GENERIC_VALUE`:** `ANY` (`__SYSTEM.AnyType`) exposes `TYPE_ARRAY` without the
+  element type, an empty buffer (`Size = 0`) conflicts with `GENERIC_VALUE.IsNull`, and adding a 26th
+  `GENERIC_TYPE_CLASS` entry would cascade across `Core`, `Comparison`, and `Workflow` without simplifying tests.
+- **No extra contexts for other arrays, `XINT`/`UXINT`/`XWORD`, or `INTERFACE`:** omitted to avoid inflating
+  the public API and static memory embedded in every `TestCase` instance. On x64 Build 4026, the owner confirmed
+  that `ANY` reports `TYPE_LINT`, `TYPE_ULINT`, and `TYPE_LWORD` for `XINT`, `UXINT`, and `XWORD` respectively,
+  so `TOF_Core.GenericTypeClassConvertor` already supports them without changes.
+- **`BytesAssertionContext` (`ThatByteArray`, `ThatBytes`):** borrows `(_ActualAddress : POINTER TO BYTE,
+  _ActualSize : ULINT)` without copying or allocating. `ThatByteArray`, `ToBe`, and `NotToBe` accept
+  `VAR_IN_OUT CONSTANT ARRAY [*] OF BYTE` with arbitrary index bounds (including empty generic arrays).
+  `ThatBytes`, `ToEqualBytes`, and `NotToEqualBytes` accept `(PVOID, ULINT)`; zero size is a valid empty buffer,
+  while a zero address with a non-zero size fails safely without dereferencing (including for `NotToEqualBytes`).
+  `ToBeFilledWith` checks every byte (vacuously passing for zero bytes). Failure diagnostics use
+  `TestServices.FormatHexByte` (`16#XX`) and report length mismatches or the first zero-based differing offset.
+- **Safe `AssertionContext` mismatch formatting:** `ToBe` and `NotToBe` no longer call `AsWString255()` directly
+  on unsupported categories (`USER_DEFINED`, `POINTER_TO`, `OBJECT`). Formatting checks `IsNull`, uses
+  `AsWString255()` only when `IsConvertibleTo(STRING_16)`, formats `POINTER_TO` of `SIZEOF(PVOID)` width as an
+  unsigned decimal address, and formats other categories as `TypeClass (N bytes)` (adding the first differing
+  byte offset for equal-sized `USER_DEFINED` mismatches in `ToBe`).
