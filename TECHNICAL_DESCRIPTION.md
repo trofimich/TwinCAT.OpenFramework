@@ -24,7 +24,7 @@ It brings modern software tools — ready-to-use data structures, structured err
 
 ### 3. Developer Productivity & Testing Tools
 * **String & Wide-String Utilities:** `Strings`, `WideStrings`, `StringBuilder`, `WideStringBuilder`, and truncation helpers (`ConcatFit255`, `AppendFit`, `ConvertAnyToStringFit255`) for both `STRING` and `WSTRING` (texts longer than 255 characters are supported via builders).
-* **Per-Task Logging (`TOF_Core` & `TOF_Loggers`):** `TOF_Core.LogManager` routes each PLC task's logs (`CurrentTaskLogger`, `ExecuteCurrentTaskLogger`) with topic filters, defaulting to `AdsLogger`. `TOF_Loggers` adds `SimpleTextFileLogger` (fixed 50-slot buffer without allocating memory per message), `EventLogger` (built on `TOF_Core.EventLoggerMessage`), and `QueuedLogger` (safe queue for sharing one log backend across tasks).
+* **Per-Task Logging (`TOF_Core` & `TOF_Loggers`):** `TOF_Core.LogManager` routes each PLC task's logs (`CurrentTaskLogger`, `ExecuteCurrentTaskLogger`) with topic filters, defaulting to `AdsLogger`. `TOF_Loggers` adds `SimpleTextFileLogger` (fixed 50-slot buffer without allocating memory per message), `EventLogger` (wraps `Tc3_EventLogger.FB_TcEventLogger` directly), and `QueuedLogger` (safe queue for sharing one log backend across tasks).
 * **Non-Blocking File System (`TOF_FileSystem`):** File and directory tasks (`FileContentManager`, `FileHandleResourceManager`, directory/file operations) with clean cancellation and safe shutdown steps before TwinCAT online change. *See [FileSystem Online Change Guide](Guides/FileSystemOnlineChange.md).*
 * **Built-In PLC Testing Framework (`TOF_Testing`):** Standalone test runner with `SingleCycleTest`, `MultiCycleTest` (returning `BUSY`/`DONE`), static `TestGroup<N>` / `TestRunner<N>`, 26 typed `Assert.That*` helpers plus generic `AssertionContext`, and output via `AdsReporter` or `JUnitXmlReporter`. *See [Testing Library Guide](Sources/TwinCAT.OpenFramework.Testing/README.md).*
 
@@ -34,7 +34,7 @@ It brings modern software tools — ready-to-use data structures, structured err
 
 | Project (`Sources/`) | Namespace | Role |
 |---|---|---|
-| `TwinCAT.OpenFramework.Core` | `TOF_Core` | Base `Object`, `GENERIC_VALUE`, `System`, `Exceptions`, `DynamicMemoryManager`, `LogManager`, `EventLoggerMessage`, strings, math, `IConfigurationSerializable` |
+| `TwinCAT.OpenFramework.Core` | `TOF_Core` | Base `Object`, `GENERIC_VALUE`, `System`, `Exceptions`, `DynamicMemoryManager`, `LogManager`, `Fixed*`/`Configurable*` EventLogger messages and alarms (`IEventLoggerMessage`, `IAlarm`, `AlarmGroup<N>`), strings, math, `IConfigurationSerializable` |
 | `TwinCAT.OpenFramework.Comparison` | `TOF_Comparison` | Equality and ordering comparers for `GENERIC_VALUE` |
 | `TwinCAT.OpenFramework.Collections` | `TOF_Collections` | `List`, `ByteList`, `Dictionary`, `UniqueDataSet`, `Queue`, `Stack`, enumerators |
 | `TwinCAT.OpenFramework.Tasks` | `TOF_Tasks` | Multi-cycle `Task`, `TaskQueue`, clean `STOPPING` shutdown |

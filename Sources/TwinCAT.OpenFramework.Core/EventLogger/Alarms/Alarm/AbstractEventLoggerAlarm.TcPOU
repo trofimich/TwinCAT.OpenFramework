@@ -1,0 +1,1401 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="AbstractEventLoggerAlarm" Id="{8e7594d4-6050-42c7-a834-f35c1ca17a6c}" SpecialFunc="None">
+    <Declaration><![CDATA[(*
+SPDX-FileCopyrightText: © 2026 Oleksandr Tiutyk <trofimich@gmail.com>
+SPDX-License-Identifier: MIT
+License: https://opensource.org/license/mit
+*)
+
+(*!
+<summary>Base implementation for operator alarms backed by Tc3_EventLogger.FB_TcAlarm.</summary>
+<description>
+Wraps FB_TcAlarm for single-task use with idempotent Raise, Clear, Confirm, and SetCondition transitions,
+I_TcArguments and JSON attribute support, and Online Change reattachment via FB_exit, FB_reinit, and
+FB_TcEventLogger.GetAlarmEx. This base class declares no FB_init so configurable descendants remain usable in
+arrays; concrete descendants initialize configuration through InitializeFixedAlarm or ConfigureAlarm. This
+class is non-copyable (no_assign) and must not be called directly. Active or unconfirmed alarms cannot be
+reconfigured or manually released until cleared and confirmed so native alarms are not orphaned in the
+EventLogger service. FB_exit releases the native handle directly without throwing exceptions. Concrete
+descendants must declare _ClassName in VAR_STAT and implement ClassName and SelfSize; descendants in another
+library must also override NamespaceName.
+</description>
+*)
+
+{attribute 'no_assign'}
+{attribute 'no_explicit_call' := 'do not call this function block directly'}
+FUNCTION_BLOCK ABSTRACT AbstractEventLoggerAlarm EXTENDS Object IMPLEMENTS IAlarm
+VAR
+	{attribute 'hide'}
+	_Configured : BOOL;
+	{attribute 'hide'}
+	_Created : BOOL;
+	{attribute 'hide'}
+	_ReattachAfterOnlineChange : BOOL;
+	{attribute 'hide'}
+	_WithConfirmation : BOOL;
+	{attribute 'hide'}
+	_EventEntry : Global.TcEventEntry;
+	_SourceInfo : Tc3_EventLogger.FB_TcSourceInfo;
+	{attribute 'hide'}
+	_Alarm : Tc3_EventLogger.FB_TcAlarm;
+	{attribute 'hide'}
+	_EventLogger : Tc3_EventLogger.FB_TcEventLogger;
+END_VAR]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[]]></ST>
+    </Implementation>
+    <Folder Name="Service methods" Id="{23d8939e-864a-4f01-9dfe-74aff039502a}" />
+    <Method Name="Clear" Id="{abfb5421-aa1f-4ab5-9cae-5a783173f4fe}">
+      <Declaration><![CDATA[(*!
+<summary>Clears the active alarm condition when raised.</summary>
+<description>
+Raises InvalidStateException when IsConfigured is FALSE. Idempotent no-op when the native alarm has not been
+created (and no Online Change reattach is pending) or when already cleared and no pending confirmation reset
+is requested. When resetConfirmation is TRUE on a cleared alarm that is still waiting for confirmation,
+attempts Clear with bResetConfirmation and falls back to Confirm if EventLogger rejects Clear in that state.
+</description>
+<param name="resetConfirmation">TRUE to also reset a pending confirmation state; FALSE to preserve it.</param>
+*)
+METHOD FINAL Clear
+VAR_INPUT
+	resetConfirmation : BOOL := FALSE;
+END_VAR
+VAR
+	result : HRESULT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[DynamicMemoryManager.RaiseIfAllocationFailed();
+EnsureConfigured();
+
+IF NOT _Created
+	AND_THEN NOT _ReattachAfterOnlineChange
+THEN
+	RETURN;
+END_IF
+
+IF NOT _Created THEN
+	ensureCreated();
+END_IF
+
+IF _Alarm.bRaised THEN
+	result := _Alarm.Clear(nTimeStamp := 0, bResetConfirmation := resetConfirmation);
+
+	IF result <> Tc3_Module.S_OK THEN
+		throwNativeFailure(
+			sourcePOUName := __POUNAME(),
+			sourcePosition := __POSITION(),
+			operationName := "FB_TcAlarm.Clear",
+			result := result
+		);
+	END_IF
+
+	RETURN;
+END_IF
+
+IF resetConfirmation
+	AND_THEN (_Alarm.eConfirmationState = Global.TcEventConfirmationState.WaitForConfirmation)
+THEN
+	result := _Alarm.Clear(nTimeStamp := 0, bResetConfirmation := TRUE);
+
+	IF result <> Tc3_Module.S_OK THEN
+		IF _Alarm.eConfirmationState = Global.TcEventConfirmationState.WaitForConfirmation THEN
+			result := _Alarm.Confirm(nTimeStamp := 0);
+
+			IF result <> Tc3_Module.S_OK THEN
+				throwNativeFailure(
+					sourcePOUName := __POUNAME(),
+					sourcePosition := __POSITION(),
+					operationName := "FB_TcAlarm.Confirm",
+					result := result
+				);
+			END_IF
+		ELSE
+			throwNativeFailure(
+				sourcePOUName := __POUNAME(),
+				sourcePosition := __POSITION(),
+				operationName := "FB_TcAlarm.Clear",
+				result := result
+			);
+		END_IF
+	END_IF
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="ClearArguments" Id="{b369db85-e025-4236-897f-43970698f6ca}">
+      <Declaration><![CDATA[(*!
+<summary>Clears arguments on the native alarm when it has been created.</summary>
+<description>
+Idempotent no-op if the native alarm has not been created yet. Raises if the terminal allocation-failure
+latch is set or if FB_TcAlarm.ipArguments returns null on a created alarm.
+</description>
+*)
+METHOD FINAL ClearArguments
+VAR
+	formattedMessage : ERROR_MESSAGE;
+	localArguments : Tc3_EventLogger.I_TcArguments;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[DynamicMemoryManager.RaiseIfAllocationFailed();
+
+IF NOT _Created THEN
+	RETURN;
+END_IF
+
+localArguments := _Alarm.ipArguments;
+
+IF localArguments = 0 THEN
+	formattedMessage := WideStrings.Concat255(
+		"Alarm ",
+		TO_WSTRING(ClassName),
+		": FB_TcAlarm.ipArguments returned null."
+	);
+
+	Exceptions.ThrowStandard(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := formattedMessage
+	);
+END_IF
+
+localArguments.Clear();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="ConfigureAlarm" Id="{3ede3c45-f1f4-4285-ab7c-7853cfcf6755}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*!
+<summary>Applies event entry, confirmation mode, and source overrides when inactive and confirmed.</summary>
+<description>
+Reattaches first if an Online Change reattach is pending and raises InvalidStateException without mutating
+state if the alarm is currently raised or waiting for confirmation. Releases any created native alarm handle
+before updating fields. Preserves the initial _SourceInfo symbol path on first configuration; clears and
+resets _SourceInfo to defaults on subsequent calls, clearing any previously set SourceGuid.
+</description>
+<param name="eventEntry">Event definition used when creating the native alarm.</param>
+<param name="withConfirmation">TRUE when the alarm requires explicit operator confirmation.</param>
+<param name="sourceName">Custom source name, or empty to preserve the TwinCAT default symbol path.</param>
+<param name="sourceId">Custom source identifier, or 0 to preserve the default source ID.</param>
+*)
+METHOD PROTECTED FINAL ConfigureAlarm
+VAR_INPUT
+	eventEntry : Global.TcEventEntry;
+	withConfirmation : BOOL;
+	sourceName : STRING(255);
+	sourceId : UDINT;
+END_VAR
+VAR
+	errorMessage : ERROR_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[DynamicMemoryManager.RaiseIfAllocationFailed();
+
+IF _ReattachAfterOnlineChange
+	AND_THEN NOT _Created
+THEN
+	ensureCreated();
+END_IF
+
+IF THIS^.IsActiveOrUnconfirmed THEN
+	errorMessage := "Cannot reconfigure an active or unconfirmed alarm.";
+
+	Exceptions.ThrowInvalidState(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := errorMessage
+	);
+END_IF
+
+IF _Created THEN
+	Release();
+END_IF
+
+IF _Configured THEN
+	_SourceInfo.Clear();
+	_SourceInfo.ResetToDefault();
+END_IF
+
+IF sourceName <> '' THEN
+	_SourceInfo.sName := sourceName;
+END_IF
+
+IF sourceId <> 0 THEN
+	_SourceInfo.nId := sourceId;
+END_IF
+
+_EventEntry := eventEntry;
+_WithConfirmation := withConfirmation;
+_Configured := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="Confirm" Id="{cd07353d-5eef-49f3-bb8d-085c1fe73cf7}">
+      <Declaration><![CDATA[(*!
+<summary>Confirms (acknowledges) the alarm when confirmation is pending.</summary>
+<description>
+Raises InvalidStateException when IsConfigured is FALSE. Transitions WaitForConfirmation to Confirmed
+without clearing an active condition or resetting equipment. Idempotent no-op when not yet created (and no
+Online Change reattach is pending) or when ConfirmationState is not WaitForConfirmation.
+</description>
+*)
+METHOD FINAL Confirm
+VAR
+	result : HRESULT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[DynamicMemoryManager.RaiseIfAllocationFailed();
+EnsureConfigured();
+
+IF NOT _Created
+	AND_THEN NOT _ReattachAfterOnlineChange
+THEN
+	RETURN;
+END_IF
+
+IF NOT _Created THEN
+	ensureCreated();
+END_IF
+
+IF _Alarm.eConfirmationState <> Global.TcEventConfirmationState.WaitForConfirmation THEN
+	RETURN;
+END_IF
+
+result := _Alarm.Confirm(nTimeStamp := 0);
+
+IF result <> Tc3_Module.S_OK THEN
+	throwNativeFailure(
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		operationName := "FB_TcAlarm.Confirm",
+		result := result
+	);
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="ConfirmationState" Id="{480ac72c-4d9e-44fb-9235-1e01b8734176}">
+      <Declaration><![CDATA[(*!
+<summary>Reports the current confirmation state of the alarm.</summary>
+<description>
+Reads FB_TcAlarm.eConfirmationState when created. Before creation, returns Reset when WithConfirmation is
+TRUE and NotRequired otherwise.
+</description>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL ConfirmationState : Global.TcEventConfirmationState]]></Declaration>
+      <Get Name="Get" Id="{bdbb9f1f-e99d-4a90-88b7-676baf690547}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[IF _Created THEN
+	ConfirmationState := _Alarm.eConfirmationState;
+ELSE
+	ConfirmationState := SEL(
+		_WithConfirmation,
+		Global.TcEventConfirmationState.NotRequired,
+		Global.TcEventConfirmationState.Reset
+	);
+END_IF]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="EnsureConfigured" Id="{f193ca4d-c927-47af-a585-2cf3f535cbc2}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*!
+<summary>Raises InvalidStateException when this alarm has not been configured yet.</summary>
+*)
+METHOD PROTECTED FINAL EnsureConfigured
+VAR
+	errorMessage : ERROR_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _Configured THEN
+	RETURN;
+END_IF
+
+errorMessage := "Alarm is not configured.";
+
+Exceptions.ThrowInvalidState(
+	sourceNamespaceName := NamespaceName,
+	sourceClassName := ClassName,
+	sourcePOUName := __POUNAME(),
+	sourcePosition := __POSITION(),
+	message := errorMessage
+);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="ensureCreated" Id="{315d5bd0-0b2f-4bc1-b1bd-7eaa3d2e5ff6}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Reattaches after Online Change when pending, or creates the native alarm lazily. *)
+METHOD PRIVATE ensureCreated
+VAR
+	result : HRESULT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[DynamicMemoryManager.RaiseIfAllocationFailed();
+
+IF _Created THEN
+	RETURN;
+END_IF
+
+IF _ReattachAfterOnlineChange THEN
+	result := _EventLogger.GetAlarmEx(
+		stEventEntry := _EventEntry,
+		ipSourceInfo := _SourceInfo,
+		fbAlarm := _Alarm
+	);
+
+	_ReattachAfterOnlineChange := FALSE;
+
+	IF result = Tc3_Module.S_OK THEN
+		_Created := TRUE;
+		RETURN;
+	END_IF
+END_IF
+
+result := _Alarm.CreateEx(
+	stEventEntry := _EventEntry,
+	bWithConfirmation := _WithConfirmation,
+	ipSourceInfo := _SourceInfo
+);
+
+IF result <> Tc3_Module.S_OK THEN
+	throwNativeFailure(
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		operationName := "FB_TcAlarm.CreateEx",
+		result := result
+	);
+END_IF
+
+_Created := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="EventEntry" Id="{87013dad-4764-4956-acce-4374569dc5dc}">
+      <Declaration><![CDATA[(*!
+<summary>Provides the configured event entry used to create the native alarm without copying.</summary>
+<description>
+Borrowed read-only reference valid throughout the instance lifetime. Do not modify the referenced value:
+ST does not enforce read-only access, and mutating it desynchronizes cached configuration from the native
+alarm. This is a live view that reflects subsequent reconfiguration.
+</description>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL EventEntry : REFERENCE TO Global.TcEventEntry]]></Declaration>
+      <Get Name="Get" Id="{71dccc17-e6df-4834-a005-217c651a83da}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[EventEntry REF= _EventEntry;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="FB_exit" Id="{27e2b9ab-e5b6-46f5-b870-e6583878851f}">
+      <Declaration><![CDATA[(*!
+<summary>Releases the native alarm handle during destruction or Online Change relocation.</summary>
+<description>
+When bInCopyCode is TRUE and the alarm was created, sets the reattachment flag before releasing the old
+handle so the relocated copy can reattach via FB_TcEventLogger.GetAlarmEx in FB_reinit without losing
+active or unconfirmed alarm state. Never raises exceptions.
+</description>
+<param name="bInCopyCode">TRUE: the exit method is called for exiting an instance that is copied afterwards (online change).</param>
+*)
+METHOD FB_exit : BOOL
+VAR_INPUT
+	bInCopyCode : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _Created THEN
+	IF bInCopyCode THEN
+		_ReattachAfterOnlineChange := TRUE;
+	END_IF
+
+	_Alarm.Release();
+	_Created := FALSE;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="FB_reinit" Id="{c0a673a6-35fd-4e85-840c-c749aca1297f}">
+      <Declaration><![CDATA[(*!
+<summary>Reattaches to the live EventLogger alarm after Online Change relocation when needed.</summary>
+<description>
+Executes the no-throw reattachment helper only when a prior Online Change exit flagged a created alarm for
+reattachment. Never raises exceptions.
+</description>
+*)
+METHOD FB_reinit : BOOL]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _ReattachAfterOnlineChange THEN
+	tryEnsureCreated();
+END_IF
+
+FB_reinit := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="InitializeFixedAlarm" Id="{dfb319aa-eb73-4688-bd40-10063970cd51}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*!
+<summary>Stores eventEntry and confirmation mode without creating the native handle or throwing.</summary>
+<description>
+Intended for concrete FB_init implementations when bInCopyCode is FALSE. Preserves the default TwinCAT ADS
+symbol path in _SourceInfo.
+</description>
+<param name="eventEntry">Event definition used when creating the native alarm.</param>
+<param name="withConfirmation">TRUE when the alarm requires explicit operator confirmation.</param>
+*)
+METHOD PROTECTED FINAL InitializeFixedAlarm
+VAR_INPUT
+	eventEntry : Global.TcEventEntry;
+	withConfirmation : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_EventEntry := eventEntry;
+_WithConfirmation := withConfirmation;
+_Configured := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="IsActiveOrUnconfirmed" Id="{5d4d6b21-6a96-46a4-b8a6-8891d903db07}">
+      <Declaration><![CDATA[(*!
+<summary>Reports whether the alarm is currently raised or waiting for confirmation.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL IsActiveOrUnconfirmed : BOOL]]></Declaration>
+      <Get Name="Get" Id="{a2777e0a-3dec-4cca-a454-f32d241761a6}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[IsActiveOrUnconfirmed := THIS^.IsRaised OR_ELSE THIS^.IsWaitingForConfirmation;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="isBlankString255" Id="{bf7db7b6-ad7e-47b4-bf39-b22a79b12530}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Returns TRUE when value is empty or contains only ASCII whitespace bytes before the null terminator. *)
+METHOD PRIVATE isBlankString255 : BOOL
+VAR_INPUT
+	value : STRING(255);
+END_VAR
+VAR
+	i : INT;
+	currentByte : BYTE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[isBlankString255 := TRUE;
+
+FOR i := 0 TO 255 DO
+	currentByte := value[i];
+
+	IF currentByte = 0 THEN
+		RETURN;
+	END_IF
+
+	IF currentByte <> 16#20
+		AND_THEN currentByte <> 16#09
+		AND_THEN currentByte <> 16#0A
+		AND_THEN currentByte <> 16#0B
+		AND_THEN currentByte <> 16#0C
+		AND_THEN currentByte <> 16#0D
+	THEN
+		isBlankString255 := FALSE;
+		RETURN;
+	END_IF
+END_FOR]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="IsConfigured" Id="{7b5daace-8dba-4dba-88dc-617a3acf5078}">
+      <Declaration><![CDATA[(*!
+<summary>Reports whether this alarm has valid event-entry configuration and is ready for use.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL IsConfigured : BOOL]]></Declaration>
+      <Get Name="Get" Id="{8142db12-73b5-41db-b72f-7a7325167eb4}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[IsConfigured := _Configured;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="IsCreated" Id="{7f32b9ff-8309-4c92-8ebc-89f91f282b14}">
+      <Declaration><![CDATA[(*!
+<summary>Reports whether the underlying native FB_TcAlarm handle is currently created or attached.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL IsCreated : BOOL]]></Declaration>
+      <Get Name="Get" Id="{2d441bd9-6d26-4c7e-aa0d-eaed163153e4}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[IsCreated := _Created;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="IsRaised" Id="{e0c4d36b-8547-42c5-a439-4ee84b6c2d63}">
+      <Declaration><![CDATA[(*!
+<summary>Reports whether the alarm condition is currently active.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL IsRaised : BOOL]]></Declaration>
+      <Get Name="Get" Id="{19ce0325-0bc9-413b-945c-fc3c6f4e1e0e}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[IsRaised := _Created AND_THEN _Alarm.bRaised;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="IsWaitingForConfirmation" Id="{03ef6bdf-9d90-409e-bf62-9b04768b9f22}">
+      <Declaration><![CDATA[(*!
+<summary>Reports whether ConfirmationState equals WaitForConfirmation.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL IsWaitingForConfirmation : BOOL]]></Declaration>
+      <Get Name="Get" Id="{358e7ff9-e7b0-4f69-bc70-29fd6984daa8}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[IsWaitingForConfirmation := _Created
+	AND_THEN (_Alarm.eConfirmationState = Global.TcEventConfirmationState.WaitForConfirmation);]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="NamespaceName" Id="{52513498-ed21-4e77-8d8b-9483c390b11c}">
+      <Declaration><![CDATA[(*!
+<summary>Provides the library namespace used in diagnostics.</summary>
+<description>
+Borrowed read-only reference to the compiler-initialized library namespace; no ownership transfer. Descendants
+in another library must override this property.
+</description>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{1d22b396-7031-4518-b469-a974af82a43d}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[NamespaceName REF= CurrentNamespace.Name;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="PrepareArguments" Id="{d9c15947-5161-4940-8a56-e3d4ff1d26b8}">
+      <Declaration><![CDATA[(*!
+<summary>Ensures the native alarm exists, clears its arguments, and returns the argument interface.</summary>
+<description>
+Callers may chain Add methods on the returned I_TcArguments interface before calling Raise. Raises
+InvalidStateException when IsConfigured is FALSE. Raises if the terminal allocation-failure latch is set,
+native creation fails, or FB_TcAlarm.ipArguments returns null. Do not retain the returned interface past
+Release, reconfiguration, or FB_exit.
+</description>
+*)
+METHOD FINAL PrepareArguments : Tc3_EventLogger.I_TcArguments
+VAR
+	formattedMessage : ERROR_MESSAGE;
+	localArguments : Tc3_EventLogger.I_TcArguments;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[DynamicMemoryManager.RaiseIfAllocationFailed();
+EnsureConfigured();
+ensureCreated();
+localArguments := _Alarm.ipArguments;
+
+IF localArguments = 0 THEN
+	formattedMessage := WideStrings.Concat255(
+		"Alarm ",
+		TO_WSTRING(ClassName),
+		": FB_TcAlarm.ipArguments returned null."
+	);
+
+	Exceptions.ThrowStandard(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := formattedMessage
+	);
+END_IF
+
+localArguments.Clear();
+PrepareArguments := localArguments;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="Raise" Id="{10731f9e-351e-48f3-b9f7-ffaf91147d84}">
+      <Declaration><![CDATA[(*!
+<summary>Raises the alarm when the condition is not already active.</summary>
+<description>
+Raises InvalidStateException when IsConfigured is FALSE. Idempotent while IsRaised is TRUE so cyclic calls
+do not trigger ADS_E_INVALIDSTATE or clear an existing confirmation for the same active occurrence.
+</description>
+*)
+METHOD FINAL Raise
+VAR
+	result : HRESULT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[DynamicMemoryManager.RaiseIfAllocationFailed();
+EnsureConfigured();
+ensureCreated();
+
+IF _Alarm.bRaised THEN
+	RETURN;
+END_IF
+
+result := _Alarm.Raise(nTimeStamp := 0);
+
+IF result <> Tc3_Module.S_OK THEN
+	throwNativeFailure(
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		operationName := "FB_TcAlarm.Raise",
+		result := result
+	);
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="Release" Id="{d465ec6a-0304-4648-b019-f04d2b55c6fe}">
+      <Declaration><![CDATA[(*!
+<summary>Releases the native FB_TcAlarm handle when the alarm is inactive and confirmed.</summary>
+<description>
+Reattaches first if an Online Change reattach is pending. Raises InvalidStateException if the alarm is
+active or waiting for confirmation so the native alarm cannot be orphaned. Idempotent no-op when not
+created.
+</description>
+*)
+METHOD FINAL Release
+VAR
+	errorMessage : ERROR_MESSAGE;
+	result : HRESULT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _ReattachAfterOnlineChange
+	AND_THEN NOT _Created
+THEN
+	ensureCreated();
+END_IF
+
+IF NOT _Created THEN
+	RETURN;
+END_IF
+
+IF THIS^.IsActiveOrUnconfirmed THEN
+	errorMessage := "Cannot release an active or unconfirmed alarm; clear and confirm it first.";
+
+	Exceptions.ThrowInvalidState(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := errorMessage
+	);
+END_IF
+
+result := _Alarm.Release();
+_Created := FALSE;
+
+IF result <> Tc3_Module.S_OK THEN
+	throwNativeFailure(
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		operationName := "FB_TcAlarm.Release",
+		result := result
+	);
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="SetAlarmSourceGuid" Id="{0692f288-788b-4acc-89cc-0113951ebcb0}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*!
+<summary>Updates the configured source GUID on a configured, inactive, confirmed alarm.</summary>
+<description>
+Checks the terminal allocation-failure latch and requires IsConfigured to be TRUE. Reattaches first if an
+Online Change reattach is pending, raises InvalidStateException without mutating state if the alarm is
+active or waiting for confirmation, and releases any created native alarm handle before updating
+FB_TcSourceInfo.guid.
+</description>
+<param name="sourceGuid">GUID stored in FB_TcSourceInfo.guid for subsequent alarm creation.</param>
+*)
+METHOD PROTECTED FINAL SetAlarmSourceGuid
+VAR_INPUT
+	sourceGuid : Global.GUID;
+END_VAR
+VAR
+	errorMessage : ERROR_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[DynamicMemoryManager.RaiseIfAllocationFailed();
+EnsureConfigured();
+
+IF _ReattachAfterOnlineChange
+	AND_THEN NOT _Created
+THEN
+	ensureCreated();
+END_IF
+
+IF THIS^.IsActiveOrUnconfirmed THEN
+	errorMessage := "Cannot reconfigure an active or unconfirmed alarm.";
+
+	Exceptions.ThrowInvalidState(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := errorMessage
+	);
+END_IF
+
+IF _Created THEN
+	Release();
+END_IF
+
+_SourceInfo.guid := sourceGuid;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="SetCondition" Id="{9e956385-a12c-43c2-bd2a-ebe80a8044d9}">
+      <Declaration><![CDATA[(*!
+<summary>Synchronizes the alarm with a boolean fault condition.</summary>
+<description>
+Calls Raise when isActive is TRUE and Clear with resetConfirmation set to FALSE when isActive is FALSE so
+fleeting alarms retain WaitForConfirmation until confirmed. Raises InvalidStateException for both TRUE and
+FALSE when IsConfigured is FALSE so missing configuration fails fast on the first scan.
+</description>
+<param name="isActive">TRUE when the fault condition is active; FALSE when it is cleared.</param>
+*)
+METHOD FINAL SetCondition
+VAR_INPUT
+	isActive : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF isActive THEN
+	Raise();
+ELSE
+	Clear(resetConfirmation := FALSE);
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="SetJsonAttribute" Id="{1206cafa-450b-4e52-b38d-a8ce42a636f6}">
+      <Declaration><![CDATA[(*!
+<summary>Sets the JSON payload attribute on the native alarm, creating it lazily if needed.</summary>
+<description>
+Raises InvalidStateException when IsConfigured is FALSE. Rejects empty or whitespace-only jsonAttribute
+before creating the native alarm by raising ArgumentValueNotSupportedException. Raises if the terminal
+allocation-failure latch is set, creation fails, or FB_TcAlarm.SetJsonAttribute returns a non-S_OK HRESULT.
+</description>
+<param name="jsonAttribute">Non-blank JSON text supplied to FB_TcAlarm.SetJsonAttribute.</param>
+*)
+METHOD FINAL SetJsonAttribute
+VAR_INPUT
+	jsonAttribute : STRING(255);
+END_VAR
+VAR
+	result : HRESULT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[DynamicMemoryManager.RaiseIfAllocationFailed();
+EnsureConfigured();
+
+IF isBlankString255(value := jsonAttribute) THEN
+	Exceptions.ThrowArgumentValueNotSupported(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		argumentName := 'jsonAttribute',
+		argumentValue := jsonAttribute
+	);
+END_IF
+
+ensureCreated();
+result := _Alarm.SetJsonAttribute(sJsonAttribute := jsonAttribute);
+
+IF result <> Tc3_Module.S_OK THEN
+	throwNativeFailure(
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		operationName := "FB_TcAlarm.SetJsonAttribute",
+		result := result
+	);
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="Severity" Id="{8b8d3130-c5cd-4248-83ce-033bb5324155}">
+      <Declaration><![CDATA[(*!
+<summary>Returns the severity from the configured event entry.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL Severity : Global.TcEventSeverity]]></Declaration>
+      <Get Name="Get" Id="{26ebee7d-7071-4a58-a042-e5c54e7d4011}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[Severity := _EventEntry.eSeverity;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="SourceGuid" Id="{410d8094-1d16-4812-9b36-3adda443dcf4}">
+      <Declaration><![CDATA[(*!
+<summary>Returns the GUID stored in the configured source information.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL SourceGuid : Global.GUID]]></Declaration>
+      <Get Name="Get" Id="{4ae61049-1ebb-42c5-b9be-e3c8ef296a18}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[SourceGuid := _SourceInfo.guid;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="SourceId" Id="{4f0db324-0692-414f-ad06-78bbfbb41281}">
+      <Declaration><![CDATA[(*!
+<summary>Returns the source identifier stored in the configured source information.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL SourceId : UDINT]]></Declaration>
+      <Get Name="Get" Id="{50dceee9-72a4-46b9-a3a9-4ea1c9a4b0f8}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[SourceId := _SourceInfo.nId;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="SourceName" Id="{62947af1-8931-48d2-8f05-d2425215c4d4}">
+      <Declaration><![CDATA[(*!
+<summary>Returns the source name stored in the configured source information.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL SourceName : STRING(255)]]></Declaration>
+      <Get Name="Get" Id="{39524c35-7afa-41e2-9258-84ef2217fe9e}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[SourceName := _SourceInfo.sName;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="throwNativeFailure" Id="{a79a768e-ad08-46ae-bd27-31571d6ac6e6}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Formats a hex HRESULT diagnostic and throws StandardException with the HRESULT as errorCode. *)
+METHOD PRIVATE throwNativeFailure
+VAR_INPUT
+	sourcePOUName : STRING(128);
+	sourcePosition : STRING;
+	operationName : WSTRING(80);
+	result : HRESULT;
+END_VAR
+VAR
+	formattedMessage : ERROR_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[formattedMessage := WideStrings.Concat255(
+	"Alarm ",
+	TO_WSTRING(ClassName),
+	": ",
+	operationName,
+	" failed with HRESULT = 0x",
+	TO_WSTRING(Tc2_Utilities.DWORD_TO_HEXSTR(in := TO_DWORD(result), iPrecision := 8, bLoCase := FALSE))
+);
+
+Exceptions.ThrowStandard(
+	sourceNamespaceName := NamespaceName,
+	sourceClassName := ClassName,
+	sourcePOUName := sourcePOUName,
+	sourcePosition := sourcePosition,
+	message := formattedMessage,
+	errorCode := TO_UDINT(result)
+);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="TryClear" Id="{a2ac8dcd-4823-4c88-a441-eaf94dad75ad}">
+      <Declaration><![CDATA[(*!
+<summary>Attempts to clear the alarm condition without throwing exceptions.</summary>
+<description>
+Follows the Clear transition rules. Returns FALSE when IsConfigured is FALSE, and on native failure,
+terminal allocation failure, or caught exception. Returns TRUE on success or idempotent no-op.
+</description>
+<param name="resetConfirmation">TRUE to also reset a pending confirmation state; FALSE to preserve it.</param>
+*)
+METHOD FINAL TryClear : BOOL
+VAR_INPUT
+	resetConfirmation : BOOL := FALSE;
+END_VAR
+VAR
+	result : HRESULT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[__TRY
+	IF DynamicMemoryManager.HasAllocationFailed
+		OR_ELSE NOT _Configured
+	THEN
+		RETURN;
+	END_IF
+
+	IF NOT _Created
+		AND_THEN NOT _ReattachAfterOnlineChange
+	THEN
+		TryClear := TRUE;
+		RETURN;
+	END_IF
+
+	IF NOT _Created
+		AND_THEN NOT tryEnsureCreated()
+	THEN
+		RETURN;
+	END_IF
+
+	IF _Alarm.bRaised THEN
+		result := _Alarm.Clear(nTimeStamp := 0, bResetConfirmation := resetConfirmation);
+		TryClear := result = Tc3_Module.S_OK AND_THEN NOT DynamicMemoryManager.HasAllocationFailed;
+		RETURN;
+	END_IF
+
+	IF resetConfirmation
+		AND_THEN (_Alarm.eConfirmationState = Global.TcEventConfirmationState.WaitForConfirmation)
+	THEN
+		result := _Alarm.Clear(nTimeStamp := 0, bResetConfirmation := TRUE);
+
+		IF result <> Tc3_Module.S_OK
+			AND_THEN (_Alarm.eConfirmationState = Global.TcEventConfirmationState.WaitForConfirmation)
+		THEN
+			result := _Alarm.Confirm(nTimeStamp := 0);
+		END_IF
+
+		TryClear := result = Tc3_Module.S_OK AND_THEN NOT DynamicMemoryManager.HasAllocationFailed;
+		RETURN;
+	END_IF
+
+	TryClear := NOT DynamicMemoryManager.HasAllocationFailed;
+__CATCH
+	TryClear := FALSE;
+__ENDTRY]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="TryClearArguments" Id="{76a6c1ff-eb01-42bc-a8e7-31bd2484eb53}">
+      <Declaration><![CDATA[(*!
+<summary>Attempts to clear arguments on the native alarm without throwing exceptions.</summary>
+<description>
+Returns FALSE if the terminal allocation-failure latch is set, FB_TcAlarm.ipArguments returns null, or an
+exception is caught. Returns TRUE as an idempotent no-op when IsCreated is FALSE.
+</description>
+*)
+METHOD FINAL TryClearArguments : BOOL
+VAR
+	localArguments : Tc3_EventLogger.I_TcArguments;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[__TRY
+	IF DynamicMemoryManager.HasAllocationFailed THEN
+		RETURN;
+	END_IF
+
+	IF NOT _Created THEN
+		TryClearArguments := TRUE;
+		RETURN;
+	END_IF
+
+	localArguments := _Alarm.ipArguments;
+
+	IF localArguments = 0 OR_ELSE DynamicMemoryManager.HasAllocationFailed THEN
+		RETURN;
+	END_IF
+
+	localArguments.Clear();
+	TryClearArguments := NOT DynamicMemoryManager.HasAllocationFailed;
+__CATCH
+	TryClearArguments := FALSE;
+__ENDTRY]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="TryConfigureAlarm" Id="{a7cdc656-0e0b-400e-a399-15e871334f91}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*!
+<summary>Attempts to configure or reconfigure the alarm without throwing exceptions.</summary>
+<description>
+Never throws. Returns FALSE without mutating event entry, confirmation mode, or source information when the
+terminal allocation-failure latch is set, reattachment fails, the alarm is active or waiting for
+confirmation, releasing an existing native handle fails, or an exception is caught. Preserves the initial
+_SourceInfo symbol path on first configuration; resets _SourceInfo to defaults on subsequent calls.
+</description>
+<param name="eventEntry">Event definition used when creating the native alarm.</param>
+<param name="withConfirmation">TRUE when the alarm requires explicit operator confirmation.</param>
+<param name="sourceName">Custom source name, or empty to preserve the TwinCAT default symbol path.</param>
+<param name="sourceId">Custom source identifier, or 0 to preserve the default source ID.</param>
+*)
+METHOD PROTECTED FINAL TryConfigureAlarm : BOOL
+VAR_INPUT
+	eventEntry : Global.TcEventEntry;
+	withConfirmation : BOOL;
+	sourceName : STRING(255);
+	sourceId : UDINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[__TRY
+	IF DynamicMemoryManager.HasAllocationFailed THEN
+		RETURN;
+	END_IF
+
+	IF _ReattachAfterOnlineChange
+		AND_THEN NOT _Created
+		AND_THEN NOT tryEnsureCreated()
+	THEN
+		RETURN;
+	END_IF
+
+	IF THIS^.IsActiveOrUnconfirmed THEN
+		RETURN;
+	END_IF
+
+	IF _Created
+		AND_THEN NOT TryRelease()
+	THEN
+		RETURN;
+	END_IF
+
+	IF _Configured THEN
+		_SourceInfo.Clear();
+		_SourceInfo.ResetToDefault();
+	END_IF
+
+	IF sourceName <> '' THEN
+		_SourceInfo.sName := sourceName;
+	END_IF
+
+	IF sourceId <> 0 THEN
+		_SourceInfo.nId := sourceId;
+	END_IF
+
+	_EventEntry := eventEntry;
+	_WithConfirmation := withConfirmation;
+	_Configured := TRUE;
+	TryConfigureAlarm := NOT DynamicMemoryManager.HasAllocationFailed;
+__CATCH
+	TryConfigureAlarm := FALSE;
+__ENDTRY]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="TryConfirm" Id="{888206dc-0eff-46d5-8914-927b36deda5e}">
+      <Declaration><![CDATA[(*!
+<summary>Attempts to confirm the alarm without throwing exceptions.</summary>
+<description>
+Returns FALSE when IsConfigured is FALSE, and on native failure, terminal allocation failure, or caught
+exception. Returns TRUE on success or idempotent no-op.
+</description>
+*)
+METHOD FINAL TryConfirm : BOOL
+VAR
+	result : HRESULT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[__TRY
+	IF DynamicMemoryManager.HasAllocationFailed
+		OR_ELSE NOT _Configured
+	THEN
+		RETURN;
+	END_IF
+
+	IF NOT _Created
+		AND_THEN NOT _ReattachAfterOnlineChange
+	THEN
+		TryConfirm := TRUE;
+		RETURN;
+	END_IF
+
+	IF NOT _Created
+		AND_THEN NOT tryEnsureCreated()
+	THEN
+		RETURN;
+	END_IF
+
+	IF _Alarm.eConfirmationState <> Global.TcEventConfirmationState.WaitForConfirmation THEN
+		TryConfirm := NOT DynamicMemoryManager.HasAllocationFailed;
+		RETURN;
+	END_IF
+
+	result := _Alarm.Confirm(nTimeStamp := 0);
+	TryConfirm := result = Tc3_Module.S_OK AND_THEN NOT DynamicMemoryManager.HasAllocationFailed;
+__CATCH
+	TryConfirm := FALSE;
+__ENDTRY]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="tryEnsureCreated" Id="{2d6a8d8a-f810-45f0-ab20-5e808ae9423a}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* No-throw reattachment/creation helper respecting the terminal allocation-failure latch. *)
+METHOD PRIVATE tryEnsureCreated : BOOL
+VAR
+	result : HRESULT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF DynamicMemoryManager.HasAllocationFailed THEN
+	RETURN;
+END_IF
+
+IF _Created THEN
+	tryEnsureCreated := TRUE;
+	RETURN;
+END_IF
+
+IF _ReattachAfterOnlineChange THEN
+	result := _EventLogger.GetAlarmEx(
+		stEventEntry := _EventEntry,
+		ipSourceInfo := _SourceInfo,
+		fbAlarm := _Alarm
+	);
+
+	_ReattachAfterOnlineChange := FALSE;
+
+	IF DynamicMemoryManager.HasAllocationFailed THEN
+		RETURN;
+	END_IF
+
+	IF result = Tc3_Module.S_OK THEN
+		_Created := TRUE;
+		tryEnsureCreated := TRUE;
+		RETURN;
+	END_IF
+END_IF
+
+result := _Alarm.CreateEx(
+	stEventEntry := _EventEntry,
+	bWithConfirmation := _WithConfirmation,
+	ipSourceInfo := _SourceInfo
+);
+
+IF result <> Tc3_Module.S_OK OR_ELSE DynamicMemoryManager.HasAllocationFailed THEN
+	RETURN;
+END_IF
+
+_Created := TRUE;
+tryEnsureCreated := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="TryPrepareArguments" Id="{4fe3e0b4-2d27-457d-baeb-09beee48ca51}">
+      <Declaration><![CDATA[(*!
+<summary>Attempts to ensure the native alarm exists, clear its arguments, and return the interface.</summary>
+<description>
+Never throws. Sets arguments to 0 on failure. Returns FALSE when IsConfigured is FALSE, the terminal
+allocation-failure latch is set, creation fails, FB_TcAlarm.ipArguments returns null, or an exception is
+caught.
+</description>
+<param name="arguments">Receives the cleared I_TcArguments interface on success, or 0 on failure.</param>
+*)
+METHOD FINAL TryPrepareArguments : BOOL
+VAR_OUTPUT
+	arguments : Tc3_EventLogger.I_TcArguments;
+END_VAR
+VAR
+	localArguments : Tc3_EventLogger.I_TcArguments;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[arguments := 0;
+
+__TRY
+	IF DynamicMemoryManager.HasAllocationFailed
+		OR_ELSE NOT _Configured
+	THEN
+		RETURN;
+	END_IF
+
+	IF NOT tryEnsureCreated() THEN
+		RETURN;
+	END_IF
+
+	localArguments := _Alarm.ipArguments;
+
+	IF localArguments = 0 OR_ELSE DynamicMemoryManager.HasAllocationFailed THEN
+		RETURN;
+	END_IF
+
+	localArguments.Clear();
+
+	IF DynamicMemoryManager.HasAllocationFailed THEN
+		RETURN;
+	END_IF
+
+	arguments := localArguments;
+	TryPrepareArguments := TRUE;
+__CATCH
+	arguments := 0;
+	TryPrepareArguments := FALSE;
+__ENDTRY]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="TryRaise" Id="{8396a3c9-9d5b-40ee-bfc6-1736296bed08}">
+      <Declaration><![CDATA[(*!
+<summary>Attempts to raise the alarm without throwing exceptions.</summary>
+<description>
+Returns FALSE when IsConfigured is FALSE, and on native failure, terminal allocation failure, or caught
+exception. Returns TRUE on success or when IsRaised is already TRUE.
+</description>
+*)
+METHOD FINAL TryRaise : BOOL
+VAR
+	result : HRESULT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[__TRY
+	IF DynamicMemoryManager.HasAllocationFailed
+		OR_ELSE NOT _Configured
+	THEN
+		RETURN;
+	END_IF
+
+	IF NOT tryEnsureCreated() THEN
+		RETURN;
+	END_IF
+
+	IF _Alarm.bRaised THEN
+		TryRaise := NOT DynamicMemoryManager.HasAllocationFailed;
+		RETURN;
+	END_IF
+
+	result := _Alarm.Raise(nTimeStamp := 0);
+	TryRaise := result = Tc3_Module.S_OK AND_THEN NOT DynamicMemoryManager.HasAllocationFailed;
+__CATCH
+	TryRaise := FALSE;
+__ENDTRY]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="TryRelease" Id="{48288732-5775-4761-8781-8b07f83c61b6}">
+      <Declaration><![CDATA[(*!
+<summary>Attempts to release the native FB_TcAlarm handle without throwing exceptions.</summary>
+<description>
+Returns FALSE if the terminal allocation-failure latch is set, reattachment fails, the alarm is active or
+waiting for confirmation, or an exception is caught. Returns TRUE as an idempotent no-op when not created.
+</description>
+*)
+METHOD FINAL TryRelease : BOOL
+VAR
+	result : HRESULT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[__TRY
+	IF DynamicMemoryManager.HasAllocationFailed THEN
+		RETURN;
+	END_IF
+
+	IF _ReattachAfterOnlineChange
+		AND_THEN NOT _Created
+		AND_THEN NOT tryEnsureCreated()
+	THEN
+		RETURN;
+	END_IF
+
+	IF NOT _Created THEN
+		TryRelease := TRUE;
+		RETURN;
+	END_IF
+
+	IF THIS^.IsActiveOrUnconfirmed THEN
+		RETURN;
+	END_IF
+
+	result := _Alarm.Release();
+	_Created := FALSE;
+	TryRelease := result = Tc3_Module.S_OK AND_THEN NOT DynamicMemoryManager.HasAllocationFailed;
+__CATCH
+	TryRelease := FALSE;
+__ENDTRY]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="TrySetAlarmSourceGuid" Id="{f9f57041-7b5c-47dc-9525-c1914842cd2b}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*!
+<summary>Attempts to update the configured source GUID without throwing exceptions.</summary>
+<description>
+Never throws. Returns FALSE without mutating source information when IsConfigured is FALSE, the terminal
+allocation-failure latch is set, reattachment fails, the alarm is active or waiting for confirmation,
+releasing an existing native handle fails, or an exception is caught.
+</description>
+<param name="sourceGuid">GUID stored in FB_TcSourceInfo.guid for subsequent alarm creation.</param>
+*)
+METHOD PROTECTED FINAL TrySetAlarmSourceGuid : BOOL
+VAR_INPUT
+	sourceGuid : Global.GUID;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[__TRY
+	IF DynamicMemoryManager.HasAllocationFailed
+		OR_ELSE NOT _Configured
+	THEN
+		RETURN;
+	END_IF
+
+	IF _ReattachAfterOnlineChange
+		AND_THEN NOT _Created
+		AND_THEN NOT tryEnsureCreated()
+	THEN
+		RETURN;
+	END_IF
+
+	IF THIS^.IsActiveOrUnconfirmed THEN
+		RETURN;
+	END_IF
+
+	IF _Created
+		AND_THEN NOT TryRelease()
+	THEN
+		RETURN;
+	END_IF
+
+	_SourceInfo.guid := sourceGuid;
+	TrySetAlarmSourceGuid := NOT DynamicMemoryManager.HasAllocationFailed;
+__CATCH
+	TrySetAlarmSourceGuid := FALSE;
+__ENDTRY]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="TrySetCondition" Id="{3f81e706-78ff-4601-a60a-7fa6bb552849}">
+      <Declaration><![CDATA[(*!
+<summary>Attempts to synchronize the alarm with a boolean fault condition without throwing exceptions.</summary>
+<description>
+Delegates to TryRaise when isActive is TRUE and TryClear with resetConfirmation set to FALSE when isActive
+is FALSE. Returns FALSE for both TRUE and FALSE when IsConfigured is FALSE.
+</description>
+<param name="isActive">TRUE when the fault condition is active; FALSE when it is cleared.</param>
+*)
+METHOD FINAL TrySetCondition : BOOL
+VAR_INPUT
+	isActive : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF isActive THEN
+	TrySetCondition := TryRaise();
+ELSE
+	TrySetCondition := TryClear(resetConfirmation := FALSE);
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="TrySetJsonAttribute" Id="{a40dd18c-49d8-4bb3-b3f3-5353ba9052bb}">
+      <Declaration><![CDATA[(*!
+<summary>Attempts to set the JSON payload attribute without throwing exceptions.</summary>
+<description>
+Returns FALSE without creating the native alarm when IsConfigured is FALSE, jsonAttribute is empty or
+whitespace-only, or the terminal allocation-failure latch is set. Returns TRUE when SetJsonAttribute returns
+S_OK and no terminal allocation failure occurred.
+</description>
+<param name="jsonAttribute">Non-blank JSON text supplied to FB_TcAlarm.SetJsonAttribute.</param>
+*)
+METHOD FINAL TrySetJsonAttribute : BOOL
+VAR_INPUT
+	jsonAttribute : STRING(255);
+END_VAR
+VAR
+	result : HRESULT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[__TRY
+	IF DynamicMemoryManager.HasAllocationFailed
+		OR_ELSE NOT _Configured
+	THEN
+		RETURN;
+	END_IF
+
+	IF isBlankString255(value := jsonAttribute) THEN
+		RETURN;
+	END_IF
+
+	IF NOT tryEnsureCreated() THEN
+		RETURN;
+	END_IF
+
+	result := _Alarm.SetJsonAttribute(sJsonAttribute := jsonAttribute);
+	TrySetJsonAttribute := result = Tc3_Module.S_OK AND_THEN NOT DynamicMemoryManager.HasAllocationFailed;
+__CATCH
+	TrySetJsonAttribute := FALSE;
+__ENDTRY]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="WithConfirmation" Id="{a8b3913f-edf0-4efe-b430-20caf9888af0}">
+      <Declaration><![CDATA[(*!
+<summary>Reports whether the alarm requires explicit operator confirmation.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL WithConfirmation : BOOL]]></Declaration>
+      <Get Name="Get" Id="{4fb1a783-1e79-4a83-959e-1318306ef89c}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[WithConfirmation := _WithConfirmation;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+  </POU>
+</TcPlcObject>

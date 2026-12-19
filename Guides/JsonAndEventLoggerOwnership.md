@@ -1,7 +1,9 @@
 # JSON and EventLogger: task ownership
 
 `TOF_JSON.AutomaticJsonSerializer`, `TOF_JSON.JsonConfigurationReader`,
-`TOF_JSON.JsonConfigurationWriter`, and `TOF_Core.EventLoggerMessage` must each be
+`TOF_JSON.JsonConfigurationWriter`, `TOF_Core.FixedEventLoggerMessage`,
+`TOF_Core.ConfigurableEventLoggerMessage`, `TOF_Core.FixedEventLoggerAlarm`,
+`TOF_Core.ConfigurableEventLoggerAlarm`, and `TOF_Core.AlarmGroup<N>` must each be
 used by **one PLC task only**. Every method call, property read/write, initialization,
 and cleanup on one instance must happen in that same task, one call at a time.
 
@@ -122,39 +124,32 @@ running.
 
 ## Separate EventLogger message instances
 
-`EventLoggerMessage` is abstract, so create your own subclass with its `EventEntry`,
-`ClassName`, and `NamespaceName` properties, plus a `TrySend` method such as:
-
-```iecst
-(*!
-<summary>Attempts to send this event with an owner-task JSON payload.</summary>
-<description>Call only from the message's owner task, and never recursively from inside its own callback. Keep jsonData valid while the call runs.
-Returns the native send outcome through InternalTrySend; failure does not undo prior side effects.</description>
-<param name="jsonData">Stable JSON text for this event.</param>
-*)
-METHOD TrySend : BOOL
-VAR_IN_OUT CONSTANT
-    jsonData : STRING(1000);
-END_VAR
-
-TrySend := InternalTrySend(jsonData := jsonData);
-```
-
-With that subclass defined, declare separate instances for separate tasks:
+`FixedEventLoggerMessage` and `ConfigurableEventLoggerMessage` are concrete,
+non-copyable (`no_assign`) function blocks implementing `IEventLoggerMessage` over
+`AbstractEventLoggerMessage`. Use `FixedEventLoggerMessage` when `eventEntry` is fixed
+at construction and the default TwinCAT ADS symbol path is sufficient (`IsConfigured` is
+`TRUE` immediately). Use `ConfigurableEventLoggerMessage` (no `FB_init`) for arrays,
+deferred/dynamic initialization, or custom `sourceName`, `sourceId`, and `SourceGuid`.
+Both create the native `FB_TcMessage` lazily on the first `PrepareArguments`,
+`SetJsonAttribute`, `Send`, or `Try*` call and release it in `FB_exit` (including during
+Online Change relocation, where the relocated copy recreates it lazily).
 
 ```iecst
 (*! <summary>Sends events exclusively from Task_Control.</summary> *)
 PROGRAM PRG_ControlEvents
 VAR
-    message : FB_MachineEvent;
-    payload : STRING(1000) := '{"ready":true}';
+    message : TOF_Core.FixedEventLoggerMessage(
+        eventEntry := TC_EVENTS.MyEvents.MachineReady
+    );
     sendRequested : BOOL;
     sent : BOOL;
 END_VAR
 
 IF sendRequested THEN
     sendRequested := FALSE;
-    sent := message.TrySend(jsonData := payload);
+    IF message.TrySetJsonAttribute(jsonAttribute := '{"ready":true}') THEN
+        sent := message.TrySend();
+    END_IF
 END_IF
 ```
 
@@ -162,23 +157,63 @@ END_IF
 (*! <summary>Sends events exclusively from Task_Diagnostics.</summary> *)
 PROGRAM PRG_DiagnosticsEvents
 VAR
-    message : FB_MachineEvent;
-    payload : STRING(1000) := '{"diagnostics":true}';
+    message : TOF_Core.FixedEventLoggerMessage(
+        eventEntry := TC_EVENTS.MyEvents.DiagnosticsNote
+    );
     sendRequested : BOOL;
     sent : BOOL;
 END_VAR
 
 IF sendRequested THEN
     sendRequested := FALSE;
-    sent := message.TrySend(jsonData := payload);
+    sent := message.TrySend();
 END_IF
 ```
 
-Set each instance's source settings in its own PLC task before sending. Never call the
-same message's send method recursively from an overridden property or callback. If
-`TrySend` returns `FALSE`, nothing retries automatically — decide in your application
-what to do next. Having separate instances also does not automatically give them
-different event IDs or source names; configure those in your application as needed.
+Use `PrepareArguments` / `TryPrepareArguments` to chain structured `I_TcArguments`
+values before `Send` / `TrySend`, and `ClearArguments` / `TryClearArguments` to reset
+them. `SetJsonAttribute` and `TrySetJsonAttribute` reject empty or whitespace-only text
+before creating the native message. On `ConfigurableEventLoggerMessage`, call `Configure`
+or `TryConfigure` before use (`TryConfigure` is safe to call from a parent `FB_init`);
+the first call preserves the default symbol path when `sourceName` is empty, while
+subsequent calls reset `_SourceInfo` (including `SourceGuid`) before applying overrides.
+Call `SetSourceGuid` / `TrySetSourceGuid` only after `IsConfigured` is `TRUE`. Subclasses
+that add instance fields must override `ClassName`, `NamespaceName`, and `SelfSize`.
+
+## Operator alarms and alarm groups
+
+`FixedEventLoggerAlarm` and `ConfigurableEventLoggerAlarm` implement `IAlarm` over
+`AbstractEventLoggerAlarm`, wrapping `Tc3_EventLogger.FB_TcAlarm` with idempotent
+ISA-18.2 transitions (`Raise`, `Clear`, `Confirm`, `SetCondition`, and their `Try*`
+variants), `I_TcArguments` and JSON attribute helpers, and Online Change reattachment
+(`FB_exit` sets a reattach flag when `bInCopyCode` is `TRUE`, and `FB_reinit` calls
+`FB_TcEventLogger.GetAlarmEx` with a `CreateEx` fallback). Unconfigured
+`ConfigurableEventLoggerAlarm` instances fail fast with `InvalidStateException` (or
+`FALSE` in `Try*`), including `SetCondition(isActive := FALSE)`. Active or unconfirmed
+alarms cannot be reconfigured or manually released until cleared and confirmed so native
+alarms are not orphaned in the EventLogger service.
+
+`AlarmGroup<ALARM_CAPACITY>` aggregates borrowed `IAlarm` instances without dynamic allocation
+and supports `ALARM_CAPACITY = 0`. Defaults enforce strict two-step ISA-18.2 reset interlocking
+(`MinimumBlockingSeverity := TcEventSeverity.Error`,
+`RequireConfirmationBeforeReset := TRUE`): physically raised blocking alarms always block
+reset (`CanResetEquipment = FALSE`), and cleared unconfirmed blocking alarms (fleeting
+alarms) continue blocking reset until `Confirm` unless `RequireConfirmationBeforeReset`
+is set to `FALSE`. `TryConfirmAll` and `TryClearAll` continue traversing remaining slots
+after a non-OOM `FALSE` result from one slot so healthy alarms still progress.
+`ClearRegistrations` only drops references inside the group without clearing or releasing
+the alarms.
+
+Keep one owner task per `FixedEventLoggerMessage`, `ConfigurableEventLoggerMessage`,
+`FixedEventLoggerAlarm`, `ConfigurableEventLoggerAlarm`, and `AlarmGroup<N>`
+instance, and keep every registered alarm owned by the same task as its group.
+`_SourceInfo` is intentionally left without `{attribute 'hide'}` so TwinCAT can generate
+the default symbol path when `sourceName` is empty.
+
+If `TrySend`, `TryRaise`, `TryClear`, or `TryConfirm` returns `FALSE`, nothing retries
+automatically — decide in your application what to do next. Having separate instances also
+does not automatically give them different event IDs or source names; configure those in
+your application as needed.
 
 ## If a shared service is needed later
 

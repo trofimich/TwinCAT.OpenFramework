@@ -1,0 +1,716 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="EventLoggerAlarmTest" Id="{53f0e870-6408-499f-863e-d57c8c8a7178}" SpecialFunc="None">
+    <Declaration><![CDATA[(*
+SPDX-FileCopyrightText: © 2026 Oleksandr Tiutyk <trofimich@gmail.com>
+SPDX-License-Identifier: MIT
+License: https://opensource.org/license/mit
+*)
+
+(*
+Verifies FixedEventLoggerAlarm and ConfigurableEventLoggerAlarm (including arrays and unconfigured fail-fast
+checks), ISA-18.2 state transitions, idempotency, active/unconfirmed reconfiguration and release guards,
+arguments/JSON handling, AlarmGroup compatibility, and safe FB_reinit execution against native EventLogger.
+*)
+
+{attribute 'no_assign'}
+{attribute 'no_explicit_call' := 'do not call this function block directly'}
+FUNCTION_BLOCK EventLoggerAlarmTest EXTENDS TOF_Testing.SingleCycleTest
+VAR_STAT
+	{attribute 'hide'}
+	_ClassName : STRING := __POUNAME();
+END_VAR
+VAR
+	_ConfirmedAlarm : TOF_Core.FixedEventLoggerAlarm(
+		eventEntry := TC_EVENTS.OpenFrameworkLoggerEventClass.ErrorEvent,
+		withConfirmation := TRUE
+	);
+	_AutoAlarm : TOF_Core.FixedEventLoggerAlarm(
+		eventEntry := TC_EVENTS.OpenFrameworkLoggerEventClass.WarningEvent,
+		withConfirmation := FALSE
+	);
+	_ConfigurableAlarm : TOF_Core.ConfigurableEventLoggerAlarm;
+	_UnconfiguredAlarm : TOF_Core.ConfigurableEventLoggerAlarm;
+	_AlarmArray : ARRAY [0..1] OF TOF_Core.ConfigurableEventLoggerAlarm;
+	_Group : TOF_Core.AlarmGroup<2>;
+	_DefaultSourceId : UDINT;
+END_VAR]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[]]></ST>
+    </Implementation>
+    <Folder Name="Overriden methods" Id="{fcbd63ba-5e48-4dea-aacf-76dd8868bb5a}" />
+    <Property Name="ClassName" Id="{42464f65-fc12-4185-a5a2-307126e1c6b5}">
+      <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
+PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{794962d2-7452-45ee-b782-323d3ec84f5e}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[ClassName REF= _ClassName;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="ExecuteTest" Id="{fe6f963c-4965-404c-9e33-b82a124aefd5}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[METHOD PROTECTED ExecuteTest
+VAR
+	arguments : Tc3_EventLogger.I_TcArguments;
+	customGuid : Global.GUID;
+	sourceGuid : Global.GUID;
+	sourceName : STRING(255);
+	blankJson : STRING(255);
+	exceptionCode : __SYSTEM.ExceptionCode;
+	caught : TOF_Core.IException;
+	invalidState : TOF_Core.IInvalidStateException;
+	rejected : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[// Ensure clean baseline even after an interrupted prior run.
+_Group.ClearRegistrations();
+Assert.ThatBool(
+	actual := _ConfirmedAlarm.TryClear(resetConfirmation := TRUE),
+	message := "Initial TryClear on confirmed alarm must succeed"
+).IsTrue();
+Assert.ThatBool(
+	actual := _ConfirmedAlarm.TryRelease(),
+	message := "Initial TryRelease on confirmed alarm must succeed"
+).IsTrue();
+Assert.ThatBool(
+	actual := _AutoAlarm.TryClear(resetConfirmation := TRUE),
+	message := "Initial TryClear on auto alarm must succeed"
+).IsTrue();
+Assert.ThatBool(
+	actual := _AutoAlarm.TryRelease(),
+	message := "Initial TryRelease on auto alarm must succeed"
+).IsTrue();
+IF _ConfigurableAlarm.IsConfigured THEN
+	Assert.ThatBool(
+		actual := _ConfigurableAlarm.TryClear(resetConfirmation := TRUE),
+		message := "Initial TryClear on configurable alarm must succeed"
+	).IsTrue();
+END_IF
+
+Assert.ThatBool(
+	actual := _ConfigurableAlarm.TryRelease(),
+	message := "Initial TryRelease on configurable alarm must succeed"
+).IsTrue();
+
+IF _AlarmArray[0].IsConfigured THEN
+	Assert.ThatBool(
+		actual := _AlarmArray[0].TryClear(resetConfirmation := TRUE),
+		message := "Initial TryClear on alarm array[0] must succeed"
+	).IsTrue();
+END_IF
+
+Assert.ThatBool(
+	actual := _AlarmArray[0].TryRelease(),
+	message := "Initial TryRelease on alarm array[0] must succeed"
+).IsTrue();
+
+IF _AlarmArray[1].IsConfigured THEN
+	Assert.ThatBool(
+		actual := _AlarmArray[1].TryClear(resetConfirmation := TRUE),
+		message := "Initial TryClear on alarm array[1] must succeed"
+	).IsTrue();
+END_IF
+
+Assert.ThatBool(
+	actual := _AlarmArray[1].TryRelease(),
+	message := "Initial TryRelease on alarm array[1] must succeed"
+).IsTrue();
+
+// Unconfigured ConfigurableEventLoggerAlarm must fail fast, including SetCondition(FALSE).
+Assert.ThatBool(
+	actual := _UnconfiguredAlarm.IsConfigured,
+	message := "Unconfigured alarm must report IsConfigured = FALSE"
+).IsFalse();
+Assert.ThatBool(
+	actual := _UnconfiguredAlarm.IsCreated,
+	message := "Unconfigured alarm must report IsCreated = FALSE"
+).IsFalse();
+Assert.ThatBool(
+	actual := _UnconfiguredAlarm.TryRaise(),
+	message := "Unconfigured TryRaise must return FALSE"
+).IsFalse();
+Assert.ThatBool(
+	actual := _UnconfiguredAlarm.TryClear(resetConfirmation := FALSE),
+	message := "Unconfigured TryClear must return FALSE"
+).IsFalse();
+Assert.ThatBool(
+	actual := _UnconfiguredAlarm.TryConfirm(),
+	message := "Unconfigured TryConfirm must return FALSE"
+).IsFalse();
+Assert.ThatBool(
+	actual := _UnconfiguredAlarm.TrySetCondition(isActive := TRUE),
+	message := "Unconfigured TrySetCondition(TRUE) must return FALSE"
+).IsFalse();
+Assert.ThatBool(
+	actual := _UnconfiguredAlarm.TrySetCondition(isActive := FALSE),
+	message := "Unconfigured TrySetCondition(FALSE) must return FALSE"
+).IsFalse();
+Assert.ThatBool(
+	actual := _UnconfiguredAlarm.TryPrepareArguments(arguments => arguments),
+	message := "Unconfigured TryPrepareArguments must return FALSE"
+).IsFalse();
+Assert.ThatBool(
+	actual := arguments = 0,
+	message := "Failed TryPrepareArguments must clear arguments output"
+).IsTrue();
+Assert.ThatBool(
+	actual := _UnconfiguredAlarm.TrySetJsonAttribute(jsonAttribute := '{"alarm":"unconfigured"}'),
+	message := "Unconfigured TrySetJsonAttribute must return FALSE"
+).IsFalse();
+Assert.ThatBool(
+	actual := _UnconfiguredAlarm.TrySetSourceGuid(sourceGuid := customGuid),
+	message := "Unconfigured TrySetSourceGuid must return FALSE"
+).IsFalse();
+Assert.ThatBool(
+	actual := _UnconfiguredAlarm.TryClearArguments(),
+	message := "Unconfigured TryClearArguments must succeed as no-op"
+).IsTrue();
+Assert.ThatBool(
+	actual := _UnconfiguredAlarm.TryRelease(),
+	message := "Unconfigured TryRelease must succeed as no-op"
+).IsTrue();
+_UnconfiguredAlarm.ClearArguments();
+_UnconfiguredAlarm.Release();
+
+rejected := FALSE;
+
+__TRY
+	_UnconfiguredAlarm.Raise();
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejected := caught <> 0 AND_THEN __QUERYINTERFACE(caught, invalidState);
+__ENDTRY
+
+caught := 0;
+invalidState := 0;
+Assert.ThatBool(
+	actual := rejected,
+	message := "Unconfigured Raise must throw InvalidStateException"
+).IsTrue();
+
+rejected := FALSE;
+
+__TRY
+	_UnconfiguredAlarm.Clear(resetConfirmation := FALSE);
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejected := caught <> 0 AND_THEN __QUERYINTERFACE(caught, invalidState);
+__ENDTRY
+
+caught := 0;
+invalidState := 0;
+Assert.ThatBool(
+	actual := rejected,
+	message := "Unconfigured Clear must throw InvalidStateException"
+).IsTrue();
+
+rejected := FALSE;
+
+__TRY
+	_UnconfiguredAlarm.Confirm();
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejected := caught <> 0 AND_THEN __QUERYINTERFACE(caught, invalidState);
+__ENDTRY
+
+caught := 0;
+invalidState := 0;
+Assert.ThatBool(
+	actual := rejected,
+	message := "Unconfigured Confirm must throw InvalidStateException"
+).IsTrue();
+
+rejected := FALSE;
+
+__TRY
+	_UnconfiguredAlarm.SetCondition(isActive := FALSE);
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejected := caught <> 0 AND_THEN __QUERYINTERFACE(caught, invalidState);
+__ENDTRY
+
+caught := 0;
+invalidState := 0;
+Assert.ThatBool(
+	actual := rejected,
+	message := "Unconfigured SetCondition(FALSE) must throw InvalidStateException"
+).IsTrue();
+
+rejected := FALSE;
+
+__TRY
+	_UnconfiguredAlarm.SetSourceGuid(sourceGuid := customGuid);
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejected := caught <> 0 AND_THEN __QUERYINTERFACE(caught, invalidState);
+__ENDTRY
+
+caught := 0;
+invalidState := 0;
+Assert.ThatBool(
+	actual := rejected,
+	message := "Unconfigured SetSourceGuid must throw InvalidStateException"
+).IsTrue();
+Assert.ThatBool(
+	actual := _UnconfiguredAlarm.IsCreated,
+	message := "Unconfigured rejections must not create the native alarm"
+).IsFalse();
+
+// State 1: Normal (before creation) on FixedEventLoggerAlarm.
+Assert.ThatBool(
+	actual := _ConfirmedAlarm.IsConfigured,
+	message := "Fixed confirmed alarm must be configured from construction"
+).IsTrue();
+Assert.ThatBool(
+	actual := _ConfirmedAlarm.IsCreated,
+	message := "Confirmed alarm must not be created initially"
+).IsFalse();
+Assert.ThatBool(
+	actual := _ConfirmedAlarm.IsRaised,
+	message := "Confirmed alarm must not be raised initially"
+).IsFalse();
+Assert.ThatBool(
+	actual := _ConfirmedAlarm.IsWaitingForConfirmation,
+	message := "Confirmed alarm must not wait for confirmation initially"
+).IsFalse();
+Assert.ThatBool(
+	actual := _ConfirmedAlarm.IsActiveOrUnconfirmed,
+	message := "Confirmed alarm must not be active or unconfirmed initially"
+).IsFalse();
+Assert.ThatBool(
+	actual := _ConfirmedAlarm.ConfirmationState = Global.TcEventConfirmationState.Reset,
+	message := "Uncreated confirmed alarm must report Reset confirmation state"
+).IsTrue();
+Assert.ThatBool(
+	actual := _AutoAlarm.ConfirmationState = Global.TcEventConfirmationState.NotRequired,
+	message := "Uncreated auto alarm must report NotRequired confirmation state"
+).IsTrue();
+
+// Idempotent Clear/Confirm before creation must not create native handles.
+_ConfirmedAlarm.Clear(resetConfirmation := FALSE);
+_ConfirmedAlarm.Confirm();
+Assert.ThatBool(
+	actual := _ConfirmedAlarm.IsCreated,
+	message := "Idle Clear/Confirm must not create a native alarm"
+).IsFalse();
+
+// Blank JSON must be rejected before creation.
+blankJson := '	 ';
+Assert.ThatBool(
+	actual := _ConfirmedAlarm.TrySetJsonAttribute(jsonAttribute := blankJson),
+	message := "TrySetJsonAttribute must reject blank JSON"
+).IsFalse();
+Assert.ThatBool(
+	actual := _ConfirmedAlarm.IsCreated,
+	message := "Rejected blank JSON must not create a native alarm"
+).IsFalse();
+
+// Prepare arguments and valid JSON, then move to State 2: Unacknowledged Active.
+arguments := _ConfirmedAlarm.PrepareArguments();
+Assert.ThatBool(
+	actual := arguments <> 0,
+	message := "PrepareArguments must return a non-null interface"
+).IsTrue();
+arguments.AddLReal(value := 12.5);
+_ConfirmedAlarm.SetJsonAttribute(jsonAttribute := '{"alarm":"confirmed"}');
+_ConfirmedAlarm.Raise();
+
+Assert.ThatBool(
+	actual := _ConfirmedAlarm.IsRaised,
+	message := "Raise must activate IsRaised"
+).IsTrue();
+Assert.ThatBool(
+	actual := _ConfirmedAlarm.IsWaitingForConfirmation,
+	message := "Raised confirmed alarm must wait for confirmation"
+).IsTrue();
+Assert.ThatBool(
+	actual := _ConfirmedAlarm.IsActiveOrUnconfirmed,
+	message := "Raised confirmed alarm must be active or unconfirmed"
+).IsTrue();
+
+// Repeated Raise must be idempotent.
+_ConfirmedAlarm.Raise();
+Assert.ThatBool(
+	actual := _ConfirmedAlarm.TryRaise(),
+	message := "Repeated TryRaise while active must succeed"
+).IsTrue();
+
+// Manual Release must be rejected while raised.
+Assert.ThatBool(
+	actual := _ConfirmedAlarm.TryRelease(),
+	message := "TryRelease must fail while alarm is raised"
+).IsFalse();
+
+// State 3: Unacknowledged Cleared (fleeting alarm) via SetCondition(FALSE).
+_ConfirmedAlarm.SetCondition(isActive := FALSE);
+Assert.ThatBool(
+	actual := _ConfirmedAlarm.IsRaised,
+	message := "SetCondition(FALSE) must clear IsRaised"
+).IsFalse();
+Assert.ThatBool(
+	actual := _ConfirmedAlarm.IsWaitingForConfirmation,
+	message := "SetCondition(FALSE) must preserve WaitForConfirmation"
+).IsTrue();
+Assert.ThatBool(
+	actual := _ConfirmedAlarm.IsActiveOrUnconfirmed,
+	message := "Fleeting alarm must remain active or unconfirmed"
+).IsTrue();
+
+// Manual Release must still be rejected while waiting for confirmation.
+rejected := FALSE;
+
+__TRY
+	_ConfirmedAlarm.Release();
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejected := caught <> 0 AND_THEN __QUERYINTERFACE(caught, invalidState);
+__ENDTRY
+
+caught := 0;
+invalidState := 0;
+Assert.ThatBool(
+	actual := rejected,
+	message := "Release must throw InvalidStateException while waiting for confirmation"
+).IsTrue();
+
+// Confirm returns fleeting alarm to Normal; repeated Confirm is idempotent.
+_ConfirmedAlarm.Confirm();
+_ConfirmedAlarm.Confirm();
+Assert.ThatBool(
+	actual := _ConfirmedAlarm.IsWaitingForConfirmation,
+	message := "Confirm must clear WaitForConfirmation"
+).IsFalse();
+Assert.ThatBool(
+	actual := _ConfirmedAlarm.IsActiveOrUnconfirmed,
+	message := "Confirmed cleared alarm must return to Normal"
+).IsFalse();
+
+// State 4: Acknowledged Active (Confirm while still raised keeps IsRaised TRUE).
+_ConfirmedAlarm.SetCondition(isActive := TRUE);
+_ConfirmedAlarm.Confirm();
+Assert.ThatBool(
+	actual := _ConfirmedAlarm.IsRaised,
+	message := "Confirm must not clear an active condition"
+).IsTrue();
+Assert.ThatBool(
+	actual := _ConfirmedAlarm.IsWaitingForConfirmation,
+	message := "Confirm must clear WaitForConfirmation while raised"
+).IsFalse();
+Assert.ThatBool(
+	actual := _ConfirmedAlarm.ConfirmationState = Global.TcEventConfirmationState.Confirmed,
+	message := "ConfirmationState must equal Confirmed while raised after Confirm"
+).IsTrue();
+
+// Re-raising while already raised must keep Confirmed state intact.
+_ConfirmedAlarm.Raise();
+Assert.ThatBool(
+	actual := _ConfirmedAlarm.ConfirmationState = Global.TcEventConfirmationState.Confirmed,
+	message := "Idempotent Raise must preserve Confirmed state"
+).IsTrue();
+
+// Clear returns Acknowledged Active to Normal; verify Clear(resetConfirmation := TRUE) on fleeting alarm.
+_ConfirmedAlarm.Clear(resetConfirmation := FALSE);
+Assert.ThatBool(
+	actual := _ConfirmedAlarm.IsActiveOrUnconfirmed,
+	message := "Clearing an acknowledged alarm must return it to Normal"
+).IsFalse();
+
+_ConfirmedAlarm.Raise();
+_ConfirmedAlarm.Clear(resetConfirmation := FALSE);
+Assert.ThatBool(
+	actual := _ConfirmedAlarm.IsWaitingForConfirmation,
+	message := "Fleeting alarm must wait for confirmation before forced reset"
+).IsTrue();
+_ConfirmedAlarm.Clear(resetConfirmation := TRUE);
+Assert.ThatBool(
+	actual := _ConfirmedAlarm.IsWaitingForConfirmation,
+	message := "Clear(resetConfirmation := TRUE) must clear pending confirmation"
+).IsFalse();
+
+// Auto alarm (withConfirmation := FALSE) never waits for confirmation.
+_AutoAlarm.Raise();
+Assert.ThatBool(
+	actual := _AutoAlarm.IsRaised,
+	message := "Auto alarm must become raised"
+).IsTrue();
+Assert.ThatBool(
+	actual := _AutoAlarm.IsWaitingForConfirmation,
+	message := "Auto alarm must not wait for confirmation"
+).IsFalse();
+Assert.ThatBool(
+	actual := _AutoAlarm.ConfirmationState = Global.TcEventConfirmationState.NotRequired,
+	message := "Auto alarm must report NotRequired confirmation state"
+).IsTrue();
+_AutoAlarm.Clear(resetConfirmation := FALSE);
+Assert.ThatBool(
+	actual := _AutoAlarm.IsActiveOrUnconfirmed,
+	message := "Cleared auto alarm must immediately return to Normal"
+).IsFalse();
+
+// ConfigurableEventLoggerAlarm lifecycle, active/unconfirmed guards, and inactive reconfiguration.
+IF NOT _ConfigurableAlarm.IsConfigured THEN
+	_DefaultSourceId := _ConfigurableAlarm.SourceId;
+END_IF
+
+Assert.ThatBool(
+	actual := _ConfigurableAlarm.TryConfigure(
+		eventEntry := TC_EVENTS.OpenFrameworkLoggerEventClass.ErrorEvent,
+		withConfirmation := TRUE,
+		sourceName := 'Tests.EventLoggerAlarmTest.Configurable',
+		sourceId := 55
+	),
+	message := "TryConfigure must succeed on inactive configurable alarm"
+).IsTrue();
+Assert.ThatBool(
+	actual := _ConfigurableAlarm.IsConfigured,
+	message := "TryConfigure must set IsConfigured to TRUE"
+).IsTrue();
+sourceName := _ConfigurableAlarm.SourceName;
+Assert.ThatString(
+	actual := sourceName,
+	message := "TryConfigure must update SourceName"
+).ToBe(expected := 'Tests.EventLoggerAlarmTest.Configurable');
+Assert.ThatUDInt(
+	actual := _ConfigurableAlarm.SourceId,
+	message := "TryConfigure must update SourceId"
+).ToBe(expected := 55);
+
+customGuid.Data1 := 16#22334455;
+_ConfigurableAlarm.SetSourceGuid(sourceGuid := customGuid);
+sourceGuid := _ConfigurableAlarm.SourceGuid;
+Assert.ThatUDInt(
+	actual := sourceGuid.Data1,
+	message := "SetSourceGuid must update SourceGuid"
+).ToBe(expected := 16#22334455);
+
+_ConfigurableAlarm.Raise();
+Assert.ThatBool(
+	actual := _ConfigurableAlarm.TryConfigure(
+		eventEntry := TC_EVENTS.OpenFrameworkLoggerEventClass.CriticalErrorEvent,
+		withConfirmation := FALSE,
+		sourceName := 'Tests.BlockedRename',
+		sourceId := 99
+	),
+	message := "TryConfigure must fail while alarm is raised"
+).IsFalse();
+Assert.ThatBool(
+	actual := _ConfigurableAlarm.TrySetSourceGuid(sourceGuid := customGuid),
+	message := "TrySetSourceGuid must fail while alarm is raised"
+).IsFalse();
+
+rejected := FALSE;
+
+__TRY
+	_ConfigurableAlarm.Configure(
+		eventEntry := TC_EVENTS.OpenFrameworkLoggerEventClass.CriticalErrorEvent,
+		withConfirmation := TRUE,
+		sourceName := 'Tests.BlockedRename',
+		sourceId := 99
+	);
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejected := caught <> 0 AND_THEN __QUERYINTERFACE(caught, invalidState);
+__ENDTRY
+
+caught := 0;
+invalidState := 0;
+Assert.ThatBool(
+	actual := rejected,
+	message := "Configure must throw InvalidStateException while raised"
+).IsTrue();
+
+rejected := FALSE;
+
+__TRY
+	_ConfigurableAlarm.SetSourceGuid(sourceGuid := customGuid);
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejected := caught <> 0 AND_THEN __QUERYINTERFACE(caught, invalidState);
+__ENDTRY
+
+caught := 0;
+invalidState := 0;
+Assert.ThatBool(
+	actual := rejected,
+	message := "SetSourceGuid must throw InvalidStateException while raised"
+).IsTrue();
+sourceName := _ConfigurableAlarm.SourceName;
+Assert.ThatString(
+	actual := sourceName,
+	message := "Rejected Configure must not mutate SourceName"
+).ToBe(expected := 'Tests.EventLoggerAlarmTest.Configurable');
+Assert.ThatUDInt(
+	actual := _ConfigurableAlarm.SourceId,
+	message := "Rejected Configure must not mutate SourceId"
+).ToBe(expected := 55);
+
+// Clear and confirm, then reconfigure while inactive.
+_ConfigurableAlarm.Clear(resetConfirmation := TRUE);
+_ConfigurableAlarm.Configure(
+	eventEntry := TC_EVENTS.OpenFrameworkLoggerEventClass.WarningEvent,
+	withConfirmation := FALSE,
+	sourceName := 'Tests.EventLoggerAlarmTest.Reconfigured',
+	sourceId := 0
+);
+Assert.ThatBool(
+	actual := _ConfigurableAlarm.IsCreated,
+	message := "Configure must release native handle on reconfiguration"
+).IsFalse();
+Assert.ThatBool(
+	actual := _ConfigurableAlarm.Severity = Global.TcEventSeverity.Warning,
+	message := "Configure must update Severity"
+).IsTrue();
+Assert.ThatBool(
+	actual := _ConfigurableAlarm.WithConfirmation,
+	message := "Configure must update WithConfirmation"
+).IsFalse();
+sourceName := _ConfigurableAlarm.SourceName;
+Assert.ThatString(
+	actual := sourceName,
+	message := "Configure must update SourceName"
+).ToBe(expected := 'Tests.EventLoggerAlarmTest.Reconfigured');
+Assert.ThatUDInt(
+	actual := _ConfigurableAlarm.SourceId,
+	message := "Re-Configure with sourceId := 0 must restore default SourceId"
+).ToBe(expected := _DefaultSourceId);
+sourceGuid := _ConfigurableAlarm.SourceGuid;
+Assert.ThatUDInt(
+	actual := sourceGuid.Data1,
+	message := "Re-Configure must reset previously set SourceGuid"
+).ToBe(expected := 0);
+
+// Array of ConfigurableEventLoggerAlarm works without FB_init.
+Assert.ThatBool(
+	actual := _AlarmArray[0].TryConfigure(
+		eventEntry := TC_EVENTS.OpenFrameworkLoggerEventClass.WarningEvent,
+		withConfirmation := FALSE,
+		sourceName := 'Tests.AlarmArray.0',
+		sourceId := 20
+	),
+	message := "TryConfigure on alarm array[0] must succeed"
+).IsTrue();
+Assert.ThatBool(
+	actual := _AlarmArray[1].TryConfigure(
+		eventEntry := TC_EVENTS.OpenFrameworkLoggerEventClass.WarningEvent,
+		withConfirmation := FALSE,
+		sourceName := 'Tests.AlarmArray.1',
+		sourceId := 21
+	),
+	message := "TryConfigure on alarm array[1] must succeed"
+).IsTrue();
+Assert.ThatBool(
+	actual := _AlarmArray[0].TryRaise(),
+	message := "TryRaise on alarm array[0] must succeed"
+).IsTrue();
+Assert.ThatBool(
+	actual := _AlarmArray[0].TryClear(resetConfirmation := TRUE),
+	message := "TryClear on alarm array[0] must succeed"
+).IsTrue();
+
+// Both FixedEventLoggerAlarm and ConfigurableEventLoggerAlarm register transparently in AlarmGroup<2>.
+_Group.AddAlarm(alarm := _ConfirmedAlarm);
+_Group.AddAlarm(alarm := _ConfigurableAlarm);
+Assert.ThatInt(
+	actual := _Group.Count,
+	message := "AlarmGroup<2> must accept both fixed and configurable alarms"
+).ToBe(expected := 2);
+_Group.ClearRegistrations();
+
+// Safe FB_reinit check without calling FB_init or FB_exit explicitly.
+Assert.ThatBool(
+	actual := _ConfirmedAlarm.FB_reinit(),
+	message := "FB_reinit on fixed alarm must complete safely and return TRUE"
+).IsTrue();
+Assert.ThatBool(
+	actual := _ConfigurableAlarm.FB_reinit(),
+	message := "FB_reinit on configurable alarm must complete safely and return TRUE"
+).IsTrue();
+
+_ConfirmedAlarm.ClearArguments();
+_ConfirmedAlarm.Release();
+_AutoAlarm.Release();
+_ConfigurableAlarm.Release();
+_AlarmArray[0].Release();
+_AlarmArray[1].Release();]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="NamespaceName" Id="{b8dbc55d-0d6b-401d-a95d-167644742e37}">
+      <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
+PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{f6aac576-1619-435f-803d-33b4f8df95db}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[NamespaceName REF= CurrentNamespace.Name;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="OnAfterTest" Id="{76bbee21-b236-431f-87f7-47c8035ceaed}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[METHOD PROTECTED OnAfterTest]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Group.ClearRegistrations();
+_ConfirmedAlarm.TryClear(resetConfirmation := TRUE);
+_ConfirmedAlarm.TryRelease();
+_AutoAlarm.TryClear(resetConfirmation := TRUE);
+_AutoAlarm.TryRelease();
+_ConfigurableAlarm.TryClear(resetConfirmation := TRUE);
+_ConfigurableAlarm.TryRelease();
+_UnconfiguredAlarm.TryRelease();
+_AlarmArray[0].TryClear(resetConfirmation := TRUE);
+_AlarmArray[0].TryRelease();
+_AlarmArray[1].TryClear(resetConfirmation := TRUE);
+_AlarmArray[1].TryRelease();]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="SelfSize" Id="{d0b4a50f-1d23-4187-b12b-559102827dfa}">
+      <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
+PROPERTY SelfSize : ULINT]]></Declaration>
+      <Get Name="Get" Id="{d72bf4fa-6eb3-41ac-bf57-f7139b53ea66}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[SelfSize := XSIZEOF(THIS^);]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+  </POU>
+</TcPlcObject>

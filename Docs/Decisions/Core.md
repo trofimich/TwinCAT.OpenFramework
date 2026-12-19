@@ -500,3 +500,42 @@ Rejected and deferred alternatives:
 Scope: `Strings.TcPOU`, `WideStrings.TcPOU`, `StringAppendTest.TcPOU`, `AutomationComponentTestFixture.TcPOU`,
 `StringFindTest.TcPOU`, `WideStringFindTest.TcPOU`, `StringsTestGroup.TcPOU`, `WideStringsTestGroup.TcPOU`,
 `TwinCAT_OpenFramework_Tests.plcproj`, and `Guides/ChoosingAPIs.md`.
+
+<a id="eventlogger-messages-alarms-2026-12-19"></a>
+
+## 2026-12-19. EventLoggerMessage refresh, EventLoggerAlarm, and AlarmGroup<N>
+
+**Owner decision 2026-12-19, implemented.** `TOF_Core.EventLoggerMessage` had no call sites or subclasses in the
+repository, so it was replaced directly without keeping the obsolete `ABSTRACT` / mandatory `jsonData` API, and
+split together with the new HMI-independent ISA-18.2 operator alarm primitive into symmetric `EventLogger\Message\`
+and `EventLogger\Alarm\` hierarchies with non-overlapping configuration lifecycles:
+
+| Type | Agreed contract |
+| --- | --- |
+| `IEventLoggerMessage`, `AbstractEventLoggerMessage` | Role interface (`EXTENDS IObject`) and `ABSTRACT`, `no_assign` base FB (no `FB_init`, no `_ClassName`) wrapping `Tc3_EventLogger.FB_TcMessage` for one owner task. Exposes `IsConfigured`, lazy creation, `PrepareArguments`/`ClearArguments`, optional non-blank `SetJsonAttribute`, `Send`, `Release`, and `Try*` variants. Before configuration (`IsConfigured = FALSE`), `Send`/`PrepareArguments`/`SetJsonAttribute` throw `InvalidStateException` (`Try*` return `FALSE`); `ClearArguments`/`Release` remain safe no-ops when not created. Concrete descendants declare `_ClassName` in `VAR_STAT` and implement `ClassName` and `SelfSize`. |
+| `FixedEventLoggerMessage`, `ConfigurableEventLoggerMessage` | `FixedEventLoggerMessage` accepts only `eventEntry` in `FB_init` (no `sourceName`, no reconfiguration methods; `IsConfigured = TRUE` from construction). `ConfigurableEventLoggerMessage` omits `FB_init` (usable in `ARRAY [...]` and deferred/dynamic init) and provides holistic `Configure`/`TryConfigure` (preserving initial `_SourceInfo` symbol path on first call, resetting `_SourceInfo` to defaults on reconfiguration) plus targeted `SetSourceGuid`/`TrySetSourceGuid` (requiring `IsConfigured = TRUE`). |
+| `IAlarm`, `AbstractEventLoggerAlarm` | Role interface (`EXTENDS IObject`) and `ABSTRACT`, `no_assign` base FB (no `FB_init`, no `_ClassName`) wrapping `Tc3_EventLogger.FB_TcAlarm` with idempotent ISA-18.2 transitions (`Raise`, `Clear`, `Confirm`, `SetCondition`, and `Try*`). Fail-fast `InvalidStateException` (or `FALSE` in `Try*`) when `IsConfigured = FALSE`, including `SetCondition(isActive := FALSE)`. `FB_exit(bInCopyCode := TRUE)` marks `_ReattachAfterOnlineChange` and releases the handle; `FB_reinit` reattaches via `FB_TcEventLogger.GetAlarmEx` with a `CreateEx` fallback. Manual `Release` rejects active/unconfirmed alarms (`InvalidStateException` / `FALSE` in `TryRelease`). |
+| `FixedEventLoggerAlarm`, `ConfigurableEventLoggerAlarm` | `FixedEventLoggerAlarm` accepts only `eventEntry` and `withConfirmation` in `FB_init` (no `sourceName`, no reconfiguration methods). `ConfigurableEventLoggerAlarm` omits `FB_init` and provides `Configure`/`TryConfigure` and `SetSourceGuid`/`TrySetSourceGuid` (requiring `IsConfigured = TRUE` for `SetSourceGuid`, reattaching if needed, and rejecting active/unconfirmed alarms without mutating fields). Both register transparently in `AlarmGroup<ALARM_CAPACITY>` via `IAlarm`. |
+| `IAlarmGroup`, `AlarmGroup<ALARM_CAPACITY>` | Fixed-capacity, `no_assign` aggregator of borrowed `IAlarm` instances with no dynamic allocation and safe `ALARM_CAPACITY = 0` support. Defaults enforce strict two-step ISA-18.2 reset interlocking (`MinimumBlockingSeverity = Error`, `RequireConfirmationBeforeReset = TRUE`); single-step mode is enabled via `RequireConfirmationBeforeReset := FALSE`. `TryConfirmAll`/`TryClearAll` continue past non-OOM `FALSE` slot results and stop immediately on terminal OOM. `ClearRegistrations` only drops references. |
+| `EventEntry` and `FINAL` policy | `EventEntry` (`IEventLoggerMessage`, `AbstractEventLoggerMessage`, `AbstractEventLoggerAlarm`) returns `REFERENCE TO Global.TcEventEntry` via `REF= _EventEntry` as a borrowed read-only live view (ST does not enforce read-only; callers must not mutate it). `SourceName`, `SourceGuid`, and `SourceId` remain by value because `FB_TcSourceInfo` exposes them as properties, not fields. Invariant-bearing properties and public/protected methods on `AbstractEventLoggerMessage`, `AbstractEventLoggerAlarm`, `Configurable*`, and `AlarmGroup<N>` are `FINAL`; `ClassName`, `NamespaceName`, `SelfSize`, `FB_init`, `FB_exit`, `FB_reinit`, and interface declarations remain non-`FINAL`. |
+| `_SourceInfo` visibility | Per Beckhoff Infosys documentation, `{attribute 'hide'}` on `FB_TcSourceInfo` can prevent generation of the default symbol path; the owner chose to omit `{attribute 'hide'}` on `_SourceInfo` in both `AbstractEventLoggerMessage` and `AbstractEventLoggerAlarm`. |
+
+Deferred and rejected alternatives:
+
+1. **Keeping `EventLoggerMessage` abstract with mandatory `STRING(1000)` JSON:** rejected because it forced
+   boilerplate subclasses for every event and blocked structured `I_TcArguments` usage without JSON.
+2. **Duplicating `eventEntry`/`withConfirmation`/`sourceName` in both `FB_init` and `Configure*` on one FB:**
+   rejected in favor of separate `Fixed*` (constructor-only, no `sourceName`) and `Configurable*` (no `FB_init`,
+   array-friendly, `Configure`/`TryConfigure` + `SetSourceGuid`/`TrySetSourceGuid`) concrete classes over
+   `ABSTRACT` bases.
+3. **Coupling alarm acknowledgment to a specific HMI (`.TcVIS`, TE2000, or OPC UA):** rejected in favor of
+   programmatic PLC-level state and group confirmation over `Tc3_EventLogger`.
+4. **Listener base (`FB_ListenerBase2`) for `.TcVIS` alarm tables:** deferred as a separate future task.
+
+Scope: `Sources/TwinCAT.OpenFramework.Core/EventLogger/Message/*`,
+`Sources/TwinCAT.OpenFramework.Core/EventLogger/Alarm/*`, `TwinCAT_OpenFramework_Core.plcproj`,
+`Sources/TwinCAT.OpenFramework.Tests/Tests/Core/*` (`TypedEventLoggerMessageProbe`, `EventLoggerMessageTest`,
+`EventLoggerAlarmTest`, `MockAlarmProbe`, `AlarmGroupTest`, `EventLoggerAlarmTestGroup`),
+`JsonConfigurationTestRunner.TcPOU`, `TwinCAT_OpenFramework_Tests.plcproj`,
+`Guides/JsonAndEventLoggerOwnership.md`, `Guides/ChoosingAPIs.md`, `Docs/ARCHITECTURE.md`,
+`TECHNICAL_DESCRIPTION.md`, `AgentRules/DESIGN.md`, and this record.

@@ -1,0 +1,486 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="EventLoggerMessageTest" Id="{3f76e5a0-8b96-48cf-9538-883023138a7e}" SpecialFunc="None">
+    <Declaration><![CDATA[(*
+SPDX-FileCopyrightText: © 2026 Oleksandr Tiutyk <trofimich@gmail.com>
+SPDX-License-Identifier: MIT
+License: https://opensource.org/license/mit
+*)
+
+(*
+Verifies FixedEventLoggerMessage, ConfigurableEventLoggerMessage (including arrays and unconfigured state),
+polymorphic IEventLoggerMessage calls, arguments, JSON validation, reconfiguration, release, and subclass
+metadata/SelfSize using native EventLogger entries.
+*)
+
+{attribute 'no_assign'}
+{attribute 'no_explicit_call' := 'do not call this function block directly'}
+FUNCTION_BLOCK EventLoggerMessageTest EXTENDS TOF_Testing.SingleCycleTest
+VAR_STAT
+	{attribute 'hide'}
+	_ClassName : STRING := __POUNAME();
+END_VAR
+VAR
+	_FixedMessage : TOF_Core.FixedEventLoggerMessage(
+		eventEntry := TC_EVENTS.OpenFrameworkLoggerEventClass.InformationEvent
+	);
+	_ConfigurableMessage : TOF_Core.ConfigurableEventLoggerMessage;
+	_UnconfiguredMessage : TOF_Core.ConfigurableEventLoggerMessage;
+	_MessageArray : ARRAY [0..1] OF TOF_Core.ConfigurableEventLoggerMessage;
+	_Probe : TypedEventLoggerMessageProbe(
+		eventEntry := TC_EVENTS.OpenFrameworkLoggerEventClass.WarningEvent
+	);
+	_DefaultSourceId : UDINT;
+END_VAR]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[]]></ST>
+    </Implementation>
+    <Folder Name="Overriden methods" Id="{8ef895ae-bfee-4bc6-8496-7ca042ef62c1}" />
+    <Property Name="ClassName" Id="{d847613f-ad97-442e-be82-f96bae4c53f2}">
+      <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
+PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{8105bfb5-0e71-4731-ab8d-6c8b1411d1ab}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[ClassName REF= _ClassName;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="ExecuteTest" Id="{0b1ac057-7ce8-428a-bff1-9150ed6e1a21}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[METHOD PROTECTED ExecuteTest
+VAR
+	arguments : Tc3_EventLogger.I_TcArguments;
+	messageItf : TOF_Core.IEventLoggerMessage;
+	customGuid : Global.GUID;
+	sourceGuid : Global.GUID;
+	sourceName : STRING(255);
+	blankJson : STRING(255);
+	exceptionCode : __SYSTEM.ExceptionCode;
+	caught : TOF_Core.IException;
+	valueNotSupported : TOF_Core.IArgumentValueNotSupportedException;
+	invalidState : TOF_Core.IInvalidStateException;
+	rejected : BOOL;
+	baseSize : ULINT;
+	probeSize : ULINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[// Ensure deterministic initial state across repeated test runs.
+Assert.ThatBool(
+	actual := _FixedMessage.TryRelease(),
+	message := "Initial TryRelease on fixed message must succeed"
+).IsTrue();
+Assert.ThatBool(
+	actual := _ConfigurableMessage.TryRelease(),
+	message := "Initial TryRelease on configurable message must succeed"
+).IsTrue();
+Assert.ThatBool(
+	actual := _MessageArray[0].TryRelease(),
+	message := "Initial TryRelease on message array[0] must succeed"
+).IsTrue();
+Assert.ThatBool(
+	actual := _MessageArray[1].TryRelease(),
+	message := "Initial TryRelease on message array[1] must succeed"
+).IsTrue();
+
+// Unconfigured ConfigurableEventLoggerMessage must fail fast without creating a native message.
+Assert.ThatBool(
+	actual := _UnconfiguredMessage.IsConfigured,
+	message := "Unconfigured message must report IsConfigured = FALSE"
+).IsFalse();
+Assert.ThatBool(
+	actual := _UnconfiguredMessage.IsCreated,
+	message := "Unconfigured message must report IsCreated = FALSE"
+).IsFalse();
+Assert.ThatBool(
+	actual := _UnconfiguredMessage.TrySend(),
+	message := "Unconfigured TrySend must return FALSE"
+).IsFalse();
+Assert.ThatBool(
+	actual := _UnconfiguredMessage.TryPrepareArguments(arguments => arguments),
+	message := "Unconfigured TryPrepareArguments must return FALSE"
+).IsFalse();
+Assert.ThatBool(
+	actual := arguments = 0,
+	message := "Failed TryPrepareArguments must clear arguments output"
+).IsTrue();
+Assert.ThatBool(
+	actual := _UnconfiguredMessage.TrySetJsonAttribute(jsonAttribute := '{"test":"unconfigured"}'),
+	message := "Unconfigured TrySetJsonAttribute must return FALSE"
+).IsFalse();
+Assert.ThatBool(
+	actual := _UnconfiguredMessage.TrySetSourceGuid(sourceGuid := customGuid),
+	message := "Unconfigured TrySetSourceGuid must return FALSE"
+).IsFalse();
+Assert.ThatBool(
+	actual := _UnconfiguredMessage.TryClearArguments(),
+	message := "Unconfigured TryClearArguments must succeed as no-op"
+).IsTrue();
+Assert.ThatBool(
+	actual := _UnconfiguredMessage.TryRelease(),
+	message := "Unconfigured TryRelease must succeed as no-op"
+).IsTrue();
+_UnconfiguredMessage.ClearArguments();
+_UnconfiguredMessage.Release();
+
+rejected := FALSE;
+
+__TRY
+	_UnconfiguredMessage.Send();
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejected := caught <> 0 AND_THEN __QUERYINTERFACE(caught, invalidState);
+__ENDTRY
+
+caught := 0;
+invalidState := 0;
+Assert.ThatBool(
+	actual := rejected,
+	message := "Unconfigured Send must throw InvalidStateException"
+).IsTrue();
+
+rejected := FALSE;
+
+__TRY
+	arguments := _UnconfiguredMessage.PrepareArguments();
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejected := caught <> 0 AND_THEN __QUERYINTERFACE(caught, invalidState);
+__ENDTRY
+
+caught := 0;
+invalidState := 0;
+Assert.ThatBool(
+	actual := rejected,
+	message := "Unconfigured PrepareArguments must throw InvalidStateException"
+).IsTrue();
+
+rejected := FALSE;
+
+__TRY
+	_UnconfiguredMessage.SetJsonAttribute(jsonAttribute := '{"test":"unconfigured"}');
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejected := caught <> 0 AND_THEN __QUERYINTERFACE(caught, invalidState);
+__ENDTRY
+
+caught := 0;
+invalidState := 0;
+Assert.ThatBool(
+	actual := rejected,
+	message := "Unconfigured SetJsonAttribute must throw InvalidStateException"
+).IsTrue();
+
+rejected := FALSE;
+
+__TRY
+	_UnconfiguredMessage.SetSourceGuid(sourceGuid := customGuid);
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejected := caught <> 0 AND_THEN __QUERYINTERFACE(caught, invalidState);
+__ENDTRY
+
+caught := 0;
+invalidState := 0;
+Assert.ThatBool(
+	actual := rejected,
+	message := "Unconfigured SetSourceGuid must throw InvalidStateException"
+).IsTrue();
+Assert.ThatBool(
+	actual := _UnconfiguredMessage.IsCreated,
+	message := "Unconfigured rejections must not create the native message"
+).IsFalse();
+
+// FixedEventLoggerMessage checks.
+Assert.ThatBool(
+	actual := _FixedMessage.IsConfigured,
+	message := "Fixed message must be configured from construction"
+).IsTrue();
+Assert.ThatBool(
+	actual := _FixedMessage.IsCreated,
+	message := "Fixed message must not be created before first operation"
+).IsFalse();
+Assert.ThatBool(
+	actual := _FixedMessage.Severity = Global.TcEventSeverity.Info,
+	message := "Fixed message must expose initial event entry severity"
+).IsTrue();
+
+// Blank JSON must fail before creating the native message.
+blankJson := '   ';
+Assert.ThatBool(
+	actual := _FixedMessage.TrySetJsonAttribute(jsonAttribute := blankJson),
+	message := "TrySetJsonAttribute must reject whitespace-only JSON"
+).IsFalse();
+Assert.ThatBool(
+	actual := _FixedMessage.IsCreated,
+	message := "TrySetJsonAttribute rejection must not create the native message"
+).IsFalse();
+
+rejected := FALSE;
+blankJson := '';
+
+__TRY
+	_FixedMessage.SetJsonAttribute(jsonAttribute := blankJson);
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejected := caught <> 0 AND_THEN __QUERYINTERFACE(caught, valueNotSupported);
+__ENDTRY
+
+caught := 0;
+valueNotSupported := 0;
+
+Assert.ThatBool(
+	actual := rejected,
+	message := "SetJsonAttribute must throw ArgumentValueNotSupportedException for empty JSON"
+).IsTrue();
+Assert.ThatBool(
+	actual := _FixedMessage.IsCreated,
+	message := "SetJsonAttribute rejection must not create the native message"
+).IsFalse();
+
+// Polymorphic IEventLoggerMessage calls on FixedEventLoggerMessage.
+messageItf := _FixedMessage;
+messageItf.Send();
+Assert.ThatBool(
+	actual := messageItf.IsCreated,
+	message := "Send via IEventLoggerMessage must lazily create the native message"
+).IsTrue();
+
+arguments := messageItf.PrepareArguments();
+Assert.ThatBool(
+	actual := arguments <> 0,
+	message := "PrepareArguments must return a non-null interface"
+).IsTrue();
+arguments.AddDInt(value := 42);
+Assert.ThatBool(
+	actual := messageItf.TrySend(),
+	message := "TrySend with arguments must succeed"
+).IsTrue();
+
+arguments := 0;
+Assert.ThatBool(
+	actual := messageItf.TryPrepareArguments(arguments => arguments),
+	message := "TryPrepareArguments must succeed"
+).IsTrue();
+Assert.ThatBool(
+	actual := arguments <> 0,
+	message := "TryPrepareArguments must return a non-null interface"
+).IsTrue();
+arguments.AddStringByValue(value := 'OpenFramework');
+messageItf.ClearArguments();
+Assert.ThatBool(
+	actual := messageItf.TryClearArguments(),
+	message := "TryClearArguments must succeed"
+).IsTrue();
+messageItf.SetJsonAttribute(jsonAttribute := '{"test":"ok"}');
+Assert.ThatBool(
+	actual := messageItf.TrySetJsonAttribute(jsonAttribute := '{"step":2}'),
+	message := "TrySetJsonAttribute must accept valid JSON"
+).IsTrue();
+Assert.ThatBool(
+	actual := messageItf.TrySend(),
+	message := "TrySend with JSON must succeed"
+).IsTrue();
+messageItf.Release();
+Assert.ThatBool(
+	actual := messageItf.IsCreated,
+	message := "Release via IEventLoggerMessage must clear IsCreated"
+).IsFalse();
+
+// ConfigurableEventLoggerMessage configuration, SourceGuid, and reconfiguration reset.
+IF NOT _ConfigurableMessage.IsConfigured THEN
+	_DefaultSourceId := _ConfigurableMessage.SourceId;
+END_IF
+
+Assert.ThatBool(
+	actual := _ConfigurableMessage.TryConfigure(
+		eventEntry := TC_EVENTS.OpenFrameworkLoggerEventClass.InformationEvent,
+		sourceName := 'Tests.ConfiguredSource',
+		sourceId := 77
+	),
+	message := "TryConfigure must succeed on configurable message"
+).IsTrue();
+Assert.ThatBool(
+	actual := _ConfigurableMessage.IsConfigured,
+	message := "TryConfigure must set IsConfigured to TRUE"
+).IsTrue();
+sourceName := _ConfigurableMessage.SourceName;
+Assert.ThatString(
+	actual := sourceName,
+	message := "TryConfigure must update SourceName"
+).ToBe(expected := 'Tests.ConfiguredSource');
+Assert.ThatUDInt(
+	actual := _ConfigurableMessage.SourceId,
+	message := "TryConfigure must update SourceId"
+).ToBe(expected := 77);
+
+customGuid.Data1 := 16#12345678;
+_ConfigurableMessage.SetSourceGuid(sourceGuid := customGuid);
+sourceGuid := _ConfigurableMessage.SourceGuid;
+Assert.ThatUDInt(
+	actual := sourceGuid.Data1,
+	message := "SetSourceGuid must update SourceGuid"
+).ToBe(expected := 16#12345678);
+
+customGuid.Data1 := 16#87654321;
+Assert.ThatBool(
+	actual := _ConfigurableMessage.TrySetSourceGuid(sourceGuid := customGuid),
+	message := "TrySetSourceGuid must succeed on configured message"
+).IsTrue();
+sourceGuid := _ConfigurableMessage.SourceGuid;
+Assert.ThatUDInt(
+	actual := sourceGuid.Data1,
+	message := "TrySetSourceGuid must update SourceGuid"
+).ToBe(expected := 16#87654321);
+
+// Polymorphic IEventLoggerMessage send on ConfigurableEventLoggerMessage.
+messageItf := _ConfigurableMessage;
+Assert.ThatBool(
+	actual := messageItf.TrySend(),
+	message := "TrySend via IEventLoggerMessage on configurable message must succeed"
+).IsTrue();
+Assert.ThatBool(
+	actual := _ConfigurableMessage.IsCreated,
+	message := "TrySend must create the native message"
+).IsTrue();
+
+// Reconfiguration releases native message and resets SourceGuid when omitted.
+_ConfigurableMessage.Configure(
+	eventEntry := TC_EVENTS.OpenFrameworkLoggerEventClass.WarningEvent,
+	sourceName := 'Tests.ReconfiguredSource',
+	sourceId := 0
+);
+Assert.ThatBool(
+	actual := _ConfigurableMessage.IsCreated,
+	message := "Configure must release an existing native message"
+).IsFalse();
+Assert.ThatBool(
+	actual := _ConfigurableMessage.Severity = Global.TcEventSeverity.Warning,
+	message := "Configure must update Severity"
+).IsTrue();
+sourceName := _ConfigurableMessage.SourceName;
+Assert.ThatString(
+	actual := sourceName,
+	message := "Configure must update SourceName"
+).ToBe(expected := 'Tests.ReconfiguredSource');
+Assert.ThatUDInt(
+	actual := _ConfigurableMessage.SourceId,
+	message := "Re-Configure with sourceId := 0 must restore default SourceId"
+).ToBe(expected := _DefaultSourceId);
+sourceGuid := _ConfigurableMessage.SourceGuid;
+Assert.ThatUDInt(
+	actual := sourceGuid.Data1,
+	message := "Re-Configure must reset previously set SourceGuid"
+).ToBe(expected := 0);
+Assert.ThatBool(
+	actual := _ConfigurableMessage.TrySend(),
+	message := "TrySend after reconfiguration must recreate and send"
+).IsTrue();
+
+// Array of ConfigurableEventLoggerMessage works without FB_init.
+Assert.ThatBool(
+	actual := _MessageArray[0].TryConfigure(
+		eventEntry := TC_EVENTS.OpenFrameworkLoggerEventClass.InformationEvent,
+		sourceName := 'Tests.MessageArray.0',
+		sourceId := 10
+	),
+	message := "TryConfigure on message array[0] must succeed"
+).IsTrue();
+Assert.ThatBool(
+	actual := _MessageArray[1].TryConfigure(
+		eventEntry := TC_EVENTS.OpenFrameworkLoggerEventClass.WarningEvent,
+		sourceName := 'Tests.MessageArray.1',
+		sourceId := 11
+	),
+	message := "TryConfigure on message array[1] must succeed"
+).IsTrue();
+Assert.ThatBool(
+	actual := _MessageArray[0].TrySend(),
+	message := "TrySend on message array[0] must succeed"
+).IsTrue();
+Assert.ThatBool(
+	actual := _MessageArray[1].TrySend(),
+	message := "TrySend on message array[1] must succeed"
+).IsTrue();
+
+// Subclass metadata and SelfSize verification.
+_Probe.SetPayload(value := 123);
+baseSize := _FixedMessage.SelfSize;
+probeSize := _Probe.SelfSize;
+Assert.ThatULInt(
+	actual := probeSize,
+	message := "Derived AbstractEventLoggerMessage probe must report larger SelfSize"
+).IsGreaterThan(expected := baseSize);
+Assert.ThatString(
+	actual := _Probe.ClassName,
+	message := "Derived probe must override ClassName"
+).ToBe(expected := 'TypedEventLoggerMessageProbe');
+Assert.ThatBool(
+	actual := _Probe.TrySend(),
+	message := "Derived probe TrySend must succeed"
+).IsTrue();
+
+_ConfigurableMessage.Release();
+Assert.ThatBool(
+	actual := _ConfigurableMessage.IsCreated,
+	message := "Release must clear IsCreated"
+).IsFalse();]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="NamespaceName" Id="{8f7fa00a-8bd4-41b0-a3a5-9d28ef2011fd}">
+      <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
+PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{08be2786-5bf3-4a29-9c5a-bdea3ef1ee54}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[NamespaceName REF= CurrentNamespace.Name;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="OnAfterTest" Id="{c6eec39b-9376-4bfa-95e2-4b556704a7d6}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[METHOD PROTECTED OnAfterTest]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_FixedMessage.TryRelease();
+_ConfigurableMessage.TryRelease();
+_UnconfiguredMessage.TryRelease();
+_MessageArray[0].TryRelease();
+_MessageArray[1].TryRelease();
+_Probe.TryRelease();]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="SelfSize" Id="{a594ec28-908b-48cf-87a0-d7f810497cdb}">
+      <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
+PROPERTY SelfSize : ULINT]]></Declaration>
+      <Get Name="Get" Id="{70b72243-f459-4890-ac54-7e73f0ffbed2}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[SelfSize := XSIZEOF(THIS^);]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+  </POU>
+</TcPlcObject>

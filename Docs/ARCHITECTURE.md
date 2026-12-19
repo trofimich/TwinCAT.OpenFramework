@@ -10,7 +10,10 @@ boundaries between subsystems; detailed contracts live beside the declarations i
   terminal OOM latch + `HasAllocationFailed`), `ExceptionManager` (per-task payload), `TOF_Core.Exceptions`
   (zero-allocation facade), `ERROR` and `ERROR_MESSAGE` (`WSTRING(Parameters.ERROR_MESSAGE_WIDE_CHAR_SIZE)` = 500),
   `System` (per-task readiness/time/cycle count), `LogManager` (task-local
-  `CurrentTaskLogger`/`ExecuteCurrentTaskLogger` with per-task re-entry protection), `EventLoggerMessage`,
+  `CurrentTaskLogger`/`ExecuteCurrentTaskLogger` with per-task re-entry protection),
+  `IEventLoggerMessage`/`AbstractEventLoggerMessage`/`FixedEventLoggerMessage`/`ConfigurableEventLoggerMessage`,
+  `IAlarm`/`AbstractEventLoggerAlarm`/`FixedEventLoggerAlarm`/`ConfigurableEventLoggerAlarm`,
+  `IAlarmGroup`/`AlarmGroup<N>`,
   `IConfigurationSerializable` / `IConfigurationReader` / `IConfigurationWriter` /
   `IConfigurationDeserializationContext`, base `Actions`/`Events` interfaces.
 - **`Comparison` (`TOF_Comparison`) & `Collections` (`TOF_Collections`)**:
@@ -58,12 +61,13 @@ boundaries between subsystems; detailed contracts live beside the declarations i
     file queue and close. Before an online change the owner completes these operations
     ([Guides/FileSystemOnlineChange.md](../Guides/FileSystemOnlineChange.md)).
   - `Loggers` implements `SimpleTextFileLogger` (ring buffer without dynamic memory and self-contained Beckhoff
-    file/directory state machine), `EventLogger` (based on `Core.EventLoggerMessage`) and `QueuedLogger` (a safe
-    bridge to a shared backend with a single owner task).
+    file/directory state machine), `EventLogger` (wraps `Tc3_EventLogger.FB_TcEventLogger` directly) and
+    `QueuedLogger` (a safe bridge to a shared backend with a single owner task).
 - **`JSON` (`TOF_JSON`) & `Workflow` (`TOF_Workflow`)**:
   - `JSON`: `AutomaticJsonSerializer` (`ANY`/`VAR_INFO`) and `JsonConfigurationReader` / `JsonConfigurationWriter`
-    (streaming read/write of `IConfigurationSerializable`). Both of them and `EventLoggerMessage` require one owner
-    task per instance, without reentrancy ([Guides/JsonAndEventLoggerOwnership.md](../Guides/JsonAndEventLoggerOwnership.md)).
+    (streaming read/write of `IConfigurationSerializable`). These classes, the `Fixed*`/`Configurable*`
+    EventLogger message and alarm classes, and `AlarmGroup<N>` require one owner task per instance, without
+    reentrancy ([Guides/JsonAndEventLoggerOwnership.md](../Guides/JsonAndEventLoggerOwnership.md)).
   - `Workflow` executes scenarios of activities, conditions, and variable scopes of activities and of the Workflow
     (`IWorkflowLifecycle.TryGetVariable`, `IOwnedVariableScope`, `IExternalVariableBinder`). The application owner
     assembles a static or dynamic graph in ST, and `WorkflowLoader` restores the graph from configuration through

@@ -1,0 +1,867 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="AbstractEventLoggerMessage" Id="{ddbc54e7-0378-473f-9a04-b0646ec51a20}" SpecialFunc="None">
+    <Declaration><![CDATA[(*
+SPDX-FileCopyrightText: © 2026 Oleksandr Tiutyk <trofimich@gmail.com>
+SPDX-License-Identifier: MIT
+License: https://opensource.org/license/mit
+*)
+
+(*!
+<summary>Base implementation for stateless TwinCAT EventLogger messages.</summary>
+<description>
+Wraps Tc3_EventLogger.FB_TcMessage for single-task use. The native message is created lazily on the first
+operation that needs it (PrepareArguments, SetJsonAttribute, Send, or their Try variants) and retained across
+subsequent sends. This base class declares no FB_init so configurable descendants remain usable in arrays;
+concrete descendants initialize configuration through InitializeFixedMessage or ConfigureMessage. This class is
+non-copyable (no_assign) and must not be called directly. Application calls and property reads belong to one
+owner task per instance; do not overlap or reenter calls across tasks. FB_exit releases any created native
+message without raising exceptions, including during Online Change relocation (bInCopyCode = TRUE), where the
+relocated copy recreates the native message lazily on next use. Concrete descendants must declare _ClassName
+in VAR_STAT and implement ClassName and SelfSize; descendants in another library must also override
+NamespaceName.
+</description>
+*)
+
+{attribute 'no_assign'}
+{attribute 'no_explicit_call' := 'do not call this function block directly'}
+FUNCTION_BLOCK ABSTRACT AbstractEventLoggerMessage EXTENDS Object IMPLEMENTS IEventLoggerMessage
+VAR
+	{attribute 'hide'}
+	_Configured : BOOL;
+	{attribute 'hide'}
+	_Created : BOOL;
+	{attribute 'hide'}
+	_EventEntry : Global.TcEventEntry;
+	_SourceInfo : Tc3_EventLogger.FB_TcSourceInfo;
+	{attribute 'hide'}
+	_Message : Tc3_EventLogger.FB_TcMessage;
+END_VAR]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[]]></ST>
+    </Implementation>
+    <Folder Name="Service methods" Id="{9ed555fd-0cdf-410e-8050-f39c69ebb22f}" />
+    <Method Name="ClearArguments" Id="{8dc03799-1fab-4dc4-989d-4698841c8ca4}">
+      <Declaration><![CDATA[(*!
+<summary>Clears arguments on the native message when it has been created.</summary>
+<description>
+Idempotent no-op if the native message has not been created yet. Raises if the terminal allocation-failure
+latch is set or if FB_TcMessage.ipArguments returns null on a created message.
+</description>
+*)
+METHOD FINAL ClearArguments
+VAR
+	formattedMessage : ERROR_MESSAGE;
+	localArguments : Tc3_EventLogger.I_TcArguments;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[DynamicMemoryManager.RaiseIfAllocationFailed();
+
+IF NOT _Created THEN
+	RETURN;
+END_IF
+
+localArguments := _Message.ipArguments;
+
+IF localArguments = 0 THEN
+	formattedMessage := WideStrings.Concat255(
+		"Message ",
+		TO_WSTRING(ClassName),
+		": FB_TcMessage.ipArguments returned null."
+	);
+
+	Exceptions.ThrowStandard(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := formattedMessage
+	);
+END_IF
+
+localArguments.Clear();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="ConfigureMessage" Id="{cb93587c-ad5d-4999-b16a-97336a223f5e}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*!
+<summary>Applies event entry and optional source overrides, releasing any created native message first.</summary>
+<description>
+Checks the terminal allocation-failure latch before mutating state. On the first configuration call, leaves
+the initial _SourceInfo untouched before applying nonempty sourceName and nonzero sourceId so the default
+TwinCAT ADS symbol path is preserved. On subsequent calls (when IsConfigured is already TRUE), clears and
+resets _SourceInfo to defaults before applying overrides, which also resets any previously set SourceGuid.
+</description>
+<param name="eventEntry">Event definition to use when creating the native message.</param>
+<param name="sourceName">Custom source name, or empty to preserve the TwinCAT default symbol path.</param>
+<param name="sourceId">Custom source identifier, or 0 to preserve the default source ID.</param>
+*)
+METHOD PROTECTED FINAL ConfigureMessage
+VAR_INPUT
+	eventEntry : Global.TcEventEntry;
+	sourceName : STRING(255);
+	sourceId : UDINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[DynamicMemoryManager.RaiseIfAllocationFailed();
+
+IF _Created THEN
+	Release();
+END_IF
+
+IF _Configured THEN
+	_SourceInfo.Clear();
+	_SourceInfo.ResetToDefault();
+END_IF
+
+IF sourceName <> '' THEN
+	_SourceInfo.sName := sourceName;
+END_IF
+
+IF sourceId <> 0 THEN
+	_SourceInfo.nId := sourceId;
+END_IF
+
+_EventEntry := eventEntry;
+_Configured := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="EnsureConfigured" Id="{607f8112-b67f-4e98-9804-a44cae5df392}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*!
+<summary>Raises InvalidStateException when this message has not been configured yet.</summary>
+*)
+METHOD PROTECTED FINAL EnsureConfigured
+VAR
+	errorMessage : ERROR_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _Configured THEN
+	RETURN;
+END_IF
+
+errorMessage := "Message is not configured.";
+
+Exceptions.ThrowInvalidState(
+	sourceNamespaceName := NamespaceName,
+	sourceClassName := ClassName,
+	sourcePOUName := __POUNAME(),
+	sourcePosition := __POSITION(),
+	message := errorMessage
+);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="ensureCreated" Id="{83a1d5b9-404a-4156-8751-26dc3dc9577a}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Creates the native message lazily when not yet created; throws on OOM latch or non-S_OK HRESULT. *)
+METHOD PRIVATE ensureCreated
+VAR
+	result : HRESULT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[DynamicMemoryManager.RaiseIfAllocationFailed();
+
+IF _Created THEN
+	RETURN;
+END_IF
+
+result := _Message.CreateEx(stEventEntry := _EventEntry, ipSourceInfo := _SourceInfo);
+
+IF result <> Tc3_Module.S_OK THEN
+	throwNativeFailure(
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		operationName := "FB_TcMessage.CreateEx",
+		result := result
+	);
+END_IF
+
+_Created := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="EventEntry" Id="{98ce1fc4-603e-44a2-95bc-ad59f81d414b}">
+      <Declaration><![CDATA[(*!
+<summary>Provides the configured event entry used to create the native message without copying.</summary>
+<description>
+Borrowed read-only reference valid throughout the instance lifetime. Do not modify the referenced value:
+ST does not enforce read-only access, and mutating it desynchronizes cached configuration from the native
+message. This is a live view that reflects subsequent reconfiguration.
+</description>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL EventEntry : REFERENCE TO Global.TcEventEntry]]></Declaration>
+      <Get Name="Get" Id="{0cba82b2-8f7c-4892-850d-093ef9a4febd}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[EventEntry REF= _EventEntry;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="FB_exit" Id="{35cb9c0e-cb9c-44a6-98f3-f00d520158c3}">
+      <Declaration><![CDATA[(*!
+<summary>Releases the EventLogger instance if it was created.</summary>
+<description>
+Calls FB_TcMessage.Release once and resets the creation flag so a copied instance after Online Change
+recreates the native message cleanly while preserving configured source information and event entry. The
+HRESULT is ignored during destruction; failure is not converted into a framework exception.
+</description>
+<param name="bInCopyCode">TRUE: the exit method is called for exiting an instance that is copied afterwards (online change).</param>
+*)
+METHOD FB_exit : BOOL
+VAR_INPUT
+	bInCopyCode : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _Created THEN
+	_Message.Release();
+	_Created := FALSE;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="InitializeFixedMessage" Id="{a63790e0-10dd-45ee-913f-7ebec910bf7f}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*!
+<summary>Stores eventEntry and marks the message configured without creating the native handle or throwing.</summary>
+<description>
+Intended for concrete FB_init implementations when bInCopyCode is FALSE. Preserves the default TwinCAT ADS
+symbol path in _SourceInfo.
+</description>
+<param name="eventEntry">Event definition used when creating the native message.</param>
+*)
+METHOD PROTECTED FINAL InitializeFixedMessage
+VAR_INPUT
+	eventEntry : Global.TcEventEntry;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_EventEntry := eventEntry;
+_Configured := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="isBlankString255" Id="{9ad71167-ccf0-4b96-8f5e-86a30759cf1e}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Returns TRUE when value is empty or contains only ASCII whitespace bytes before the null terminator. *)
+METHOD PRIVATE isBlankString255 : BOOL
+VAR_INPUT
+	value : STRING(255);
+END_VAR
+VAR
+	i : INT;
+	currentByte : BYTE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[isBlankString255 := TRUE;
+
+FOR i := 0 TO 255 DO
+	currentByte := value[i];
+
+	IF currentByte = 0 THEN
+		RETURN;
+	END_IF
+
+	IF currentByte <> 16#20
+		AND_THEN currentByte <> 16#09
+		AND_THEN currentByte <> 16#0A
+		AND_THEN currentByte <> 16#0B
+		AND_THEN currentByte <> 16#0C
+		AND_THEN currentByte <> 16#0D
+	THEN
+		isBlankString255 := FALSE;
+		RETURN;
+	END_IF
+END_FOR]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="IsConfigured" Id="{cc041452-3a20-41db-bbad-5acc2ac5db53}">
+      <Declaration><![CDATA[(*!
+<summary>Reports whether this message has valid event-entry configuration and is ready for use.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL IsConfigured : BOOL]]></Declaration>
+      <Get Name="Get" Id="{87a2ea92-f303-4c63-ba88-bad31688e3c0}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[IsConfigured := _Configured;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="IsCreated" Id="{8db2ec8c-04c0-4c39-8019-da7498e5ad9d}">
+      <Declaration><![CDATA[(*!
+<summary>Reports whether the underlying native FB_TcMessage instance is currently created.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL IsCreated : BOOL]]></Declaration>
+      <Get Name="Get" Id="{6bc79c6a-d8f6-439a-b536-90843d30eccd}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[IsCreated := _Created;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="NamespaceName" Id="{7bbece78-8941-47da-bb11-9bd125d9a7f3}">
+      <Declaration><![CDATA[(*!
+<summary>Provides the library namespace used in diagnostics.</summary>
+<description>
+Borrowed read-only reference to the compiler-initialized library namespace; no ownership transfer. Descendants
+in another library must override this property.
+</description>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{a57686a2-fe0b-4fbd-8e1a-d10a05eac4cf}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[NamespaceName REF= CurrentNamespace.Name;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="PrepareArguments" Id="{16ef81f2-d8ea-4de4-a1b0-e2e769a6be4a}">
+      <Declaration><![CDATA[(*!
+<summary>Ensures the native message exists, clears its arguments, and returns the argument interface.</summary>
+<description>
+Callers may chain Add methods on the returned I_TcArguments interface before calling Send. Raises
+InvalidStateException when IsConfigured is FALSE. Raises if the terminal allocation-failure latch is set,
+native creation fails, or FB_TcMessage.ipArguments returns null. Do not retain the returned interface past
+Release, reconfiguration, or FB_exit.
+</description>
+*)
+METHOD FINAL PrepareArguments : Tc3_EventLogger.I_TcArguments
+VAR
+	formattedMessage : ERROR_MESSAGE;
+	localArguments : Tc3_EventLogger.I_TcArguments;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[DynamicMemoryManager.RaiseIfAllocationFailed();
+EnsureConfigured();
+ensureCreated();
+localArguments := _Message.ipArguments;
+
+IF localArguments = 0 THEN
+	formattedMessage := WideStrings.Concat255(
+		"Message ",
+		TO_WSTRING(ClassName),
+		": FB_TcMessage.ipArguments returned null."
+	);
+
+	Exceptions.ThrowStandard(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := formattedMessage
+	);
+END_IF
+
+localArguments.Clear();
+PrepareArguments := localArguments;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="Release" Id="{f468a34c-f656-408f-aeab-ce32ee6103fd}">
+      <Declaration><![CDATA[(*!
+<summary>Releases the native FB_TcMessage instance if it was created.</summary>
+<description>
+Idempotent no-op when IsCreated is FALSE. Resets IsCreated to FALSE even if Release returns a non-S_OK HRESULT,
+then raises a StandardException containing the failed HRESULT.
+</description>
+*)
+METHOD FINAL Release
+VAR
+	result : HRESULT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF NOT _Created THEN
+	RETURN;
+END_IF
+
+result := _Message.Release();
+_Created := FALSE;
+
+IF result <> Tc3_Module.S_OK THEN
+	throwNativeFailure(
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		operationName := "FB_TcMessage.Release",
+		result := result
+	);
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="Send" Id="{9aa2fa6a-c670-47fa-a88b-b563d3315412}">
+      <Declaration><![CDATA[(*!
+<summary>Ensures the native message exists and sends it to TwinCAT EventLogger.</summary>
+<description>
+Raises InvalidStateException when IsConfigured is FALSE. Raises if the terminal allocation-failure latch is
+set, CreateEx fails, or Send returns a non-S_OK HRESULT. A successfully created native message is retained
+even if Send fails.
+</description>
+*)
+METHOD FINAL Send
+VAR
+	result : HRESULT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[DynamicMemoryManager.RaiseIfAllocationFailed();
+EnsureConfigured();
+ensureCreated();
+result := _Message.Send(nTimeStamp := 0);
+
+IF result <> Tc3_Module.S_OK THEN
+	throwNativeFailure(
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		operationName := "FB_TcMessage.Send",
+		result := result
+	);
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="SetJsonAttribute" Id="{f867ba52-1d70-44ad-91d9-8fbc572305cd}">
+      <Declaration><![CDATA[(*!
+<summary>Sets the JSON payload attribute on the native message, creating it lazily if needed.</summary>
+<description>
+Raises InvalidStateException when IsConfigured is FALSE. Rejects empty or whitespace-only jsonAttribute
+before creating the native message by raising ArgumentValueNotSupportedException. Raises if the terminal
+allocation-failure latch is set, CreateEx fails, or FB_TcMessage.SetJsonAttribute returns a non-S_OK HRESULT.
+</description>
+<param name="jsonAttribute">Non-blank JSON text supplied to FB_TcMessage.SetJsonAttribute.</param>
+*)
+METHOD FINAL SetJsonAttribute
+VAR_INPUT
+	jsonAttribute : STRING(255);
+END_VAR
+VAR
+	result : HRESULT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[DynamicMemoryManager.RaiseIfAllocationFailed();
+EnsureConfigured();
+
+IF isBlankString255(value := jsonAttribute) THEN
+	Exceptions.ThrowArgumentValueNotSupported(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		argumentName := 'jsonAttribute',
+		argumentValue := jsonAttribute
+	);
+END_IF
+
+ensureCreated();
+result := _Message.SetJsonAttribute(sJsonAttribute := jsonAttribute);
+
+IF result <> Tc3_Module.S_OK THEN
+	throwNativeFailure(
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		operationName := "FB_TcMessage.SetJsonAttribute",
+		result := result
+	);
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="SetMessageSourceGuid" Id="{b1d794ed-16dd-430e-92f9-72e4100e1770}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*!
+<summary>Updates the configured source GUID on a configured message and releases any native handle.</summary>
+<description>
+Checks the terminal allocation-failure latch and requires IsConfigured to be TRUE before mutating state.
+</description>
+<param name="sourceGuid">GUID stored in FB_TcSourceInfo.guid for subsequent message creation.</param>
+*)
+METHOD PROTECTED FINAL SetMessageSourceGuid
+VAR_INPUT
+	sourceGuid : Global.GUID;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[DynamicMemoryManager.RaiseIfAllocationFailed();
+EnsureConfigured();
+
+IF _Created THEN
+	Release();
+END_IF
+
+_SourceInfo.guid := sourceGuid;]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="Severity" Id="{65b4a9c0-d689-41f8-8256-02034acd92b6}">
+      <Declaration><![CDATA[(*!
+<summary>Returns the severity from the configured event entry.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL Severity : Global.TcEventSeverity]]></Declaration>
+      <Get Name="Get" Id="{8892ee96-15ef-45d2-9101-bd3bce0506bc}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[Severity := _EventEntry.eSeverity;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="SourceGuid" Id="{974c43d0-c0c4-461f-964e-38f4844f3ecd}">
+      <Declaration><![CDATA[(*!
+<summary>Returns the GUID stored in the configured source information.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL SourceGuid : Global.GUID]]></Declaration>
+      <Get Name="Get" Id="{1611662e-f3be-4b06-a127-8c94e6eb6b82}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[SourceGuid := _SourceInfo.guid;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="SourceId" Id="{8d2ad99f-cf6a-4d29-8c1e-b1f82a867e69}">
+      <Declaration><![CDATA[(*!
+<summary>Returns the source identifier stored in the configured source information.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL SourceId : UDINT]]></Declaration>
+      <Get Name="Get" Id="{40a68518-9376-4054-bc5b-b8f0bd16178f}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[SourceId := _SourceInfo.nId;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="SourceName" Id="{8f512268-d05c-415a-a266-3ee6cc50e8ab}">
+      <Declaration><![CDATA[(*!
+<summary>Returns the source name stored in the configured source information.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL SourceName : STRING(255)]]></Declaration>
+      <Get Name="Get" Id="{775a071a-832d-4f87-9bf9-9889dc019ca9}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[SourceName := _SourceInfo.sName;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="throwNativeFailure" Id="{ffccf7d8-d85a-4946-8aa4-7bcc8d81d557}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Formats a hex HRESULT diagnostic and throws StandardException with the HRESULT as errorCode. *)
+METHOD PRIVATE throwNativeFailure
+VAR_INPUT
+	sourcePOUName : STRING(128);
+	sourcePosition : STRING;
+	operationName : WSTRING(80);
+	result : HRESULT;
+END_VAR
+VAR
+	formattedMessage : ERROR_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[formattedMessage := WideStrings.Concat255(
+	"Message ",
+	TO_WSTRING(ClassName),
+	": ",
+	operationName,
+	" failed with HRESULT = 0x",
+	TO_WSTRING(Tc2_Utilities.DWORD_TO_HEXSTR(in := TO_DWORD(result), iPrecision := 8, bLoCase := FALSE))
+);
+
+Exceptions.ThrowStandard(
+	sourceNamespaceName := NamespaceName,
+	sourceClassName := ClassName,
+	sourcePOUName := sourcePOUName,
+	sourcePosition := sourcePosition,
+	message := formattedMessage,
+	errorCode := TO_UDINT(result)
+);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="TryClearArguments" Id="{89bafc0f-91c2-4450-bad7-9d9705193253}">
+      <Declaration><![CDATA[(*!
+<summary>Attempts to clear arguments on the native message without throwing exceptions.</summary>
+<description>
+Returns FALSE if the terminal allocation-failure latch is set, FB_TcMessage.ipArguments returns null, or an
+exception is caught. Returns TRUE as an idempotent no-op when IsCreated is FALSE.
+</description>
+*)
+METHOD FINAL TryClearArguments : BOOL
+VAR
+	localArguments : Tc3_EventLogger.I_TcArguments;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[__TRY
+	IF DynamicMemoryManager.HasAllocationFailed THEN
+		RETURN;
+	END_IF
+
+	IF NOT _Created THEN
+		TryClearArguments := TRUE;
+		RETURN;
+	END_IF
+
+	localArguments := _Message.ipArguments;
+
+	IF localArguments = 0 OR_ELSE DynamicMemoryManager.HasAllocationFailed THEN
+		RETURN;
+	END_IF
+
+	localArguments.Clear();
+	TryClearArguments := NOT DynamicMemoryManager.HasAllocationFailed;
+__CATCH
+	TryClearArguments := FALSE;
+__ENDTRY]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="TryConfigureMessage" Id="{920154b6-8196-48c8-a0bb-c7d77721741a}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*!
+<summary>Attempts to apply event entry and optional source overrides without throwing exceptions.</summary>
+<description>
+Never throws. Returns FALSE without mutating event entry or source information when the terminal
+allocation-failure latch is set, releasing an existing native message fails, or an exception is caught.
+Preserves the initial _SourceInfo symbol path on first configuration; resets _SourceInfo to defaults on
+subsequent configuration calls.
+</description>
+<param name="eventEntry">Event definition to use when creating the native message.</param>
+<param name="sourceName">Custom source name, or empty to preserve the TwinCAT default symbol path.</param>
+<param name="sourceId">Custom source identifier, or 0 to preserve the default source ID.</param>
+*)
+METHOD PROTECTED FINAL TryConfigureMessage : BOOL
+VAR_INPUT
+	eventEntry : Global.TcEventEntry;
+	sourceName : STRING(255);
+	sourceId : UDINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[__TRY
+	IF DynamicMemoryManager.HasAllocationFailed THEN
+		RETURN;
+	END_IF
+
+	IF _Created
+		AND_THEN NOT TryRelease()
+	THEN
+		RETURN;
+	END_IF
+
+	IF _Configured THEN
+		_SourceInfo.Clear();
+		_SourceInfo.ResetToDefault();
+	END_IF
+
+	IF sourceName <> '' THEN
+		_SourceInfo.sName := sourceName;
+	END_IF
+
+	IF sourceId <> 0 THEN
+		_SourceInfo.nId := sourceId;
+	END_IF
+
+	_EventEntry := eventEntry;
+	_Configured := TRUE;
+	TryConfigureMessage := NOT DynamicMemoryManager.HasAllocationFailed;
+__CATCH
+	TryConfigureMessage := FALSE;
+__ENDTRY]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="tryEnsureCreated" Id="{86f2f36b-1bce-4f0a-8a62-7a6b4d4f7372}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* No-throw lazy creation helper respecting the terminal allocation-failure latch. *)
+METHOD PRIVATE tryEnsureCreated : BOOL
+VAR
+	result : HRESULT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF DynamicMemoryManager.HasAllocationFailed THEN
+	RETURN;
+END_IF
+
+IF _Created THEN
+	tryEnsureCreated := TRUE;
+	RETURN;
+END_IF
+
+result := _Message.CreateEx(stEventEntry := _EventEntry, ipSourceInfo := _SourceInfo);
+
+IF result <> Tc3_Module.S_OK OR_ELSE DynamicMemoryManager.HasAllocationFailed THEN
+	RETURN;
+END_IF
+
+_Created := TRUE;
+tryEnsureCreated := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="TryPrepareArguments" Id="{9e23da79-e64e-4382-86e5-41a7de369434}">
+      <Declaration><![CDATA[(*!
+<summary>Attempts to ensure the native message exists, clear its arguments, and return the interface.</summary>
+<description>
+Never throws. Sets arguments to 0 on failure. Returns FALSE when IsConfigured is FALSE, the terminal
+allocation-failure latch is set, CreateEx fails, FB_TcMessage.ipArguments returns null, or an exception is
+caught.
+</description>
+<param name="arguments">Receives the cleared I_TcArguments interface on success, or 0 on failure.</param>
+*)
+METHOD FINAL TryPrepareArguments : BOOL
+VAR_OUTPUT
+	arguments : Tc3_EventLogger.I_TcArguments;
+END_VAR
+VAR
+	localArguments : Tc3_EventLogger.I_TcArguments;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[arguments := 0;
+
+__TRY
+	IF DynamicMemoryManager.HasAllocationFailed
+		OR_ELSE NOT _Configured
+	THEN
+		RETURN;
+	END_IF
+
+	IF NOT tryEnsureCreated() THEN
+		RETURN;
+	END_IF
+
+	localArguments := _Message.ipArguments;
+
+	IF localArguments = 0 OR_ELSE DynamicMemoryManager.HasAllocationFailed THEN
+		RETURN;
+	END_IF
+
+	localArguments.Clear();
+
+	IF DynamicMemoryManager.HasAllocationFailed THEN
+		RETURN;
+	END_IF
+
+	arguments := localArguments;
+	TryPrepareArguments := TRUE;
+__CATCH
+	arguments := 0;
+	TryPrepareArguments := FALSE;
+__ENDTRY]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="TryRelease" Id="{6135c37a-b70a-4703-a6be-9a9711cc2ad6}">
+      <Declaration><![CDATA[(*!
+<summary>Attempts to release the native FB_TcMessage instance without throwing exceptions.</summary>
+<description>
+Returns FALSE if the terminal allocation-failure latch is set or an exception is caught. Returns TRUE as an
+idempotent no-op when IsCreated is FALSE. Resets IsCreated to FALSE when Release is attempted.
+</description>
+*)
+METHOD FINAL TryRelease : BOOL
+VAR
+	result : HRESULT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[__TRY
+	IF DynamicMemoryManager.HasAllocationFailed THEN
+		RETURN;
+	END_IF
+
+	IF NOT _Created THEN
+		TryRelease := TRUE;
+		RETURN;
+	END_IF
+
+	result := _Message.Release();
+	_Created := FALSE;
+	TryRelease := result = Tc3_Module.S_OK AND_THEN NOT DynamicMemoryManager.HasAllocationFailed;
+__CATCH
+	TryRelease := FALSE;
+__ENDTRY]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="TrySend" Id="{0a5f718b-d16c-4fc8-a865-d18db45a724f}">
+      <Declaration><![CDATA[(*!
+<summary>Attempts to ensure the native message exists and send it without throwing exceptions.</summary>
+<description>
+Returns FALSE when IsConfigured is FALSE, the terminal allocation-failure latch is set, CreateEx fails, or
+Send fails. Returns TRUE when Send returns S_OK and no terminal allocation failure occurred. Retains a
+successfully created native message even if Send fails.
+</description>
+*)
+METHOD FINAL TrySend : BOOL
+VAR
+	result : HRESULT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[__TRY
+	IF DynamicMemoryManager.HasAllocationFailed
+		OR_ELSE NOT _Configured
+	THEN
+		RETURN;
+	END_IF
+
+	IF NOT tryEnsureCreated() THEN
+		RETURN;
+	END_IF
+
+	result := _Message.Send(nTimeStamp := 0);
+	TrySend := result = Tc3_Module.S_OK AND_THEN NOT DynamicMemoryManager.HasAllocationFailed;
+__CATCH
+	TrySend := FALSE;
+__ENDTRY]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="TrySetJsonAttribute" Id="{37dfa1ba-cc1e-4c40-b40d-e500f86bf5fc}">
+      <Declaration><![CDATA[(*!
+<summary>Attempts to set the JSON payload attribute without throwing exceptions.</summary>
+<description>
+Returns FALSE without creating the native message when IsConfigured is FALSE, jsonAttribute is empty or
+whitespace-only, or the terminal allocation-failure latch is set. Returns TRUE when SetJsonAttribute returns
+S_OK and no terminal allocation failure occurred.
+</description>
+<param name="jsonAttribute">Non-blank JSON text supplied to FB_TcMessage.SetJsonAttribute.</param>
+*)
+METHOD FINAL TrySetJsonAttribute : BOOL
+VAR_INPUT
+	jsonAttribute : STRING(255);
+END_VAR
+VAR
+	result : HRESULT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[__TRY
+	IF DynamicMemoryManager.HasAllocationFailed
+		OR_ELSE NOT _Configured
+	THEN
+		RETURN;
+	END_IF
+
+	IF isBlankString255(value := jsonAttribute) THEN
+		RETURN;
+	END_IF
+
+	IF NOT tryEnsureCreated() THEN
+		RETURN;
+	END_IF
+
+	result := _Message.SetJsonAttribute(sJsonAttribute := jsonAttribute);
+	TrySetJsonAttribute := result = Tc3_Module.S_OK AND_THEN NOT DynamicMemoryManager.HasAllocationFailed;
+__CATCH
+	TrySetJsonAttribute := FALSE;
+__ENDTRY]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="TrySetMessageSourceGuid" Id="{eabae2b3-a9ab-4680-ab08-c07696b36223}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*!
+<summary>Attempts to update the configured source GUID without throwing exceptions.</summary>
+<description>
+Never throws. Returns FALSE without mutating source information when IsConfigured is FALSE, the terminal
+allocation-failure latch is set, releasing an existing native message fails, or an exception is caught.
+</description>
+<param name="sourceGuid">GUID stored in FB_TcSourceInfo.guid for subsequent message creation.</param>
+*)
+METHOD PROTECTED FINAL TrySetMessageSourceGuid : BOOL
+VAR_INPUT
+	sourceGuid : Global.GUID;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[__TRY
+	IF DynamicMemoryManager.HasAllocationFailed
+		OR_ELSE NOT _Configured
+	THEN
+		RETURN;
+	END_IF
+
+	IF _Created
+		AND_THEN NOT TryRelease()
+	THEN
+		RETURN;
+	END_IF
+
+	_SourceInfo.guid := sourceGuid;
+	TrySetMessageSourceGuid := NOT DynamicMemoryManager.HasAllocationFailed;
+__CATCH
+	TrySetMessageSourceGuid := FALSE;
+__ENDTRY]]></ST>
+      </Implementation>
+    </Method>
+  </POU>
+</TcPlcObject>

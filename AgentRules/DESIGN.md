@@ -54,6 +54,6 @@
   without a real reuse boundary). Preserve stored text values when extracting literals; changing a stored key requires a
   format-version decision.
 - Keep library exception and diagnostic messages in unlocalized English (no library-wide message `GVL`s or translation
-  tables); place operator-facing localization in the application layer via `TcEventEntry` (`EventLoggerMessage` /
-  `Tc3_EventLogger`) with structured arguments. Consolidate repeated domain-invariant throws via an `INTERNAL` helper or
+  tables); place operator-facing localization in the application layer via `TcEventEntry` (`IEventLoggerMessage` /
+  `FixedEventLoggerMessage` / `ConfigurableEventLoggerMessage` / `Tc3_EventLogger`) with structured arguments. Consolidate repeated domain-invariant throws via an `INTERNAL` helper or
   domain-owner constant without expanding the public API.
