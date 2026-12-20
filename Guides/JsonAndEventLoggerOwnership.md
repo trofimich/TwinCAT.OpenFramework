@@ -177,7 +177,8 @@ before creating the native message. On `ConfigurableEventLoggerMessage`, call `C
 or `TryConfigure` before use (`TryConfigure` is safe to call from a parent `FB_init`);
 the first call preserves the default symbol path when `sourceName` is empty, while
 subsequent calls reset `_SourceInfo` (including `SourceGuid`) before applying overrides.
-Call `SetSourceGuid` / `TrySetSourceGuid` only after `IsConfigured` is `TRUE`. Subclasses
+Pass an optional `sourceGuid` via a local variable (`REFERENCE TO Global.GUID := 0`,
+copied by value when valid). Subclasses
 that add instance fields must override `ClassName`, `NamespaceName`, and `SelfSize`.
 
 ## Operator alarms and alarm groups

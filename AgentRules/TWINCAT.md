@@ -173,6 +173,8 @@ For a `PROGRAM`, use the service group.
 - Preserve Referenced Library entries in `.plcproj`: keep square brackets in `Resolution` and `DefaultResolution`
   (project references) and do not alter library identity, `VirtualLibrary`, `PlaceholderReference`, or
   `PlaceholderResolution` without explicit instruction.
+- Preserve `Disabled` attributes on `<Project>` nodes in `.tsproj` and project `.Build.0` entries in `.sln` (for all
+  configurations); do not modify, regenerate, or re-save `.tsproj`/`.sln` without explicit instruction.
 - Actual library resolution differs from source files, and valid XML does not imply ST compilation.
 - For I/O models, derive data types, field widths, and mailbox/CoE support from the exact device revision and selected
   PDOs — never from ADC resolution or EL/EP prefixes alone (see [IOModels.md](../Guides/IOModels.md)).
