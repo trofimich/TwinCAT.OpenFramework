@@ -34,7 +34,7 @@ It brings modern software tools — ready-to-use data structures, structured err
 
 | Project (`Sources/`) | Namespace | Role |
 |---|---|---|
-| `TwinCAT.OpenFramework.Core` | `TOF_Core` | Base `Object`, `GENERIC_VALUE`, `System`, `Exceptions`, `DynamicMemoryManager`, `LogManager`, `Fixed*`/`Configurable*` EventLogger messages and alarms (`IEventLoggerMessage`, `IAlarm`, `AlarmGroup<N>`), strings, math, `IConfigurationSerializable` |
+| `TwinCAT.OpenFramework.Core` | `TOF_Core` | Base `Object`, `GENERIC_VALUE`, `System`, `Exceptions`, `DynamicMemoryManager`, `LogManager`, `Fixed*`/`Configurable*` EventLogger messages and alarms (`IEventLoggerMessage`, `IAlarm`, `IAlarmGroup`, `IConfigurableAlarmGroup`, `FixedAlarmGroup<N>`, `ConfigurableAlarmGroup<N>`), strings, math, `IConfigurationSerializable` |
 | `TwinCAT.OpenFramework.Comparison` | `TOF_Comparison` | Equality and ordering comparers for `GENERIC_VALUE` |
 | `TwinCAT.OpenFramework.Collections` | `TOF_Collections` | `List`, `ByteList`, `Dictionary`, `UniqueDataSet`, `Queue`, `Stack`, enumerators |
 | `TwinCAT.OpenFramework.Tasks` | `TOF_Tasks` | Multi-cycle `Task`, `TaskQueue`, clean `STOPPING` shutdown |

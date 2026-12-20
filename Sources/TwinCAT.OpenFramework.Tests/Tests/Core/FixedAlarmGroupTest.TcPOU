@@ -1,0 +1,469 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="FixedAlarmGroupTest" Id="{5dd37222-8dc9-4f56-a617-024a2c976ef9}" SpecialFunc="None">
+    <Declaration><![CDATA[(*
+SPDX-FileCopyrightText: © 2026 Oleksandr Tiutyk <trofimich@gmail.com>
+SPDX-License-Identifier: MIT
+License: https://opensource.org/license/mit
+*)
+
+(*
+Verifies FixedAlarmGroup<0> and FixedAlarmGroup<3> read-only IAlarmGroup role separation (not
+IConfigurableAlarmGroup), ISA-18.2 reset interlocking, severity aggregation, bulk TryConfirmAll/TryClearAll,
+and fail-safe behavior on missing Alarms storage, null slots, and throwing Alarms getters.
+*)
+
+{attribute 'no_assign'}
+{attribute 'no_explicit_call' := 'do not call this function block directly'}
+FUNCTION_BLOCK FixedAlarmGroupTest EXTENDS TOF_Testing.SingleCycleTest
+VAR_STAT
+	{attribute 'hide'}
+	_ClassName : STRING := __POUNAME();
+END_VAR
+VAR
+	_EmptyGroup : MockEmptyFixedAlarmGroup;
+	_Group : MockFixedAlarmGroup;
+	_ExternalAlarm : MockAlarmProbe;
+END_VAR]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[]]></ST>
+    </Implementation>
+    <Folder Name="Overriden methods" Id="{d1b9f3c9-d4cd-47b2-b8b8-121fd1a74bf7}" />
+    <Property Name="ClassName" Id="{ff9943b3-f07b-4faa-a955-2db92b8f8436}">
+      <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
+PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{dc2e446f-45a9-4558-95e4-fa48b000a664}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[ClassName REF= _ClassName;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="ExecuteTest" Id="{8de49dd9-b309-4f9b-af0d-136adc5d32c3}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[METHOD PROTECTED ExecuteTest
+VAR
+	alarmGroup : TOF_Core.IAlarmGroup;
+	configurableGroup : TOF_Core.IConfigurableAlarmGroup;
+	alarmRef : TOF_Core.IAlarm;
+	highestSeverity : Global.TcEventSeverity;
+	invalidIndex : INT;
+	exceptionCode : __SYSTEM.ExceptionCode;
+	caught : TOF_Core.IException;
+	dataMemberNotSpecified : TOF_Core.IDataMemberNotSpecifiedException;
+	outOfRange : TOF_Core.IArgumentOutOfRangeException;
+	standardException : TOF_Core.IStandardException;
+	rejected : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Group.ResetProbes();
+_Group.MinimumBlockingSeverity := Global.TcEventSeverity.Error;
+_Group.RequireConfirmationBeforeReset := TRUE;
+_ExternalAlarm.Configure(severity := Global.TcEventSeverity.Critical, withConfirmation := TRUE);
+
+// Role separation: FixedAlarmGroup implements IAlarmGroup but not IConfigurableAlarmGroup.
+alarmGroup := _EmptyGroup;
+Assert.ThatBool(
+	actual := __QUERYINTERFACE(alarmGroup, configurableGroup),
+	message := "FixedAlarmGroup<0> must not implement IConfigurableAlarmGroup"
+).IsFalse();
+alarmGroup := _Group;
+Assert.ThatBool(
+	actual := __QUERYINTERFACE(alarmGroup, configurableGroup),
+	message := "FixedAlarmGroup<3> must not implement IConfigurableAlarmGroup"
+).IsFalse();
+configurableGroup := 0;
+alarmGroup := 0;
+
+// FixedAlarmGroup<0> checks.
+Assert.ThatInt(
+	actual := _EmptyGroup.Count,
+	message := "FixedAlarmGroup<0> must report Count = 0"
+).ToBe(expected := 0);
+Assert.ThatBool(
+	actual := _EmptyGroup.CanResetEquipment,
+	message := "Empty fixed group must allow equipment reset"
+).IsTrue();
+Assert.ThatBool(
+	actual := _EmptyGroup.HasRaisedAlarms,
+	message := "Empty fixed group must report HasRaisedAlarms = FALSE"
+).IsFalse();
+Assert.ThatBool(
+	actual := _EmptyGroup.ContainsAlarm(alarm := _ExternalAlarm),
+	message := "Empty fixed group must not contain external alarm"
+).IsFalse();
+Assert.ThatBool(
+	actual := _EmptyGroup.TryConfirmAll(),
+	message := "FixedAlarmGroup<0>.TryConfirmAll must succeed as no-op"
+).IsTrue();
+Assert.ThatBool(
+	actual := _EmptyGroup.TryClearAll(resetConfirmation := TRUE),
+	message := "FixedAlarmGroup<0>.TryClearAll must succeed as no-op"
+).IsTrue();
+Assert.ThatBool(
+	actual := _EmptyGroup.TryGetHighestRaisedSeverity(severity => highestSeverity),
+	message := "FixedAlarmGroup<0> must report no raised severity"
+).IsFalse();
+Assert.ThatBool(
+	actual := highestSeverity = Global.TcEventSeverity.Verbose,
+	message := "Empty severity output must default to Verbose"
+).IsTrue();
+Assert.ThatBool(
+	actual := _EmptyGroup.TryGetAlarm(index := 0, alarm => alarmRef),
+	message := "FixedAlarmGroup<0>.TryGetAlarm(0) must fail"
+).IsFalse();
+
+rejected := FALSE;
+
+__TRY
+	alarmRef := _EmptyGroup.GetAlarm(index := 0);
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejected := caught <> 0 AND_THEN __QUERYINTERFACE(caught, outOfRange);
+__ENDTRY
+
+caught := 0;
+outOfRange := 0;
+Assert.ThatBool(
+	actual := rejected,
+	message := "FixedAlarmGroup<0>.GetAlarm(0) must throw ArgumentOutOfRangeException"
+).IsTrue();
+
+// Populated FixedAlarmGroup<3> checks: lookup, severity aggregation, ISA-18.2 reset interlocking.
+Assert.ThatInt(
+	actual := _Group.Count,
+	message := "FixedAlarmGroup<3> must report Count = 3"
+).ToBe(expected := 3);
+Assert.ThatBool(
+	actual := _Group.ContainsAlarm(alarm := _Group.ErrorAlarm),
+	message := "ContainsAlarm must find owned ErrorAlarm"
+).IsTrue();
+Assert.ThatBool(
+	actual := _Group.ContainsAlarm(alarm := _ExternalAlarm),
+	message := "ContainsAlarm must reject external alarm"
+).IsFalse();
+Assert.ThatBool(
+	actual := _Group.ContainsAlarm(alarm := 0),
+	message := "ContainsAlarm(0) must return FALSE"
+).IsFalse();
+Assert.ThatBool(
+	actual := _Group.TryGetAlarm(index := 1, alarm => alarmRef),
+	message := "TryGetAlarm(1) must succeed on FixedAlarmGroup<3>"
+).IsTrue();
+Assert.ThatBool(
+	actual := TOF_Core.Objects.ReferenceEquals(object1 := alarmRef, object2 := _Group.ErrorAlarm),
+	message := "Slot 1 must match ErrorAlarm"
+).IsTrue();
+
+invalidIndex := 3;
+Assert.ThatBool(
+	actual := _Group.TryGetAlarm(index := invalidIndex, alarm => alarmRef),
+	message := "Out-of-range TryGetAlarm must return FALSE"
+).IsFalse();
+Assert.ThatBool(
+	actual := alarmRef = 0,
+	message := "Failed TryGetAlarm must clear alarm output"
+).IsTrue();
+
+_Group.WarningAlarm.Raise();
+Assert.ThatBool(
+	actual := _Group.CanResetEquipment,
+	message := "Raised Warning must not block equipment reset"
+).IsTrue();
+
+_Group.ErrorAlarm.Raise();
+_Group.ErrorAlarm.Clear(resetConfirmation := FALSE);
+Assert.ThatBool(
+	actual := _Group.HasResetBlockingAlarms,
+	message := "Unconfirmed fleeting Error must block reset in two-step mode"
+).IsTrue();
+Assert.ThatBool(
+	actual := _Group.TryGetHighestRaisedSeverity(severity => highestSeverity),
+	message := "TryGetHighestRaisedSeverity must find Warning"
+).IsTrue();
+Assert.ThatBool(
+	actual := highestSeverity = Global.TcEventSeverity.Warning,
+	message := "Highest raised severity must be Warning"
+).IsTrue();
+Assert.ThatBool(
+	actual := _Group.TryGetHighestActiveOrUnconfirmedSeverity(severity => highestSeverity),
+	message := "TryGetHighestActiveOrUnconfirmedSeverity must find fleeting Error"
+).IsTrue();
+Assert.ThatBool(
+	actual := highestSeverity = Global.TcEventSeverity.Error,
+	message := "Highest active or unconfirmed severity must be Error"
+).IsTrue();
+
+_Group.RequireConfirmationBeforeReset := FALSE;
+Assert.ThatBool(
+	actual := _Group.CanResetEquipment,
+	message := "Single-step mode must unblock reset for unconfirmed cleared Error"
+).IsTrue();
+_Group.RequireConfirmationBeforeReset := TRUE;
+
+// Bulk TryConfirmAll/TryClearAll continue past failing middle slot.
+_Group.ResetProbes();
+_Group.WarningAlarm.Raise();
+_Group.ErrorAlarm.Raise();
+_Group.CriticalAlarm.Raise();
+_Group.ErrorAlarm.SetFailNextTryConfirm(value := TRUE);
+
+Assert.ThatBool(
+	actual := _Group.TryConfirmAll(),
+	message := "TryConfirmAll must return FALSE when middle slot fails"
+).IsFalse();
+Assert.ThatInt(
+	actual := _Group.WarningAlarm.ConfirmCallCount,
+	message := "TryConfirmAll must invoke slot 0"
+).ToBe(expected := 1);
+Assert.ThatInt(
+	actual := _Group.CriticalAlarm.ConfirmCallCount,
+	message := "TryConfirmAll must continue to slot 2 after slot 1 fails"
+).ToBe(expected := 1);
+
+_Group.ErrorAlarm.SetFailNextTryClear(value := TRUE);
+Assert.ThatBool(
+	actual := _Group.TryClearAll(resetConfirmation := TRUE),
+	message := "TryClearAll must return FALSE when middle slot fails"
+).IsFalse();
+Assert.ThatBool(
+	actual := _Group.CriticalAlarm.IsRaised,
+	message := "Slot 2 must be cleared even after slot 1 failed"
+).IsFalse();
+
+// Fault injection 1: Missing Alarms storage fails closed for reset and safely rejects operations.
+_Group.ResetProbes();
+_Group.MissingAlarmsReference := TRUE;
+Assert.ThatBool(
+	actual := _Group.HasResetBlockingAlarms,
+	message := "Missing Alarms storage must block equipment reset (fail-closed)"
+).IsTrue();
+Assert.ThatBool(
+	actual := _Group.CanResetEquipment,
+	message := "Missing Alarms storage must report CanResetEquipment = FALSE"
+).IsFalse();
+Assert.ThatBool(
+	actual := _Group.HasRaisedAlarms,
+	message := "Missing Alarms storage must report HasRaisedAlarms = FALSE without faulting"
+).IsFalse();
+Assert.ThatInt(
+	actual := _Group.RaisedCount,
+	message := "Missing Alarms storage must report RaisedCount = 0"
+).ToBe(expected := 0);
+Assert.ThatBool(
+	actual := _Group.TryGetAlarm(index := 0, alarm => alarmRef),
+	message := "TryGetAlarm must return FALSE when Alarms storage is missing"
+).IsFalse();
+Assert.ThatBool(
+	actual := _Group.TryConfirmAll(),
+	message := "TryConfirmAll must return FALSE when Alarms storage is missing"
+).IsFalse();
+Assert.ThatBool(
+	actual := _Group.TryClearAll(resetConfirmation := TRUE),
+	message := "TryClearAll must return FALSE when Alarms storage is missing"
+).IsFalse();
+Assert.ThatBool(
+	actual := _Group.TryGetHighestRaisedSeverity(severity => highestSeverity),
+	message := "TryGetHighestRaisedSeverity must return FALSE when Alarms storage is missing"
+).IsFalse();
+
+rejected := FALSE;
+
+__TRY
+	alarmRef := _Group.GetAlarm(index := 0);
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejected := caught <> 0 AND_THEN __QUERYINTERFACE(caught, dataMemberNotSpecified);
+__ENDTRY
+
+caught := 0;
+dataMemberNotSpecified := 0;
+Assert.ThatBool(
+	actual := rejected,
+	message := "GetAlarm must throw DataMemberNotSpecifiedException when Alarms storage is missing"
+).IsTrue();
+
+// Fault injection 2: Null middle slot fails closed for reset, continues Try* bulk ops, and throws on GetAlarm/ConfirmAll.
+_Group.ResetProbes();
+_Group.NullMiddleSlot := TRUE;
+Assert.ThatBool(
+	actual := _Group.HasResetBlockingAlarms,
+	message := "Null alarm slot must block equipment reset (fail-closed)"
+).IsTrue();
+
+_Group.CriticalAlarm.Raise();
+Assert.ThatInt(
+	actual := _Group.RaisedCount,
+	message := "RaisedCount must still count non-null slots safely"
+).ToBe(expected := 1);
+Assert.ThatBool(
+	actual := _Group.TryGetHighestRaisedSeverity(severity => highestSeverity),
+	message := "TryGetHighestRaisedSeverity must ignore null slots and find Critical"
+).IsTrue();
+Assert.ThatBool(
+	actual := highestSeverity = Global.TcEventSeverity.Critical,
+	message := "Highest raised severity with null middle slot must be Critical"
+).IsTrue();
+Assert.ThatBool(
+	actual := _Group.TryGetAlarm(index := 1, alarm => alarmRef),
+	message := "TryGetAlarm on null slot must return FALSE"
+).IsFalse();
+Assert.ThatBool(
+	actual := _Group.TryConfirmAll(),
+	message := "TryConfirmAll must return FALSE when a slot is null"
+).IsFalse();
+Assert.ThatInt(
+	actual := _Group.WarningAlarm.ConfirmCallCount,
+	message := "TryConfirmAll must confirm slot 0 before null slot 1"
+).ToBe(expected := 1);
+Assert.ThatInt(
+	actual := _Group.CriticalAlarm.ConfirmCallCount,
+	message := "TryConfirmAll must continue to slot 2 past null slot 1"
+).ToBe(expected := 1);
+Assert.ThatBool(
+	actual := _Group.TryClearAll(resetConfirmation := TRUE),
+	message := "TryClearAll must return FALSE when a slot is null"
+).IsFalse();
+Assert.ThatBool(
+	actual := _Group.CriticalAlarm.IsRaised,
+	message := "TryClearAll must still clear slot 2 past null slot 1"
+).IsFalse();
+
+rejected := FALSE;
+
+__TRY
+	alarmRef := _Group.GetAlarm(index := 1);
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejected := caught <> 0 AND_THEN __QUERYINTERFACE(caught, dataMemberNotSpecified);
+__ENDTRY
+
+caught := 0;
+dataMemberNotSpecified := 0;
+Assert.ThatBool(
+	actual := rejected,
+	message := "GetAlarm on null slot must throw DataMemberNotSpecifiedException"
+).IsTrue();
+
+_Group.ResetProbes();
+_Group.NullMiddleSlot := TRUE;
+_Group.WarningAlarm.Raise();
+_Group.CriticalAlarm.Raise();
+rejected := FALSE;
+
+__TRY
+	_Group.ConfirmAll();
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejected := caught <> 0 AND_THEN __QUERYINTERFACE(caught, dataMemberNotSpecified);
+__ENDTRY
+
+caught := 0;
+dataMemberNotSpecified := 0;
+Assert.ThatBool(
+	actual := rejected,
+	message := "ConfirmAll on null slot must throw DataMemberNotSpecifiedException"
+).IsTrue();
+Assert.ThatInt(
+	actual := _Group.WarningAlarm.ConfirmCallCount,
+	message := "ConfirmAll must confirm slot 0 before throwing on null slot 1"
+).ToBe(expected := 1);
+Assert.ThatInt(
+	actual := _Group.CriticalAlarm.ConfirmCallCount,
+	message := "ConfirmAll must stop on null slot 1 without confirming slot 2"
+).ToBe(expected := 0);
+
+// Fault injection 3: Throwing Alarms getter fails closed for reset and safely returns FALSE in Try* methods.
+_Group.ResetProbes();
+_Group.ThrowOnGetAlarms := TRUE;
+Assert.ThatBool(
+	actual := _Group.HasResetBlockingAlarms,
+	message := "Throwing Alarms getter must fail closed (block reset without escaping)"
+).IsTrue();
+Assert.ThatBool(
+	actual := _Group.TryGetAlarm(index := 0, alarm => alarmRef),
+	message := "TryGetAlarm must catch Alarms getter exception and return FALSE"
+).IsFalse();
+Assert.ThatBool(
+	actual := _Group.TryConfirmAll(),
+	message := "TryConfirmAll must catch Alarms getter exception and return FALSE"
+).IsFalse();
+Assert.ThatBool(
+	actual := _Group.TryClearAll(resetConfirmation := TRUE),
+	message := "TryClearAll must catch Alarms getter exception and return FALSE"
+).IsFalse();
+Assert.ThatBool(
+	actual := _Group.TryGetHighestRaisedSeverity(severity => highestSeverity),
+	message := "TryGetHighestRaisedSeverity must catch Alarms getter exception and return FALSE"
+).IsFalse();
+
+rejected := FALSE;
+
+__TRY
+	alarmRef := _Group.GetAlarm(index := 0);
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejected := caught <> 0 AND_THEN __QUERYINTERFACE(caught, standardException);
+__ENDTRY
+
+caught := 0;
+standardException := 0;
+Assert.ThatBool(
+	actual := rejected,
+	message := "GetAlarm must propagate Alarms getter exception"
+).IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="NamespaceName" Id="{cfd76466-ab71-4a5d-9443-50b97adbcb71}">
+      <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
+PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{edc49738-8f3f-4646-b865-0f4f105736fa}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[NamespaceName REF= CurrentNamespace.Name;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="OnAfterTest" Id="{e0ef7940-6299-4b31-a356-7a6aa3bc3f90}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[METHOD PROTECTED OnAfterTest]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Group.ResetProbes();
+_ExternalAlarm.Reset();]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="SelfSize" Id="{51502639-7df6-4d20-b603-d33c8e6724d8}">
+      <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
+PROPERTY SelfSize : ULINT]]></Declaration>
+      <Get Name="Get" Id="{1eda6484-7253-48e2-a541-2bcabc2545bc}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[SelfSize := XSIZEOF(THIS^);]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+  </POU>
+</TcPlcObject>

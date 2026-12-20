@@ -544,3 +544,48 @@ Scope: `Sources/TwinCAT.OpenFramework.Core/EventLogger/Message/*`,
 `JsonConfigurationTestRunner.TcPOU`, `TwinCAT_OpenFramework_Tests.plcproj`,
 `Guides/JsonAndEventLoggerOwnership.md`, `Guides/ChoosingAPIs.md`, `Docs/ARCHITECTURE.md`,
 `TECHNICAL_DESCRIPTION.md`, `AgentRules/DESIGN.md`, and this record.
+
+<a id="alarm-group-fixed-configurable-split-2026-12-20"></a>
+
+## 2026-12-20. AlarmGroup split into AbstractAlarmGroup, FixedAlarmGroup<N>, and ConfigurableAlarmGroup<N>
+
+**Owner decision 2026-12-20, implemented.** Because `AlarmGroup` had not yet been released, the owner replaced
+`AlarmGroup<ALARM_CAPACITY>` directly with a symmetric `Fixed*` / `Configurable*` hierarchy over a shared
+`AbstractAlarmGroup` base and split mutation out of `IAlarmGroup`:
+
+- **`IAlarmGroup` / `IConfigurableAlarmGroup`:** `IAlarmGroup` (`EXTENDS IObject`) is restricted to status
+  observation, ISA-18.2 reset interlocking (`MinimumBlockingSeverity`, `RequireConfirmationBeforeReset`,
+  `HasResetBlockingAlarms`, `CanResetEquipment`), slot lookup, and bulk `ConfirmAll`/`ClearAll` (`Try*`) so
+  exposing a component's alarm group prevents external callers from mutating registrations.
+  `IConfigurableAlarmGroup` (`EXTENDS IAlarmGroup`) adds `Capacity`, `AddAlarm`, `TryAddAlarm`, and
+  `ClearRegistrations`.
+- **`AbstractAlarmGroup` (`ABSTRACT`, non-generic, no `FB_init`):** owns the shared ISA-18.2 interlocking,
+  counts, severity aggregation, and bulk `ConfirmAll`/`ClearAll` implementation via `Count` (`ABSTRACT`) and
+  `PROTECTED ABSTRACT` `HasAlarmStorage`/`GetAlarmSlot`. Public/protected invariant members are `FINAL`;
+  concrete descendants declare `_ClassName` in `VAR_STAT` and implement `ClassName` and `SelfSize` (plus
+  `NamespaceName` when declared outside `TOF_Core`).
+- **`FixedAlarmGroup<ALARM_COUNT>` (`ABSTRACT`):** declares `VAR_GENERIC CONSTANT ALARM_COUNT : INT_LENGTH := 0`
+  and `PROTECTED PROPERTY ABSTRACT Alarms : REFERENCE TO ARRAY [0..ALARM_COUNT - 1] OF IAlarm` for concrete
+  alarm-catalog FBs that own their alarms (`ALARM_COUNT = 0` supported). When `ALARM_COUNT > 0` and `Alarms`
+  is missing, throws, or contains a null slot, `HasResetBlockingAlarms` fails closed (`TRUE`, so
+  `CanResetEquipment` is `FALSE`), `GetAlarm`/`ConfirmAll`/`ClearAll` raise `DataMemberNotSpecifiedException`,
+  and `Try*` methods return `FALSE` without crashing. Descendants keep alarm instances and `{attribute 'no_copy'}`
+  array storage live (or rebind in `FB_reinit`).
+- **`ConfigurableAlarmGroup<ALARM_CAPACITY>` (concrete, `IMPLEMENTS IConfigurableAlarmGroup`):** preserves the
+  fixed-capacity runtime registration model (`AddAlarm`, `TryAddAlarm`, `ClearRegistrations`) for local
+  components, arrays of `ConfigurableEventLoggerAlarm`, and cross-component aggregates without requiring a new
+  FB subclass per group.
+
+Rejected alternatives:
+
+1. **Replacing `AlarmGroup` exclusively with `ABSTRACT FixedAlarmGroup<N>`:** rejected because leaf/composite
+   devices already inherit from `AutomationComponent`/`Task` and would each need a separate `.TcPOU` group class,
+   and cross-component or array-based alarm aggregation would become awkward.
+2. **Keeping registration mutators on `IAlarmGroup`:** rejected because read-only group consumers (e.g., reset
+   interlocks or HMI facades) could accidentally call `ClearRegistrations` or mutate fixed groups.
+
+Scope: `Sources/TwinCAT.OpenFramework.Core/EventLogger/Alarms/AlarmGroup/*`,
+`TwinCAT_OpenFramework_Core.plcproj`, `Sources/TwinCAT.OpenFramework.Tests/Tests/Core/*` (`AlarmGroupTest`,
+`EventLoggerAlarmTest`, `FixedAlarmGroupTest`, `MockEmptyFixedAlarmGroup`, `MockFixedAlarmGroup`,
+`EventLoggerAlarmTestGroup`), `TwinCAT_OpenFramework_Tests.plcproj`, `Docs/ARCHITECTURE.md`,
+`Guides/ChoosingAPIs.md`, `Guides/JsonAndEventLoggerOwnership.md`, `TECHNICAL_DESCRIPTION.md`, and this record.

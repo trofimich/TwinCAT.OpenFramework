@@ -3,8 +3,8 @@
 `TOF_JSON.AutomaticJsonSerializer`, `TOF_JSON.JsonConfigurationReader`,
 `TOF_JSON.JsonConfigurationWriter`, `TOF_Core.FixedEventLoggerMessage`,
 `TOF_Core.ConfigurableEventLoggerMessage`, `TOF_Core.FixedEventLoggerAlarm`,
-`TOF_Core.ConfigurableEventLoggerAlarm`, and `TOF_Core.AlarmGroup<N>` must each be
-used by **one PLC task only**. Every method call, property read/write, initialization,
+`TOF_Core.ConfigurableEventLoggerAlarm`, `TOF_Core.FixedAlarmGroup<N>`, and
+`TOF_Core.ConfigurableAlarmGroup<N>` must each be used by **one PLC task only**. Every method call, property read/write, initialization,
 and cleanup on one instance must happen in that same task, one call at a time.
 
 These classes have no built-in thread locks or cross-task checks, and you must not call
@@ -194,20 +194,23 @@ variants), `I_TcArguments` and JSON attribute helpers, and Online Change reattac
 alarms cannot be reconfigured or manually released until cleared and confirmed so native
 alarms are not orphaned in the EventLogger service.
 
-`AlarmGroup<ALARM_CAPACITY>` aggregates borrowed `IAlarm` instances without dynamic allocation
-and supports `ALARM_CAPACITY = 0`. Defaults enforce strict two-step ISA-18.2 reset interlocking
-(`MinimumBlockingSeverity := TcEventSeverity.Error`,
-`RequireConfirmationBeforeReset := TRUE`): physically raised blocking alarms always block
-reset (`CanResetEquipment = FALSE`), and cleared unconfirmed blocking alarms (fleeting
-alarms) continue blocking reset until `Confirm` unless `RequireConfirmationBeforeReset`
-is set to `FALSE`. `TryConfirmAll` and `TryClearAll` continue traversing remaining slots
-after a non-OOM `FALSE` result from one slot so healthy alarms still progress.
-`ClearRegistrations` only drops references inside the group without clearing or releasing
-the alarms.
+`FixedAlarmGroup<ALARM_COUNT>` (`ABSTRACT` over `AbstractAlarmGroup`, implementing `IAlarmGroup`) lets a concrete
+alarm-catalog FB declare its own persistent alarm fields and expose them through `PROTECTED Alarms` without
+exposing `AddAlarm` or `ClearRegistrations` (`{attribute 'no_copy'}` or `FB_reinit` is required on self-referential
+interface arrays for Online Change). `ConfigurableAlarmGroup<ALARM_CAPACITY>` (concrete, implementing
+`IConfigurableAlarmGroup`) aggregates up to `ALARM_CAPACITY` borrowed `IAlarm` instances at runtime via
+`AddAlarm`/`TryAddAlarm` and supports `ALARM_CAPACITY = 0` (as `FixedAlarmGroup<0>` supports `ALARM_COUNT = 0`).
+Defaults enforce strict two-step ISA-18.2 reset interlocking (`MinimumBlockingSeverity := TcEventSeverity.Error`,
+`RequireConfirmationBeforeReset := TRUE`): physically raised blocking alarms always block reset
+(`CanResetEquipment = FALSE`), and cleared unconfirmed blocking alarms (fleeting alarms) continue blocking reset
+until `Confirm` unless `RequireConfirmationBeforeReset` is set to `FALSE`. `TryConfirmAll` and `TryClearAll`
+continue traversing remaining slots after a non-OOM `FALSE` result or null slot so healthy alarms still progress.
+`ClearRegistrations` on `IConfigurableAlarmGroup` only drops references inside the group without clearing or
+releasing the alarms.
 
 Keep one owner task per `FixedEventLoggerMessage`, `ConfigurableEventLoggerMessage`,
-`FixedEventLoggerAlarm`, `ConfigurableEventLoggerAlarm`, and `AlarmGroup<N>`
-instance, and keep every registered alarm owned by the same task as its group.
+`FixedEventLoggerAlarm`, `ConfigurableEventLoggerAlarm`, `FixedAlarmGroup<N>`, and
+`ConfigurableAlarmGroup<N>` instance, and keep every alarm owned by the same task as its group.
 `_SourceInfo` is intentionally left without `{attribute 'hide'}` so TwinCAT can generate
 the default symbol path when `sourceName` is empty.
 

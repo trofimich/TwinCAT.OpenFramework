@@ -10,7 +10,7 @@ License: https://opensource.org/license/mit
 (*
 Verifies FixedEventLoggerAlarm and ConfigurableEventLoggerAlarm (including arrays and unconfigured fail-fast
 checks), ISA-18.2 state transitions, idempotency, active/unconfirmed reconfiguration and release guards,
-arguments/JSON handling, AlarmGroup compatibility, and safe FB_reinit execution against native EventLogger.
+arguments/JSON handling, ConfigurableAlarmGroup compatibility, and safe FB_reinit execution against native EventLogger.
 *)
 
 {attribute 'no_assign'}
@@ -32,7 +32,7 @@ VAR
 	_ConfigurableAlarm : TOF_Core.ConfigurableEventLoggerAlarm;
 	_UnconfiguredAlarm : TOF_Core.ConfigurableEventLoggerAlarm;
 	_AlarmArray : ARRAY [0..1] OF TOF_Core.ConfigurableEventLoggerAlarm;
-	_Group : TOF_Core.AlarmGroup<2>;
+	_Group : TOF_Core.ConfigurableAlarmGroup<2>;
 	_DefaultSourceId : UDINT;
 END_VAR]]></Declaration>
     <Implementation>
@@ -59,6 +59,7 @@ VAR
 	blankJson : STRING(255);
 	exceptionCode : __SYSTEM.ExceptionCode;
 	caught : TOF_Core.IException;
+	valueNotSupported : TOF_Core.IArgumentValueNotSupportedException;
 	invalidState : TOF_Core.IInvalidStateException;
 	rejected : BOOL;
 END_VAR]]></Declaration>
@@ -306,6 +307,57 @@ Assert.ThatBool(
 	message := "Rejected blank JSON must not create a native alarm"
 ).IsFalse();
 
+rejected := FALSE;
+
+__TRY
+	_ConfirmedAlarm.SetJsonAttribute(jsonAttribute := blankJson);
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejected := caught <> 0 AND_THEN __QUERYINTERFACE(caught, valueNotSupported);
+__ENDTRY
+
+caught := 0;
+valueNotSupported := 0;
+Assert.ThatBool(
+	actual := rejected,
+	message := "SetJsonAttribute must throw ArgumentValueNotSupportedException for whitespace-only JSON"
+).IsTrue();
+Assert.ThatBool(
+	actual := _ConfirmedAlarm.IsCreated,
+	message := "SetJsonAttribute whitespace-only rejection must not create a native alarm"
+).IsFalse();
+
+rejected := FALSE;
+blankJson := '';
+
+__TRY
+	_ConfirmedAlarm.SetJsonAttribute(jsonAttribute := blankJson);
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejected := caught <> 0 AND_THEN __QUERYINTERFACE(caught, valueNotSupported);
+__ENDTRY
+
+caught := 0;
+valueNotSupported := 0;
+Assert.ThatBool(
+	actual := rejected,
+	message := "SetJsonAttribute must throw ArgumentValueNotSupportedException for empty JSON"
+).IsTrue();
+Assert.ThatBool(
+	actual := _ConfirmedAlarm.IsCreated,
+	message := "SetJsonAttribute empty rejection must not create a native alarm"
+).IsFalse();
+
 // Prepare arguments and valid JSON, then move to State 2: Unacknowledged Active.
 arguments := _ConfirmedAlarm.PrepareArguments();
 Assert.ThatBool(
@@ -433,6 +485,26 @@ Assert.ThatBool(
 	message := "Clear(resetConfirmation := TRUE) must clear pending confirmation"
 ).IsFalse();
 
+// Note: the fallback to FB_TcAlarm.Confirm is exercised only if native Clear returns non-S_OK.
+_ConfirmedAlarm.Raise();
+_ConfirmedAlarm.Clear(resetConfirmation := FALSE);
+Assert.ThatBool(
+	actual := _ConfirmedAlarm.IsWaitingForConfirmation,
+	message := "Fleeting alarm must wait for confirmation before TryClear forced reset"
+).IsTrue();
+Assert.ThatBool(
+	actual := _ConfirmedAlarm.TryClear(resetConfirmation := TRUE),
+	message := "TryClear(resetConfirmation := TRUE) must succeed in WaitForConfirmation state"
+).IsTrue();
+Assert.ThatBool(
+	actual := _ConfirmedAlarm.IsWaitingForConfirmation,
+	message := "TryClear(resetConfirmation := TRUE) must clear pending confirmation"
+).IsFalse();
+Assert.ThatBool(
+	actual := _ConfirmedAlarm.IsActiveOrUnconfirmed,
+	message := "TryClear(resetConfirmation := TRUE) must return fleeting alarm to Normal"
+).IsFalse();
+
 // Auto alarm (withConfirmation := FALSE) never waits for confirmation.
 _AutoAlarm.Raise();
 Assert.ThatBool(
@@ -542,6 +614,76 @@ Assert.ThatUDInt(
 	message := "Rejected Configure must not mutate SourceGuid"
 ).ToBe(expected := 16#22334455);
 
+// Cleared alarm still in WaitForConfirmation must also reject reconfiguration without mutating fields.
+_ConfigurableAlarm.Clear(resetConfirmation := FALSE);
+Assert.ThatBool(
+	actual := _ConfigurableAlarm.IsRaised,
+	message := "Clear(resetConfirmation := FALSE) must clear raised state before unconfirmed guard check"
+).IsFalse();
+Assert.ThatBool(
+	actual := _ConfigurableAlarm.IsWaitingForConfirmation,
+	message := "Cleared configurable alarm must remain in WaitForConfirmation"
+).IsTrue();
+Assert.ThatBool(
+	actual := _ConfigurableAlarm.TryConfigure(
+		eventEntry := TC_EVENTS.OpenFrameworkLoggerEventClass.CriticalErrorEvent,
+		withConfirmation := FALSE,
+		sourceName := 'Tests.BlockedRenameUnconfirmed',
+		sourceId := 100,
+		sourceGuid := customGuid
+	),
+	message := "TryConfigure must fail while alarm is cleared and waiting for confirmation"
+).IsFalse();
+
+rejected := FALSE;
+
+__TRY
+	_ConfigurableAlarm.Configure(
+		eventEntry := TC_EVENTS.OpenFrameworkLoggerEventClass.CriticalErrorEvent,
+		withConfirmation := FALSE,
+		sourceName := 'Tests.BlockedRenameUnconfirmed',
+		sourceId := 100,
+		sourceGuid := customGuid
+	);
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejected := caught <> 0 AND_THEN __QUERYINTERFACE(caught, invalidState);
+__ENDTRY
+
+caught := 0;
+invalidState := 0;
+Assert.ThatBool(
+	actual := rejected,
+	message := "Configure must throw InvalidStateException while waiting for confirmation"
+).IsTrue();
+Assert.ThatBool(
+	actual := _ConfigurableAlarm.Severity = Global.TcEventSeverity.Error,
+	message := "Rejected unconfirmed Configure must not mutate Severity"
+).IsTrue();
+Assert.ThatBool(
+	actual := _ConfigurableAlarm.WithConfirmation,
+	message := "Rejected unconfirmed Configure must not mutate WithConfirmation"
+).IsTrue();
+sourceName := _ConfigurableAlarm.SourceName;
+Assert.ThatString(
+	actual := sourceName,
+	message := "Rejected unconfirmed Configure must not mutate SourceName"
+).ToBe(expected := 'Tests.EventLoggerAlarmTest.Configurable');
+Assert.ThatUDInt(
+	actual := _ConfigurableAlarm.SourceId,
+	message := "Rejected unconfirmed Configure must not mutate SourceId"
+).ToBe(expected := 55);
+sourceGuid := _ConfigurableAlarm.SourceGuid;
+Assert.ThatUDInt(
+	actual := sourceGuid.Data1,
+	message := "Rejected unconfirmed Configure must not mutate SourceGuid"
+).ToBe(expected := 16#22334455);
+
 // Clear and confirm, then reconfigure while inactive.
 _ConfigurableAlarm.Clear(resetConfirmation := TRUE);
 _ConfigurableAlarm.Configure(
@@ -605,12 +747,12 @@ Assert.ThatBool(
 	message := "TryClear on alarm array[0] must succeed"
 ).IsTrue();
 
-// Both FixedEventLoggerAlarm and ConfigurableEventLoggerAlarm register transparently in AlarmGroup<2>.
+// Both FixedEventLoggerAlarm and ConfigurableEventLoggerAlarm register transparently in ConfigurableAlarmGroup<2>.
 _Group.AddAlarm(alarm := _ConfirmedAlarm);
 _Group.AddAlarm(alarm := _ConfigurableAlarm);
 Assert.ThatInt(
 	actual := _Group.Count,
-	message := "AlarmGroup<2> must accept both fixed and configurable alarms"
+	message := "ConfigurableAlarmGroup<2> must accept both fixed and configurable alarms"
 ).ToBe(expected := 2);
 _Group.ClearRegistrations();
 

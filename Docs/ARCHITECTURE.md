@@ -13,7 +13,7 @@ boundaries between subsystems; detailed contracts live beside the declarations i
   `CurrentTaskLogger`/`ExecuteCurrentTaskLogger` with per-task re-entry protection),
   `IEventLoggerMessage`/`AbstractEventLoggerMessage`/`FixedEventLoggerMessage`/`ConfigurableEventLoggerMessage`,
   `IAlarm`/`AbstractEventLoggerAlarm`/`FixedEventLoggerAlarm`/`ConfigurableEventLoggerAlarm`,
-  `IAlarmGroup`/`AlarmGroup<N>`,
+  `IAlarmGroup`/`IConfigurableAlarmGroup`/`AbstractAlarmGroup`/`FixedAlarmGroup<N>`/`ConfigurableAlarmGroup<N>`,
   `IConfigurationSerializable` / `IConfigurationReader` / `IConfigurationWriter` /
   `IConfigurationDeserializationContext`, base `Actions`/`Events` interfaces.
 - **`Comparison` (`TOF_Comparison`) & `Collections` (`TOF_Collections`)**:
@@ -66,8 +66,8 @@ boundaries between subsystems; detailed contracts live beside the declarations i
 - **`JSON` (`TOF_JSON`) & `Workflow` (`TOF_Workflow`)**:
   - `JSON`: `AutomaticJsonSerializer` (`ANY`/`VAR_INFO`) and `JsonConfigurationReader` / `JsonConfigurationWriter`
     (streaming read/write of `IConfigurationSerializable`). These classes, the `Fixed*`/`Configurable*`
-    EventLogger message and alarm classes, and `AlarmGroup<N>` require one owner task per instance, without
-    reentrancy ([Guides/JsonAndEventLoggerOwnership.md](../Guides/JsonAndEventLoggerOwnership.md)).
+    EventLogger message and alarm classes, and `FixedAlarmGroup<N>`/`ConfigurableAlarmGroup<N>` require one owner task
+    per instance, without reentrancy ([Guides/JsonAndEventLoggerOwnership.md](../Guides/JsonAndEventLoggerOwnership.md)).
   - `Workflow` executes scenarios of activities, conditions, and variable scopes of activities and of the Workflow
     (`IWorkflowLifecycle.TryGetVariable`, `IOwnedVariableScope`, `IExternalVariableBinder`). The application owner
     assembles a static or dynamic graph in ST, and `WorkflowLoader` restores the graph from configuration through

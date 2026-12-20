@@ -1,0 +1,850 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="AbstractAlarmGroup" Id="{f4719aa7-cb6a-4d38-b539-54b9cd1c2152}" SpecialFunc="None">
+    <Declaration><![CDATA[(*
+SPDX-FileCopyrightText: © 2026 Oleksandr Tiutyk <trofimich@gmail.com>
+SPDX-License-Identifier: MIT
+License: https://opensource.org/license/mit
+*)
+
+(*!
+<summary>Base implementation for alarm groups aggregating borrowed IAlarm instances without dynamic allocation.</summary>
+<description>
+Tracks alarm counts, highest severity, ISA-18.2 reset-blocking state, and bulk Confirm/Clear operations
+across alarms supplied by a concrete descendant. Defaults to strict two-step ISA-18.2 reset interlocking
+(MinimumBlockingSeverity = Error, RequireConfirmationBeforeReset = TRUE). Declares no FB_init so
+descendants remain usable in arrays. This class is non-copyable (no_assign), must not be called directly,
+and belongs to one owner task per instance. Concrete descendants must declare _ClassName in VAR_STAT and
+implement ClassName and SelfSize; descendants in another library must also override NamespaceName.
+</description>
+*)
+
+{attribute 'no_assign'}
+{attribute 'no_explicit_call' := 'do not call this function block directly'}
+FUNCTION_BLOCK ABSTRACT AbstractAlarmGroup EXTENDS Object IMPLEMENTS IAlarmGroup
+VAR
+	{attribute 'hide'}
+	_MinimumBlockingSeverity : Global.TcEventSeverity := Global.TcEventSeverity.Error;
+	{attribute 'hide'}
+	_RequireConfirmationBeforeReset : BOOL := TRUE;
+END_VAR]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[]]></ST>
+    </Implementation>
+    <Folder Name="Methods to override" Id="{295cb99c-1dd9-4f9d-95c9-8e6855a38164}" />
+    <Folder Name="Service methods" Id="{8fff7d44-980e-447b-b767-1a9f27772193}" />
+    <Property Name="CanResetEquipment" Id="{68b43939-f25b-432a-9d73-ac0e0a3d14ca}">
+      <Declaration><![CDATA[(*!
+<summary>Reports whether equipment reset is permitted (NOT HasResetBlockingAlarms).</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL CanResetEquipment : BOOL]]></Declaration>
+      <Get Name="Get" Id="{55641c27-cc05-48c8-a06c-9e5e819f1669}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[CanResetEquipment := NOT THIS^.HasResetBlockingAlarms;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="ClearAll" Id="{da00590d-561c-4d48-a469-d1dd124d3b23}">
+      <Declaration><![CDATA[(*!
+<summary>Calls Clear on every alarm in group order.</summary>
+<description>
+Checks terminal allocation failure before iterating. Raises DataMemberNotSpecifiedException when a non-empty
+group has missing alarm storage or a null slot. An exception from a slot stops iteration without rolling back
+alarms already cleared.
+</description>
+<param name="resetConfirmation">TRUE to also reset pending confirmations; FALSE to preserve them.</param>
+*)
+METHOD FINAL ClearAll
+VAR_INPUT
+	resetConfirmation : BOOL := FALSE;
+END_VAR
+VAR
+	i : INT;
+	alarmCount : INT_LENGTH;
+	currentAlarm : IAlarm;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[DynamicMemoryManager.RaiseIfAllocationFailed();
+ensureAlarmStorageValid(sourcePOUName := __POUNAME(), sourcePosition := __POSITION());
+
+alarmCount := Count;
+
+FOR i := 0 TO TO_INT(alarmCount) - 1 DO
+	currentAlarm := GetAlarmSlot(index := i);
+
+	IF currentAlarm = 0 THEN
+		throwMissingAlarmSlot(index := i, sourcePOUName := __POUNAME(), sourcePosition := __POSITION());
+	END_IF
+
+	currentAlarm.Clear(resetConfirmation := resetConfirmation);
+END_FOR]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="ConfirmAll" Id="{9bc47e8d-eed4-43ea-8d0c-2b5b9029f1e9}">
+      <Declaration><![CDATA[(*!
+<summary>Calls Confirm on every alarm in group order.</summary>
+<description>
+Checks terminal allocation failure before iterating. Raises DataMemberNotSpecifiedException when a non-empty
+group has missing alarm storage or a null slot. An exception from a slot stops iteration without rolling back
+alarms already confirmed.
+</description>
+*)
+METHOD FINAL ConfirmAll
+VAR
+	i : INT;
+	alarmCount : INT_LENGTH;
+	currentAlarm : IAlarm;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[DynamicMemoryManager.RaiseIfAllocationFailed();
+ensureAlarmStorageValid(sourcePOUName := __POUNAME(), sourcePosition := __POSITION());
+
+alarmCount := Count;
+
+FOR i := 0 TO TO_INT(alarmCount) - 1 DO
+	currentAlarm := GetAlarmSlot(index := i);
+
+	IF currentAlarm = 0 THEN
+		throwMissingAlarmSlot(index := i, sourcePOUName := __POUNAME(), sourcePosition := __POSITION());
+	END_IF
+
+	currentAlarm.Confirm();
+END_FOR]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="ContainsAlarm" Id="{7b710ae5-cc7e-441c-a8a7-36f5f275e987}">
+      <Declaration><![CDATA[(*!
+<summary>Reports whether the specified alarm instance reference belongs to this group.</summary>
+<param name="alarm">Alarm instance reference to search for; returns FALSE when 0.</param>
+*)
+METHOD FINAL ContainsAlarm : BOOL
+VAR_INPUT
+	alarm : IAlarm;
+END_VAR
+VAR
+	i : INT;
+	alarmCount : INT_LENGTH;
+	currentAlarm : IAlarm;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF alarm = 0 THEN
+	RETURN;
+END_IF
+
+alarmCount := Count;
+
+IF alarmCount <= 0
+	OR_ELSE NOT HasAlarmStorage()
+THEN
+	RETURN;
+END_IF
+
+FOR i := 0 TO TO_INT(alarmCount) - 1 DO
+	currentAlarm := GetAlarmSlot(index := i);
+
+	IF currentAlarm <> 0
+		AND_THEN Objects.ReferenceEquals(object1 := currentAlarm, object2 := alarm)
+	THEN
+		ContainsAlarm := TRUE;
+		RETURN;
+	END_IF
+END_FOR]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="Count" Id="{e897dfdc-9c8e-44ea-93c1-881723e91472}">
+      <Declaration><![CDATA[(*!
+<summary>Reports the number of alarms in this group.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY ABSTRACT Count : INT_LENGTH]]></Declaration>
+      <Get Name="Get" Id="{d71fc856-b715-4dd9-80bd-e2750e6ce587}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="ensureAlarmStorageValid" Id="{86544400-f522-41e6-a78c-005fd43be7a3}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Raises DataMemberNotSpecifiedException when a non-empty group has no backing alarm storage. *)
+METHOD PRIVATE ensureAlarmStorageValid
+VAR_INPUT
+	sourcePOUName : STRING(128);
+	sourcePosition : STRING;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF Count > 0
+	AND_THEN NOT HasAlarmStorage()
+THEN
+	Exceptions.ThrowDataMemberNotSpecified(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := sourcePOUName,
+		sourcePosition := sourcePosition,
+		dataMemberName := 'Alarms'
+	);
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="GetAlarm" Id="{ccdb7a4a-0bc4-44d5-aaa3-4849a1ec9c32}">
+      <Declaration><![CDATA[(*!
+<summary>Returns the alarm at the specified zero-based index.</summary>
+<description>
+Raises ArgumentOutOfRangeException when index is outside [0..Count - 1], or DataMemberNotSpecifiedException
+when a non-empty group has missing alarm storage or a null slot at index.
+</description>
+<param name="index">Zero-based index of the alarm.</param>
+*)
+METHOD FINAL GetAlarm : IAlarm
+VAR_INPUT
+	index : INT_INDEX;
+END_VAR
+VAR
+	alarmCount : INT_LENGTH;
+	invalidIndex : INT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[ensureAlarmStorageValid(sourcePOUName := __POUNAME(), sourcePosition := __POSITION());
+
+alarmCount := Count;
+
+IF index < 0
+	OR_ELSE index >= alarmCount
+THEN
+	invalidIndex := index;
+
+	Exceptions.ThrowArgumentOutOfRange(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		argumentName := 'index',
+		argumentValue := invalidIndex
+	);
+END_IF
+
+GetAlarm := GetAlarmSlot(index := index);
+
+IF GetAlarm = 0 THEN
+	throwMissingAlarmSlot(index := index, sourcePOUName := __POUNAME(), sourcePosition := __POSITION());
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="GetAlarmSlot" Id="{685236f0-40f5-444e-9710-6aa752f4c6db}" FolderPath="Methods to override\">
+      <Declaration><![CDATA[(*!
+<summary>Returns the alarm stored at the specified zero-based slot.</summary>
+<description>
+Precondition: HasAlarmStorage() is TRUE and index is within [0..Count - 1]. Fixed compositions may return 0
+for an uninitialized slot.
+</description>
+<param name="index">Zero-based slot index.</param>
+*)
+METHOD PROTECTED ABSTRACT GetAlarmSlot : IAlarm
+VAR_INPUT
+	index : INT_INDEX;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="HasActiveOrUnconfirmedAlarms" Id="{6d1df9b6-477f-4a0f-b554-1693f7d04bdd}">
+      <Declaration><![CDATA[(*!
+<summary>Reports whether at least one alarm in this group is raised or waiting for confirmation.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL HasActiveOrUnconfirmedAlarms : BOOL]]></Declaration>
+      <Get Name="Get" Id="{861bb5d6-c5cd-497b-9203-1c79fd765427}">
+        <Declaration><![CDATA[VAR
+	i : INT;
+	alarmCount : INT_LENGTH;
+	currentAlarm : IAlarm;
+END_VAR]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[alarmCount := Count;
+
+IF alarmCount <= 0
+	OR_ELSE NOT HasAlarmStorage()
+THEN
+	RETURN;
+END_IF
+
+FOR i := 0 TO TO_INT(alarmCount) - 1 DO
+	currentAlarm := GetAlarmSlot(index := i);
+
+	IF currentAlarm <> 0
+		AND_THEN currentAlarm.IsActiveOrUnconfirmed
+	THEN
+		HasActiveOrUnconfirmedAlarms := TRUE;
+		RETURN;
+	END_IF
+END_FOR]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="HasAlarmStorage" Id="{acaaef22-2e0c-45bc-9134-b914d1535056}" FolderPath="Methods to override\">
+      <Declaration><![CDATA[(*!
+<summary>Reports whether backing alarm storage is available for reading slots.</summary>
+<description>
+Empty groups (Count = 0) return TRUE. Non-empty groups return FALSE when backing storage is missing.
+</description>
+*)
+METHOD PROTECTED ABSTRACT HasAlarmStorage : BOOL]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="HasRaisedAlarms" Id="{555c9ff4-37dd-445c-964d-6e7ce62ef861}">
+      <Declaration><![CDATA[(*!
+<summary>Reports whether at least one alarm in this group has an active condition.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL HasRaisedAlarms : BOOL]]></Declaration>
+      <Get Name="Get" Id="{9f10ea47-79fe-403f-a02c-138cf1e417ab}">
+        <Declaration><![CDATA[VAR
+	i : INT;
+	alarmCount : INT_LENGTH;
+	currentAlarm : IAlarm;
+END_VAR]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[alarmCount := Count;
+
+IF alarmCount <= 0
+	OR_ELSE NOT HasAlarmStorage()
+THEN
+	RETURN;
+END_IF
+
+FOR i := 0 TO TO_INT(alarmCount) - 1 DO
+	currentAlarm := GetAlarmSlot(index := i);
+
+	IF currentAlarm <> 0
+		AND_THEN currentAlarm.IsRaised
+	THEN
+		HasRaisedAlarms := TRUE;
+		RETURN;
+	END_IF
+END_FOR]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="HasResetBlockingAlarms" Id="{87b889fa-7a71-4192-b2c3-7374ddc8b9ac}">
+      <Declaration><![CDATA[(*!
+<summary>Reports whether any alarm currently blocks equipment reset.</summary>
+<description>
+An alarm blocks reset when its Severity is at least MinimumBlockingSeverity and it is raised, or when
+RequireConfirmationBeforeReset is TRUE and it is waiting for confirmation. Also returns TRUE (fail-closed)
+when a non-empty group has missing alarm storage, a null slot, or fails while inspecting slots.
+</description>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL HasResetBlockingAlarms : BOOL]]></Declaration>
+      <Get Name="Get" Id="{c5a9fd21-636a-4b91-b7ea-b78d0028846c}">
+        <Declaration><![CDATA[VAR
+	i : INT;
+	alarmCount : INT_LENGTH;
+	currentAlarm : IAlarm;
+END_VAR]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[__TRY
+	alarmCount := Count;
+
+	IF alarmCount > 0
+		AND_THEN NOT HasAlarmStorage()
+	THEN
+		HasResetBlockingAlarms := TRUE;
+		RETURN;
+	END_IF
+
+	FOR i := 0 TO TO_INT(alarmCount) - 1 DO
+		currentAlarm := GetAlarmSlot(index := i);
+
+		IF currentAlarm = 0 THEN
+			HasResetBlockingAlarms := TRUE;
+			RETURN;
+		END_IF
+
+		IF TO_INT(currentAlarm.Severity) >= TO_INT(_MinimumBlockingSeverity)
+			AND_THEN (
+				currentAlarm.IsRaised
+				OR_ELSE (_RequireConfirmationBeforeReset AND_THEN currentAlarm.IsWaitingForConfirmation)
+			)
+		THEN
+			HasResetBlockingAlarms := TRUE;
+			RETURN;
+		END_IF
+	END_FOR
+__CATCH
+	HasResetBlockingAlarms := TRUE;
+__ENDTRY]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="HasUnconfirmedAlarms" Id="{ca45e98e-1b5f-4a0a-b176-b1cfbd7ee9c3}">
+      <Declaration><![CDATA[(*!
+<summary>Reports whether at least one alarm in this group is waiting for confirmation.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL HasUnconfirmedAlarms : BOOL]]></Declaration>
+      <Get Name="Get" Id="{6ed4aab2-5ae5-44a8-905f-12d51375e68f}">
+        <Declaration><![CDATA[VAR
+	i : INT;
+	alarmCount : INT_LENGTH;
+	currentAlarm : IAlarm;
+END_VAR]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[alarmCount := Count;
+
+IF alarmCount <= 0
+	OR_ELSE NOT HasAlarmStorage()
+THEN
+	RETURN;
+END_IF
+
+FOR i := 0 TO TO_INT(alarmCount) - 1 DO
+	currentAlarm := GetAlarmSlot(index := i);
+
+	IF currentAlarm <> 0
+		AND_THEN currentAlarm.IsWaitingForConfirmation
+	THEN
+		HasUnconfirmedAlarms := TRUE;
+		RETURN;
+	END_IF
+END_FOR]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="MinimumBlockingSeverity" Id="{86b2448b-5fbe-4ce9-b7b4-4a669caad9b1}">
+      <Declaration><![CDATA[(*!
+<summary>Gets or sets the minimum alarm severity that blocks equipment reset.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL MinimumBlockingSeverity : Global.TcEventSeverity]]></Declaration>
+      <Get Name="Get" Id="{c3f2f222-3742-4e8a-9e6d-f153cca5304a}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[MinimumBlockingSeverity := _MinimumBlockingSeverity;]]></ST>
+        </Implementation>
+      </Get>
+      <Set Name="Set" Id="{f6013869-46a9-40fc-87d0-ee791f277c98}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[_MinimumBlockingSeverity := MinimumBlockingSeverity;]]></ST>
+        </Implementation>
+      </Set>
+    </Property>
+    <Property Name="NamespaceName" Id="{f7d470ab-917e-479a-9c47-63eede450b58}">
+      <Declaration><![CDATA[(*!
+<summary>Provides the library namespace used in diagnostics.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{7800a09b-ec69-431d-90c2-b9d952c7aa25}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[NamespaceName REF= CurrentNamespace.Name;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="RaisedCount" Id="{6dc02330-ccb2-42b8-96e3-a5df128e7265}">
+      <Declaration><![CDATA[(*!
+<summary>Reports how many alarms in this group currently have an active condition.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL RaisedCount : INT_LENGTH]]></Declaration>
+      <Get Name="Get" Id="{6f641435-e5a2-4955-b0b1-4a27189acfd7}">
+        <Declaration><![CDATA[VAR
+	i : INT;
+	alarmCount : INT_LENGTH;
+	currentAlarm : IAlarm;
+END_VAR]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[alarmCount := Count;
+
+IF alarmCount <= 0
+	OR_ELSE NOT HasAlarmStorage()
+THEN
+	RETURN;
+END_IF
+
+FOR i := 0 TO TO_INT(alarmCount) - 1 DO
+	currentAlarm := GetAlarmSlot(index := i);
+
+	IF currentAlarm <> 0
+		AND_THEN currentAlarm.IsRaised
+	THEN
+		RaisedCount := RaisedCount + 1;
+	END_IF
+END_FOR]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="RequireConfirmationBeforeReset" Id="{2045af17-6383-4422-9f8d-743f5d2827dd}">
+      <Declaration><![CDATA[(*!
+<summary>Gets or sets whether unconfirmed cleared blocking alarms still block equipment reset.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL RequireConfirmationBeforeReset : BOOL]]></Declaration>
+      <Get Name="Get" Id="{a4918c37-1543-4465-8d38-764a9df06d21}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[RequireConfirmationBeforeReset := _RequireConfirmationBeforeReset;]]></ST>
+        </Implementation>
+      </Get>
+      <Set Name="Set" Id="{99569e3b-14d7-4f3c-a1b0-7719a0062f9d}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[_RequireConfirmationBeforeReset := RequireConfirmationBeforeReset;]]></ST>
+        </Implementation>
+      </Set>
+    </Property>
+    <Method Name="throwMissingAlarmSlot" Id="{be43f850-d372-4a7b-8b67-37d1b2befb8c}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Raises DataMemberNotSpecifiedException identifying the null alarm slot at index. *)
+METHOD PRIVATE throwMissingAlarmSlot
+VAR_INPUT
+	index : INT_INDEX;
+	sourcePOUName : STRING(128);
+	sourcePosition : STRING;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[Exceptions.ThrowDataMemberNotSpecified(
+	sourceNamespaceName := NamespaceName,
+	sourceClassName := ClassName,
+	sourcePOUName := sourcePOUName,
+	sourcePosition := sourcePosition,
+	dataMemberName := Strings.Concat255('Alarms[', TO_STRING(index), ']')
+);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="TryClearAll" Id="{beca1777-b9b4-4430-b79c-67e1c46a8b7a}">
+      <Declaration><![CDATA[(*!
+<summary>Attempts to clear every alarm in this group without throwing exceptions.</summary>
+<description>
+Continues iterating after a non-OOM FALSE result or null slot so remaining alarms are still cleared, and
+returns FALSE when storage is missing or any slot failed or was null. Stops immediately on terminal allocation
+failure. Returns TRUE only when all slots succeeded and no terminal allocation failure occurred.
+</description>
+<param name="resetConfirmation">TRUE to also reset pending confirmations; FALSE to preserve them.</param>
+*)
+METHOD FINAL TryClearAll : BOOL
+VAR_INPUT
+	resetConfirmation : BOOL := FALSE;
+END_VAR
+VAR
+	i : INT;
+	alarmCount : INT_LENGTH;
+	allSucceeded : BOOL;
+	currentAlarm : IAlarm;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[__TRY
+	IF DynamicMemoryManager.HasAllocationFailed THEN
+		RETURN;
+	END_IF
+
+	alarmCount := Count;
+
+	IF alarmCount > 0
+		AND_THEN NOT HasAlarmStorage()
+	THEN
+		RETURN;
+	END_IF
+
+	allSucceeded := TRUE;
+
+	FOR i := 0 TO TO_INT(alarmCount) - 1 DO
+		IF DynamicMemoryManager.HasAllocationFailed THEN
+			RETURN;
+		END_IF
+
+		currentAlarm := GetAlarmSlot(index := i);
+
+		IF DynamicMemoryManager.HasAllocationFailed THEN
+			RETURN;
+		END_IF
+
+		IF currentAlarm = 0 THEN
+			allSucceeded := FALSE;
+			CONTINUE;
+		END_IF
+
+		IF NOT currentAlarm.TryClear(resetConfirmation := resetConfirmation) THEN
+			allSucceeded := FALSE;
+		END_IF
+
+		IF DynamicMemoryManager.HasAllocationFailed THEN
+			RETURN;
+		END_IF
+	END_FOR
+
+	TryClearAll := allSucceeded AND_THEN NOT DynamicMemoryManager.HasAllocationFailed;
+__CATCH
+	TryClearAll := FALSE;
+__ENDTRY]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="TryConfirmAll" Id="{018b9f3e-20d0-4c42-963f-3f08876f7d5d}">
+      <Declaration><![CDATA[(*!
+<summary>Attempts to confirm every alarm in this group without throwing exceptions.</summary>
+<description>
+Continues iterating after a non-OOM FALSE result or null slot so remaining alarms are still confirmed, and
+returns FALSE when storage is missing or any slot failed or was null. Stops immediately on terminal allocation
+failure. Returns TRUE only when all slots succeeded and no terminal allocation failure occurred.
+</description>
+*)
+METHOD FINAL TryConfirmAll : BOOL
+VAR
+	i : INT;
+	alarmCount : INT_LENGTH;
+	allSucceeded : BOOL;
+	currentAlarm : IAlarm;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[__TRY
+	IF DynamicMemoryManager.HasAllocationFailed THEN
+		RETURN;
+	END_IF
+
+	alarmCount := Count;
+
+	IF alarmCount > 0
+		AND_THEN NOT HasAlarmStorage()
+	THEN
+		RETURN;
+	END_IF
+
+	allSucceeded := TRUE;
+
+	FOR i := 0 TO TO_INT(alarmCount) - 1 DO
+		IF DynamicMemoryManager.HasAllocationFailed THEN
+			RETURN;
+		END_IF
+
+		currentAlarm := GetAlarmSlot(index := i);
+
+		IF DynamicMemoryManager.HasAllocationFailed THEN
+			RETURN;
+		END_IF
+
+		IF currentAlarm = 0 THEN
+			allSucceeded := FALSE;
+			CONTINUE;
+		END_IF
+
+		IF NOT currentAlarm.TryConfirm() THEN
+			allSucceeded := FALSE;
+		END_IF
+
+		IF DynamicMemoryManager.HasAllocationFailed THEN
+			RETURN;
+		END_IF
+	END_FOR
+
+	TryConfirmAll := allSucceeded AND_THEN NOT DynamicMemoryManager.HasAllocationFailed;
+__CATCH
+	TryConfirmAll := FALSE;
+__ENDTRY]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="TryGetAlarm" Id="{af9d7f6f-0216-40f1-a626-7f9117b41fb0}">
+      <Declaration><![CDATA[(*!
+<summary>Attempts to retrieve the alarm at the specified zero-based index without throwing.</summary>
+<param name="index">Zero-based index of the alarm.</param>
+<param name="alarm">Receives the alarm on success, or 0 when storage is missing, index is out of range, or slot is null.</param>
+*)
+METHOD FINAL TryGetAlarm : BOOL
+VAR_INPUT
+	index : INT_INDEX;
+END_VAR
+VAR_OUTPUT
+	alarm : IAlarm;
+END_VAR
+VAR
+	alarmCount : INT_LENGTH;
+	candidate : IAlarm;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[alarm := 0;
+
+__TRY
+	IF DynamicMemoryManager.HasAllocationFailed THEN
+		RETURN;
+	END_IF
+
+	alarmCount := Count;
+
+	IF index < 0
+		OR_ELSE index >= alarmCount
+		OR_ELSE NOT HasAlarmStorage()
+	THEN
+		RETURN;
+	END_IF
+
+	candidate := GetAlarmSlot(index := index);
+
+	IF DynamicMemoryManager.HasAllocationFailed
+		OR_ELSE candidate = 0
+	THEN
+		RETURN;
+	END_IF
+
+	alarm := candidate;
+	TryGetAlarm := TRUE;
+__CATCH
+	alarm := 0;
+	TryGetAlarm := FALSE;
+__ENDTRY
+
+IF DynamicMemoryManager.HasAllocationFailed THEN
+	alarm := 0;
+	TryGetAlarm := FALSE;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="TryGetHighestActiveOrUnconfirmedSeverity" Id="{ca243015-d0f5-43af-a56d-d506b60b3aa7}">
+      <Declaration><![CDATA[(*!
+<summary>Attempts to find the highest severity among raised or unconfirmed alarms in this group.</summary>
+<param name="severity">Receives the highest severity when TRUE, or Verbose when none match.</param>
+*)
+METHOD FINAL TryGetHighestActiveOrUnconfirmedSeverity : BOOL
+VAR_OUTPUT
+	severity : Global.TcEventSeverity;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[TryGetHighestActiveOrUnconfirmedSeverity := tryGetHighestSeverity(
+	includeUnconfirmed := TRUE,
+	severity => severity
+);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="TryGetHighestRaisedSeverity" Id="{507ded86-238e-44cb-9d95-a9c21cacec6b}">
+      <Declaration><![CDATA[(*!
+<summary>Attempts to find the highest severity among currently raised alarms in this group.</summary>
+<param name="severity">Receives the highest severity when TRUE, or Verbose when none match.</param>
+*)
+METHOD FINAL TryGetHighestRaisedSeverity : BOOL
+VAR_OUTPUT
+	severity : Global.TcEventSeverity;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[TryGetHighestRaisedSeverity := tryGetHighestSeverity(
+	includeUnconfirmed := FALSE,
+	severity => severity
+);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="tryGetHighestSeverity" Id="{ccd7596b-4fe4-4210-a7e2-f1c378389413}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Finds the highest severity among matching non-null alarms without throwing exceptions. *)
+METHOD PRIVATE tryGetHighestSeverity : BOOL
+VAR_INPUT
+	includeUnconfirmed : BOOL;
+END_VAR
+VAR_OUTPUT
+	severity : Global.TcEventSeverity;
+END_VAR
+VAR
+	i : INT;
+	alarmCount : INT_LENGTH;
+	found : BOOL;
+	bestSeverity : Global.TcEventSeverity;
+	currentSeverity : Global.TcEventSeverity;
+	currentAlarm : IAlarm;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[severity := Global.TcEventSeverity.Verbose;
+
+__TRY
+	IF DynamicMemoryManager.HasAllocationFailed THEN
+		RETURN;
+	END_IF
+
+	alarmCount := Count;
+
+	IF alarmCount <= 0
+		OR_ELSE NOT HasAlarmStorage()
+	THEN
+		RETURN;
+	END_IF
+
+	FOR i := 0 TO TO_INT(alarmCount) - 1 DO
+		IF DynamicMemoryManager.HasAllocationFailed THEN
+			severity := Global.TcEventSeverity.Verbose;
+			RETURN;
+		END_IF
+
+		currentAlarm := GetAlarmSlot(index := i);
+
+		IF DynamicMemoryManager.HasAllocationFailed THEN
+			severity := Global.TcEventSeverity.Verbose;
+			RETURN;
+		END_IF
+
+		IF currentAlarm = 0 THEN
+			CONTINUE;
+		END_IF
+
+		IF (includeUnconfirmed AND_THEN currentAlarm.IsActiveOrUnconfirmed)
+			OR_ELSE (NOT includeUnconfirmed AND_THEN currentAlarm.IsRaised)
+		THEN
+			currentSeverity := currentAlarm.Severity;
+
+			IF NOT found
+				OR_ELSE TO_INT(currentSeverity) > TO_INT(bestSeverity)
+			THEN
+				found := TRUE;
+				bestSeverity := currentSeverity;
+			END_IF
+		END_IF
+	END_FOR
+
+	IF DynamicMemoryManager.HasAllocationFailed THEN
+		severity := Global.TcEventSeverity.Verbose;
+		RETURN;
+	END_IF
+
+	IF found THEN
+		severity := bestSeverity;
+	END_IF
+
+	tryGetHighestSeverity := found;
+__CATCH
+	severity := Global.TcEventSeverity.Verbose;
+	tryGetHighestSeverity := FALSE;
+__ENDTRY]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="UnconfirmedCount" Id="{4e0acb91-df4d-4978-ae9e-d1b9115cb69f}">
+      <Declaration><![CDATA[(*!
+<summary>Reports how many alarms in this group are currently waiting for confirmation.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL UnconfirmedCount : INT_LENGTH]]></Declaration>
+      <Get Name="Get" Id="{7a742a52-3201-4405-961e-e667d59857ff}">
+        <Declaration><![CDATA[VAR
+	i : INT;
+	alarmCount : INT_LENGTH;
+	currentAlarm : IAlarm;
+END_VAR]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[alarmCount := Count;
+
+IF alarmCount <= 0
+	OR_ELSE NOT HasAlarmStorage()
+THEN
+	RETURN;
+END_IF
+
+FOR i := 0 TO TO_INT(alarmCount) - 1 DO
+	currentAlarm := GetAlarmSlot(index := i);
+
+	IF currentAlarm <> 0
+		AND_THEN currentAlarm.IsWaitingForConfirmation
+	THEN
+		UnconfirmedCount := UnconfirmedCount + 1;
+	END_IF
+END_FOR]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+  </POU>
+</TcPlcObject>
