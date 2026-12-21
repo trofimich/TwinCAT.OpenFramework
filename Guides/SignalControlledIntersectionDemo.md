@@ -7,8 +7,8 @@ This guide walks through the `Intersection` demo application in `Sources/TwinCAT
 1. `IntersectionController.setTrafficLigtsColor` calls `TrySetLight` for each member of a signal group. In the
    working phase, `OnBeforeChildrenWorking` runs the active mode, and `updateTraficLights` applies the phase to
    the groups. [IntersectionController.TcPOU](../Sources/TwinCAT.OpenFramework.Samples/Intersection/IntersectionController/IntersectionController.TcPOU)
-2. `TrafficLight.TrySetLight` asks `Parent.RequestActionPermission` before setting the three `DigitalOutput.Value`
-   commands. The parent checks its configured permission policy and can delegate up the parent chain. A denial
+2. `TrafficLight.TrySetLight` asks `Parent.RequestActionAdmission` before setting the three `DigitalOutput.Value`
+   commands. The parent checks its configured admission policy and can delegate up the parent chain. A denial
    returns `FALSE` and its reason before any of the three commands change.
    [TrafficLight.TcPOU](../Sources/TwinCAT.OpenFramework.Samples/Intersection/IntersectionController/TrafficLight/TrafficLight.TcPOU) ·
    [BranchAutomationComponent.TcPOU](../Sources/TwinCAT.OpenFramework.Automation/AutomationComponent/Branches/BranchAutomationComponent.TcPOU)
@@ -47,7 +47,7 @@ Key members:
 * **Properties**: `ActiveLight`, `BoundToIO`, `Children` (returns `_Children` by reference), `RedLight` / `YellowLight` / `GreenLight` (`IReadOnlyDigitalOutput`), `ClassName` (from `VAR_STAT _ClassName`), `NamespaceName`, `SelfSize`.
 * **Methods**:
   * `BindToIO(redLightRawValue, yellowLightRawValue, greenLightRawValue)` — links the three `DigitalOutput` devices to raw `BOOL` I/O variables from `TerminalModels`.
-  * `TrySetLight(color, rejectReason) : BOOL` — asks `Parent.RequestActionPermission(...)` (with `TrySetLightActionDescriptor`) whether changing the light is allowed, updates the three outputs, catches any exceptions so it never throws, and returns `FALSE` if `TOF_Core.DynamicMemoryManager.HasAllocationFailed` reports an out-of-memory error.
+  * `TrySetLight(color, rejectReason) : BOOL` — asks `Parent.RequestActionAdmission(...)` (with `TrySetLightActionDescriptor`) whether changing the light is allowed, updates the three outputs, catches any exceptions so it never throws, and returns `FALSE` if `TOF_Core.DynamicMemoryManager.HasAllocationFailed` reports an out-of-memory error.
 
 ---
 

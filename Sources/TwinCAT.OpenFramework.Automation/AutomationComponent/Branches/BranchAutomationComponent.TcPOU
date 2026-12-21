@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="BranchAutomationComponent" Id="{179de9c8-6fc8-497c-b86e-77d22d7559c0}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -12,8 +12,8 @@ License: https://opensource.org/license/mit
 Base automation component that coordinates children and routes requests through the component hierarchy.
 </summary>
 <description>
-Action permissions are checked locally and then through parents, stopping at the first rejection. A missing
-local policy permits that level; permission is granted only if no level rejects the request. Indexed Try
+Action admission is checked locally and then through parents, stopping at the first rejection. A missing
+local policy allows that level; admission is granted only if no level rejects the request. Indexed Try
 lookups return borrowed interfaces or null and do not propagate exceptions. Initialization validates required
 dependencies before hooks. Each fixed child slot must identify a distinct child whose Parent is this branch.
 Cycle-service hooks remain available while disabled in WORKING or STOPPED;
@@ -24,7 +24,7 @@ state changes end obsolete child phases. Use one owner task without recursive Ex
 FUNCTION_BLOCK ABSTRACT BranchAutomationComponent EXTENDS AutomationComponent IMPLEMENTS IParentAutomationComponent
 VAR
 	{attribute 'hide'} 
-	_ActionPermissionPolicy : TOF_Core.IActionPermissionPolicy;
+	_ActionAdmissionPolicy : TOF_Core.IActionAdmissionPolicy;
 	
 	{attribute 'hide'} 
 	_ChildCriticalErrorHandlingPolicy : IChildCriticalErrorHandlingPolicy;
@@ -47,22 +47,97 @@ END_VAR]]></Declaration>
       <Folder Name="Working" Id="{ece9848d-4500-41ec-adca-c07b101d42a5}" />
     </Folder>
     <Folder Name="Service methods" Id="{dfdc20d0-90da-4ee2-b28a-a82ad223cd59}" />
-    <Property Name="ActionPermissionPolicy" Id="{054dbd07-72c3-45f7-894b-093095c1dba6}">
+    <Property Name="ActionAdmissionPolicy" Id="{054dbd07-72c3-45f7-894b-093095c1dba6}">
       <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
-PROPERTY FINAL ActionPermissionPolicy : TOF_Core.IActionPermissionPolicy]]></Declaration>
+PROPERTY FINAL ActionAdmissionPolicy : TOF_Core.IActionAdmissionPolicy]]></Declaration>
       <Get Name="Get" Id="{07d3e363-d730-4860-822b-273a4c4eec04}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[ActionPermissionPolicy := _ActionPermissionPolicy;]]></ST>
+          <ST><![CDATA[ActionAdmissionPolicy := _ActionAdmissionPolicy;]]></ST>
         </Implementation>
       </Get>
       <Set Name="Set" Id="{ab25aa7b-2a0e-42ee-aa9e-30c719e242b4}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[_ActionPermissionPolicy := ActionPermissionPolicy;]]></ST>
+          <ST><![CDATA[_ActionAdmissionPolicy := ActionAdmissionPolicy;]]></ST>
         </Implementation>
       </Set>
     </Property>
+    <Method Name="advanceStoppedChildren" Id="{fadbfe1d-ca09-4a95-993b-a39e08204bb6}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Stops working children and executes stopped children while the branch remains enabled and stopped.
+*)
+METHOD PRIVATE FINAL advanceStoppedChildren
+VAR
+	i : INT;
+	child : IChildAutomationComponent;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[FOR i := 0 TO ChildCount - 1 DO
+	child := TryGetChildByIndex(index := i);
+
+	IF child = 0 OR_ELSE NOT child.Enabled THEN
+		CONTINUE;
+	END_IF
+
+	CASE child.OperationalState OF
+		OPERATIONAL_STATE.WORKING:
+			child.Stop(reason := TOF_Core.WideStrings.Concat255("Parent device (", Name, ") stopped"));
+
+		OPERATIONAL_STATE.STOPPED:
+			child.Execute();
+	END_CASE
+
+	IF NOT Enabled OR_ELSE _OperationalState <> OPERATIONAL_STATE.STOPPED THEN
+		RETURN;
+	END_IF
+END_FOR]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="advanceWorkingChildren" Id="{064247b2-257c-4328-8479-d9fd49acfb41}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Executes enabled working and stopped children and processes any resulting child critical errors.
+*)
+METHOD PRIVATE advanceWorkingChildren
+VAR
+	i : INT;
+	child : IChildAutomationComponent;
+	childCriticalErrorReaction : CHILD_CRITICAL_ERROR_REACTION;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[FOR i := 0 TO ChildCount - 1 DO
+	child := TryGetChildByIndex(index := i);
+
+	IF child <> 0
+		AND_THEN child.Enabled
+		AND_THEN (
+			child.OperationalState = OPERATIONAL_STATE.WORKING
+			OR_ELSE child.OperationalState = OPERATIONAL_STATE.STOPPED
+		)
+	THEN
+		child.Execute();
+
+		IF child.HasError AND_THEN child.Error.Severity = TOF_Core.ERROR_SEVERITY.CRITICAL THEN
+			childCriticalErrorReaction := HandleChildCriticalError(childWithError := child);
+
+			ProcessChildError(
+				childError := child.Error,
+				childErrorReaction := childCriticalErrorReaction,
+				childErrorSourceHint := TOF_Core.WideStrings.Concat255("Child[", TO_WSTRING(i), "](", child.Name, ").Execute error")
+			);
+
+			IF childCriticalErrorReaction = CHILD_CRITICAL_ERROR_REACTION.SET_ERROR_AND_STOP THEN
+				RETURN;
+			END_IF
+		END_IF
+	END_IF
+
+	IF NOT Enabled OR_ELSE _OperationalState <> OPERATIONAL_STATE.WORKING THEN
+		RETURN;
+	END_IF
+END_FOR]]></ST>
+      </Implementation>
+    </Method>
     <Method Name="BroadcastEvent" Id="{b3a65959-9192-438d-9b3b-92263d431513}">
       <Declaration><![CDATA[METHOD FINAL BroadcastEvent
 VAR_INPUT
@@ -171,301 +246,6 @@ __CATCH(exceptionCode)
 		catchPointPosition := __POSITION()
 	);
 __ENDTRY]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="advanceStoppedChildren" Id="{fadbfe1d-ca09-4a95-993b-a39e08204bb6}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(*
-Stops working children and executes stopped children while the branch remains enabled and stopped.
-*)
-METHOD PRIVATE FINAL advanceStoppedChildren
-VAR
-	i : INT;
-	child : IChildAutomationComponent;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[FOR i := 0 TO ChildCount - 1 DO
-	child := TryGetChildByIndex(index := i);
-
-	IF child = 0 OR_ELSE NOT child.Enabled THEN
-		CONTINUE;
-	END_IF
-
-	CASE child.OperationalState OF
-		OPERATIONAL_STATE.WORKING:
-			child.Stop(reason := TOF_Core.WideStrings.Concat255("Parent device (", Name, ") stopped"));
-
-		OPERATIONAL_STATE.STOPPED:
-			child.Execute();
-	END_CASE
-
-	IF NOT Enabled OR_ELSE _OperationalState <> OPERATIONAL_STATE.STOPPED THEN
-		RETURN;
-	END_IF
-END_FOR]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="advanceWorkingChildren" Id="{064247b2-257c-4328-8479-d9fd49acfb41}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(*
-Executes enabled working and stopped children and processes any resulting child critical errors.
-*)
-METHOD PRIVATE advanceWorkingChildren
-VAR
-	i : INT;
-	child : IChildAutomationComponent;
-	childCriticalErrorReaction : CHILD_CRITICAL_ERROR_REACTION;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[FOR i := 0 TO ChildCount - 1 DO
-	child := TryGetChildByIndex(index := i);
-
-	IF child <> 0
-		AND_THEN child.Enabled
-		AND_THEN (
-			child.OperationalState = OPERATIONAL_STATE.WORKING
-			OR_ELSE child.OperationalState = OPERATIONAL_STATE.STOPPED
-		)
-	THEN
-		child.Execute();
-
-		IF child.HasError AND_THEN child.Error.Severity = TOF_Core.ERROR_SEVERITY.CRITICAL THEN
-			childCriticalErrorReaction := HandleChildCriticalError(childWithError := child);
-
-			ProcessChildError(
-				childError := child.Error,
-				childErrorReaction := childCriticalErrorReaction,
-				childErrorSourceHint := TOF_Core.WideStrings.Concat255("Child[", TO_WSTRING(i), "](", child.Name, ").Execute error")
-			);
-
-			IF childCriticalErrorReaction = CHILD_CRITICAL_ERROR_REACTION.SET_ERROR_AND_STOP THEN
-				RETURN;
-			END_IF
-		END_IF
-	END_IF
-
-	IF NOT Enabled OR_ELSE _OperationalState <> OPERATIONAL_STATE.WORKING THEN
-		RETURN;
-	END_IF
-END_FOR]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="executeStoppedPhase" Id="{15f6ef78-2e2a-4e13-b736-238af397f6d5}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(*
-Advances stopped children while the branch remains enabled and stopped.
-
-OnBeforeChildrenStopped may call Reset. A state or enablement change ends this phase before remaining
-children or the after-stopped hook. Completed effects remain. Hook failures are logged; other failures may escape.
-*)
-METHOD PRIVATE FINAL executeStoppedPhase
-VAR
-	exceptionCode : __SYSTEM.ExceptionCode;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[__TRY
-	OnBeforeChildrenStopped();
-__CATCH(exceptionCode)
-	logStoppedHookException(
-		exceptionCode := exceptionCode,
-		failedMethodName := 'OnBeforeChildrenStopped',
-		logTopic2 := "AutomationComponent.OnBeforeChildrenStopped"
-	);
-__ENDTRY
-
-IF NOT Enabled OR_ELSE _OperationalState <> OPERATIONAL_STATE.STOPPED THEN
-	RETURN;
-END_IF
-
-advanceStoppedChildren();
-
-IF NOT Enabled OR_ELSE _OperationalState <> OPERATIONAL_STATE.STOPPED THEN
-	RETURN;
-END_IF
-
-__TRY
-	OnAfterChildrenStopped();
-__CATCH(exceptionCode)
-	logStoppedHookException(
-		exceptionCode := exceptionCode,
-		failedMethodName := 'OnAfterChildrenStopped',
-		logTopic2 := "AutomationComponent.OnAfterChildrenStopped"
-	);
-__ENDTRY]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="executeWorkingPhase" Id="{1d2f758e-1d18-4c35-861d-3d2b41e9834b}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(*
-Advances children according to the selected critical-error reaction.
-
-Ignore and continue preserve traversal of later children and the after-working hook. Stop ends traversal.
-A non-critical error copied from a faulted child under SET_ERROR_AND_CONTINUE is retained without calling
-OnRecover while any enabled child still holds a critical error handled with continue. An exception raised by
-OnRecover always records a copied CRITICAL error and stops the branch without consulting
-ExceptionHandlingPolicy. State or enablement changes end the obsolete phase; completed effects remain.
-*)
-METHOD PRIVATE executeWorkingPhase
-VAR
-	exceptionCode : __SYSTEM.ExceptionCode;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[IF NOT recoverNonCriticalError() THEN
-	RETURN;
-END_IF
-
-IF NOT Enabled OR_ELSE _OperationalState <> OPERATIONAL_STATE.WORKING THEN
-	RETURN;
-END_IF
-
-__TRY
-	OnBeforeChildrenWorking();
-__CATCH(exceptionCode)
-	IF handleWorkingHookException(
-		exceptionCode := exceptionCode,
-		failedMethodName := 'OnBeforeChildrenWorking',
-		exceptionSourceHint := "OnBeforeChildrenWorking error"
-	) THEN
-		RETURN;
-	END_IF
-__ENDTRY
-
-IF NOT Enabled OR_ELSE _OperationalState <> OPERATIONAL_STATE.WORKING THEN
-	RETURN;
-END_IF
-
-advanceWorkingChildren();
-
-IF NOT Enabled OR_ELSE _OperationalState <> OPERATIONAL_STATE.WORKING THEN
-	RETURN;
-END_IF
-
-__TRY
-	OnAfterChildrenWorking();
-__CATCH(exceptionCode)
-	IF handleWorkingHookException(
-		exceptionCode := exceptionCode,
-		failedMethodName := 'OnAfterChildrenWorking',
-		exceptionSourceHint := "OnAfterChildrenWorking error"
-	) THEN
-		RETURN;
-	END_IF
-__ENDTRY]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="handleWorkingHookException" Id="{2990cd79-deb0-47e9-934d-5895004b48f7}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(*
-Captures and processes an exception thrown by a working-phase hook.
-
-Returns TRUE when the reaction stops the working phase. Terminal OOM propagates to the task boundary.
-*)
-METHOD PRIVATE handleWorkingHookException : BOOL
-VAR_INPUT
-	exceptionCode : __SYSTEM.ExceptionCode;
-	failedMethodName : STRING(128);
-	exceptionSourceHint : WSTRING(255);
-END_VAR
-VAR
-	exception : TOF_Core.IException;
-	exceptionReaction : TOF_Core.EXCEPTION_REACTION;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[// Terminal OOM bypasses component handling and propagates to the task boundary.
-TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
-
-exception := TOF_Core.ExceptionManager.GetLastException(
-	exceptionCode := exceptionCode,
-	catchPointNamespaceName := NamespaceName,
-	catchPointPOUName := __POUNAME(),
-	catchPointPosition := __POSITION()
-);
-
-exceptionReaction := OnHandleException(exception := exception, failedMethodName := failedMethodName);
-
-ProcessException(
-	exception := exception,
-	exceptionReaction := exceptionReaction,
-	exceptionSourceHint := exceptionSourceHint
-);
-
-handleWorkingHookException := exceptionReaction = TOF_Core.EXCEPTION_REACTION.SET_ERROR_AND_STOP;]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="logStoppedHookException" Id="{bf85ed02-04d8-4a02-8ca7-a1c6a90220b2}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(*
-Captures and logs an exception thrown by a stopped-phase hook. Terminal OOM propagates to the task boundary.
-*)
-METHOD PRIVATE FINAL logStoppedHookException
-VAR_INPUT
-	exceptionCode : __SYSTEM.ExceptionCode;
-	failedMethodName : STRING(128);
-	logTopic2 : WSTRING(255);
-END_VAR
-VAR
-	exception : TOF_Core.IException;
-	exceptionReaction : TOF_Core.EXCEPTION_REACTION;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[// Terminal OOM bypasses component handling and propagates to the task boundary.
-TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
-
-exception := TOF_Core.ExceptionManager.GetLastException(
-	exceptionCode := exceptionCode,
-	catchPointNamespaceName := NamespaceName,
-	catchPointPOUName := __POUNAME(),
-	catchPointPosition := __POSITION()
-);
-
-exceptionReaction := OnHandleException(exception := exception, failedMethodName := failedMethodName);
-
-TOF_Core.LogManager.TryLogException(
-	exception := exception,
-	severity := GetErrorSeverityByExceptionReaction(exceptionReaction := exceptionReaction),
-	topic1 := "AutomationComponent",
-	topic2 := logTopic2
-);]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="recoverNonCriticalError" Id="{c4fa42a4-701e-40d8-99dd-5657bff78dfa}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(*
-Clears a non-critical error and invokes OnRecover when no enabled child holds a continued critical error.
-
-Returns FALSE when OnRecover throws and stops the branch with a critical error. Terminal OOM propagates.
-*)
-METHOD PRIVATE recoverNonCriticalError : BOOL
-VAR
-	exceptionCode : __SYSTEM.ExceptionCode;
-	exception : TOF_Core.IException;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[recoverNonCriticalError := TRUE;
-
-IF _OperationalState = OPERATIONAL_STATE.WORKING
-	AND_THEN HasError
-	AND_THEN _Error.Severity <> TOF_Core.ERROR_SEVERITY.CRITICAL
-	AND_THEN NOT hasActiveChildCriticalError()
-THEN
-	_Error.Clear();
-
-	__TRY
-		OnRecover();
-	__CATCH(exceptionCode)
-		// Terminal OOM bypasses component handling and propagates to the task boundary.
-		TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
-
-		exception := TOF_Core.ExceptionManager.GetLastException(
-			exceptionCode := exceptionCode,
-			catchPointNamespaceName := NamespaceName,
-			catchPointPOUName := __POUNAME(),
-			catchPointPosition := __POSITION()
-		);
-
-		// An OnRecover failure always stops the branch with a critical error without consulting the policy.
-		ProcessException(
-			exception := exception,
-			exceptionReaction := TOF_Core.EXCEPTION_REACTION.SET_ERROR_AND_STOP,
-			exceptionSourceHint := "OnRecover error"
-		);
-
-		recoverNonCriticalError := FALSE;
-	__ENDTRY
-END_IF]]></ST>
       </Implementation>
     </Method>
     <Method Name="Enable" Id="{b0e28423-49d5-443f-99e6-226254fcb577}">
@@ -760,6 +540,107 @@ __CATCH(exceptionCode)
 __ENDTRY]]></ST>
       </Implementation>
     </Method>
+    <Method Name="executeStoppedPhase" Id="{15f6ef78-2e2a-4e13-b736-238af397f6d5}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Advances stopped children while the branch remains enabled and stopped.
+
+OnBeforeChildrenStopped may call Reset. A state or enablement change ends this phase before remaining
+children or the after-stopped hook. Completed effects remain. Hook failures are logged; other failures may escape.
+*)
+METHOD PRIVATE FINAL executeStoppedPhase
+VAR
+	exceptionCode : __SYSTEM.ExceptionCode;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[__TRY
+	OnBeforeChildrenStopped();
+__CATCH(exceptionCode)
+	logStoppedHookException(
+		exceptionCode := exceptionCode,
+		failedMethodName := 'OnBeforeChildrenStopped',
+		logTopic2 := "AutomationComponent.OnBeforeChildrenStopped"
+	);
+__ENDTRY
+
+IF NOT Enabled OR_ELSE _OperationalState <> OPERATIONAL_STATE.STOPPED THEN
+	RETURN;
+END_IF
+
+advanceStoppedChildren();
+
+IF NOT Enabled OR_ELSE _OperationalState <> OPERATIONAL_STATE.STOPPED THEN
+	RETURN;
+END_IF
+
+__TRY
+	OnAfterChildrenStopped();
+__CATCH(exceptionCode)
+	logStoppedHookException(
+		exceptionCode := exceptionCode,
+		failedMethodName := 'OnAfterChildrenStopped',
+		logTopic2 := "AutomationComponent.OnAfterChildrenStopped"
+	);
+__ENDTRY]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="executeWorkingPhase" Id="{1d2f758e-1d18-4c35-861d-3d2b41e9834b}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Advances children according to the selected critical-error reaction.
+
+Ignore and continue preserve traversal of later children and the after-working hook. Stop ends traversal.
+A non-critical error copied from a faulted child under SET_ERROR_AND_CONTINUE is retained without calling
+OnRecover while any enabled child still holds a critical error handled with continue. An exception raised by
+OnRecover always records a copied CRITICAL error and stops the branch without consulting
+ExceptionHandlingPolicy. State or enablement changes end the obsolete phase; completed effects remain.
+*)
+METHOD PRIVATE executeWorkingPhase
+VAR
+	exceptionCode : __SYSTEM.ExceptionCode;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF NOT recoverNonCriticalError() THEN
+	RETURN;
+END_IF
+
+IF NOT Enabled OR_ELSE _OperationalState <> OPERATIONAL_STATE.WORKING THEN
+	RETURN;
+END_IF
+
+__TRY
+	OnBeforeChildrenWorking();
+__CATCH(exceptionCode)
+	IF handleWorkingHookException(
+		exceptionCode := exceptionCode,
+		failedMethodName := 'OnBeforeChildrenWorking',
+		exceptionSourceHint := "OnBeforeChildrenWorking error"
+	) THEN
+		RETURN;
+	END_IF
+__ENDTRY
+
+IF NOT Enabled OR_ELSE _OperationalState <> OPERATIONAL_STATE.WORKING THEN
+	RETURN;
+END_IF
+
+advanceWorkingChildren();
+
+IF NOT Enabled OR_ELSE _OperationalState <> OPERATIONAL_STATE.WORKING THEN
+	RETURN;
+END_IF
+
+__TRY
+	OnAfterChildrenWorking();
+__CATCH(exceptionCode)
+	IF handleWorkingHookException(
+		exceptionCode := exceptionCode,
+		failedMethodName := 'OnAfterChildrenWorking',
+		exceptionSourceHint := "OnAfterChildrenWorking error"
+	) THEN
+		RETURN;
+	END_IF
+__ENDTRY]]></ST>
+      </Implementation>
+    </Method>
     <Method Name="GetEffectiveChildCriticalErrorHandlingPolicy" Id="{55fce35a-19c7-40fd-957d-85f956745e18}">
       <Declaration><![CDATA[METHOD FINAL GetEffectiveChildCriticalErrorHandlingPolicy : IChildCriticalErrorHandlingPolicy
 VAR
@@ -868,6 +749,44 @@ TOF_Core.Exceptions.ThrowStandard(
 	sourcePosition := __POSITION(),
 	message := missingErrorChildMessage
 );]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="handleWorkingHookException" Id="{2990cd79-deb0-47e9-934d-5895004b48f7}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Captures and processes an exception thrown by a working-phase hook.
+
+Returns TRUE when the reaction stops the working phase. Terminal OOM propagates to the task boundary.
+*)
+METHOD PRIVATE handleWorkingHookException : BOOL
+VAR_INPUT
+	exceptionCode : __SYSTEM.ExceptionCode;
+	failedMethodName : STRING(128);
+	exceptionSourceHint : WSTRING(255);
+END_VAR
+VAR
+	exception : TOF_Core.IException;
+	exceptionReaction : TOF_Core.EXCEPTION_REACTION;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[// Terminal OOM bypasses component handling and propagates to the task boundary.
+TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
+exception := TOF_Core.ExceptionManager.GetLastException(
+	exceptionCode := exceptionCode,
+	catchPointNamespaceName := NamespaceName,
+	catchPointPOUName := __POUNAME(),
+	catchPointPosition := __POSITION()
+);
+
+exceptionReaction := OnHandleException(exception := exception, failedMethodName := failedMethodName);
+
+ProcessException(
+	exception := exception,
+	exceptionReaction := exceptionReaction,
+	exceptionSourceHint := exceptionSourceHint
+);
+
+handleWorkingHookException := exceptionReaction = TOF_Core.EXCEPTION_REACTION.SET_ERROR_AND_STOP;]]></ST>
       </Implementation>
     </Method>
     <Method Name="hasActiveChildCriticalError" Id="{f90e4b47-83b5-464a-9e10-913d8591b8f2}" FolderPath="Service methods\">
@@ -994,6 +913,41 @@ __CATCH(exceptionCode)
 		exceptionSourceHint := hierarchyError
 	);					
 __ENDTRY]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="logStoppedHookException" Id="{bf85ed02-04d8-4a02-8ca7-a1c6a90220b2}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Captures and logs an exception thrown by a stopped-phase hook. Terminal OOM propagates to the task boundary.
+*)
+METHOD PRIVATE FINAL logStoppedHookException
+VAR_INPUT
+	exceptionCode : __SYSTEM.ExceptionCode;
+	failedMethodName : STRING(128);
+	logTopic2 : WSTRING(255);
+END_VAR
+VAR
+	exception : TOF_Core.IException;
+	exceptionReaction : TOF_Core.EXCEPTION_REACTION;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[// Terminal OOM bypasses component handling and propagates to the task boundary.
+TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
+exception := TOF_Core.ExceptionManager.GetLastException(
+	exceptionCode := exceptionCode,
+	catchPointNamespaceName := NamespaceName,
+	catchPointPOUName := __POUNAME(),
+	catchPointPosition := __POSITION()
+);
+
+exceptionReaction := OnHandleException(exception := exception, failedMethodName := failedMethodName);
+
+TOF_Core.LogManager.TryLogException(
+	exception := exception,
+	severity := GetErrorSeverityByExceptionReaction(exceptionReaction := exceptionReaction),
+	topic1 := "AutomationComponent",
+	topic2 := logTopic2
+);]]></ST>
       </Implementation>
     </Method>
     <Method Name="OnAfterChildrenDisable" Id="{de10d49d-578e-4a7a-b30d-dcbe7eaa67f7}" FolderPath="Methods to override\Disable\">
@@ -1213,13 +1167,59 @@ METHOD PROTECTED OnCycleStart]]></Declaration>
         <ST><![CDATA[]]></ST>
       </Implementation>
     </Method>
-    <Method Name="RequestActionPermission" Id="{38f3c430-f1b8-4bc0-bb7e-4f38474d7b81}">
+    <Method Name="recoverNonCriticalError" Id="{c4fa42a4-701e-40d8-99dd-5657bff78dfa}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Clears a non-critical error and invokes OnRecover when no enabled child holds a continued critical error.
+
+Returns FALSE when OnRecover throws and stops the branch with a critical error. Terminal OOM propagates.
+*)
+METHOD PRIVATE recoverNonCriticalError : BOOL
+VAR
+	exceptionCode : __SYSTEM.ExceptionCode;
+	exception : TOF_Core.IException;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[recoverNonCriticalError := TRUE;
+
+IF _OperationalState = OPERATIONAL_STATE.WORKING
+	AND_THEN HasError
+	AND_THEN _Error.Severity <> TOF_Core.ERROR_SEVERITY.CRITICAL
+	AND_THEN NOT hasActiveChildCriticalError()
+THEN
+	_Error.Clear();
+
+	__TRY
+		OnRecover();
+	__CATCH(exceptionCode)
+		// Terminal OOM bypasses component handling and propagates to the task boundary.
+		TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
+		exception := TOF_Core.ExceptionManager.GetLastException(
+			exceptionCode := exceptionCode,
+			catchPointNamespaceName := NamespaceName,
+			catchPointPOUName := __POUNAME(),
+			catchPointPosition := __POSITION()
+		);
+
+		// An OnRecover failure always stops the branch with a critical error without consulting the policy.
+		ProcessException(
+			exception := exception,
+			exceptionReaction := TOF_Core.EXCEPTION_REACTION.SET_ERROR_AND_STOP,
+			exceptionSourceHint := "OnRecover error"
+		);
+
+		recoverNonCriticalError := FALSE;
+	__ENDTRY
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="RequestActionAdmission" Id="{38f3c430-f1b8-4bc0-bb7e-4f38474d7b81}">
       <Declaration><![CDATA[(*!
 <summary>
-Checks local permission and then requests permission from the parent, stopping at the first rejection.
+Checks local admission and then requests admission from the parent, stopping at the first rejection.
 </summary>
 <description>
-A missing local policy permits this level. The local policy receives this branch as evaluatingObject; the
+A missing local policy allows this level. The local policy receives this branch as evaluatingObject; the
 original descriptor and requester are forwarded unchanged to the parent. Returns TRUE only if no level rejects
 the request. On FALSE, rejectReason contains the rejecting level's reason; on TRUE it must be ignored.
 Evaluation exceptions propagate to the caller without becoming ordinary rejections. Inputs must be non-null
@@ -1227,7 +1227,7 @@ and live. Arguments are borrowed only during this synchronous call, without owne
 </description>
 *)
 
-METHOD FINAL RequestActionPermission : BOOL
+METHOD FINAL RequestActionAdmission : BOOL
 VAR_INPUT
 	actionDescriptor : TOF_Core.INamed;
 	requestingObject : TOF_Core.IObject;
@@ -1240,24 +1240,24 @@ VAR
 	parent : IParentAutomationComponent;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF _ActionPermissionPolicy <> 0 THEN 
-	RequestActionPermission := _ActionPermissionPolicy.CheckActionPermission(
+        <ST><![CDATA[IF _ActionAdmissionPolicy <> 0 THEN 
+	RequestActionAdmission := _ActionAdmissionPolicy.CheckActionAdmission(
 		actionDescriptor := actionDescriptor,
 		requestingObject := requestingObject,
 		evaluatingObject := THIS^,
 		rejectReason := rejectReason
 	);
 ELSE
-	RequestActionPermission := TRUE;
+	RequestActionAdmission := TRUE;
 END_IF
 
-IF RequestActionPermission
+IF RequestActionAdmission
 	AND_THEN __QUERYINTERFACE(THIS^, thisAsChildAutomationComponent)
 THEN
 	parent := thisAsChildAutomationComponent.Parent;
 
 	IF parent <> 0 THEN
-		RequestActionPermission := parent.RequestActionPermission(
+		RequestActionAdmission := parent.RequestActionAdmission(
 			actionDescriptor := actionDescriptor,
 			requestingObject := requestingObject,
 			rejectReason := rejectReason

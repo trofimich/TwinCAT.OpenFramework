@@ -2,7 +2,7 @@
 
 ## 1. General Description
 
-`TwinCAT.OpenFramework.Automation` (`TOF_Automation`) helps you organize machines and production lines into a clear tree of reusable parts instead of tangled, hard-coded state machines. It gives every machine part the same lifecycle states, separates reading/writing hardware I/O from machine logic, handles errors and action permissions across the tree, supports simulation, and keeps HMI plugins running even when a unit is disabled.
+`TwinCAT.OpenFramework.Automation` (`TOF_Automation`) helps you organize machines and production lines into a clear tree of reusable parts instead of tangled, hard-coded state machines. It gives every machine part the same lifecycle states, separates reading/writing hardware I/O from machine logic, handles errors and action admission across the tree, supports simulation, and keeps HMI plugins running even when a unit is disabled.
 
 ---
 
@@ -45,7 +45,7 @@ Base class for parent nodes that manage child components (`IParentAutomationComp
 * **`AutomationController<N>`** — top-level controller for a machine or unit (holds `N` children; `N = 0` empty arrays are valid on TwinCAT 3.1 Build 4026). Supports `IAutomationControllerPlugin` plugins (such as `HmiAutomationComponentElement`), whose `OnBeforeControllerExecute` / `OnAfterControllerExecute` methods keep running in `WORKING` and `STOPPED` even when `Enabled = FALSE`. Runs `ProcessInput` on enabled children before machine logic (`OnBeforeExecute`) and `ProcessOutput` after (`OnAfterExecute`).
 * **`CompositeAutomationComponent<N>`** — mid-level sub-machine block (must receive its `Parent` in `FB_init`). Groups related devices into one unit and forwards `ProcessInput`, `ProcessOutput`, and `BubbleEvent`.
 * Checks before startup that no slot in `Children` is empty, no child appears twice, and every child's `Parent` matches this branch. Runs `OnAfterChildrenInitializing` only after all children finish initializing, and extends its own `InitializationTimeout` so it waits at least as long as its slowest child.
-* Reacts to critical child errors via `IChildCriticalErrorHandlingPolicy` (`SetErrorAndStop`, `SetErrorAndContinue`, `Ignore`) and checks hierarchical permissions via `IActionPermissionPolicy` (`RequestActionPermission`). With `SetErrorAndContinue`, the parent keeps its copied non-critical error and waits to call `OnRecover` until every enabled child has cleared its critical error.
+* Reacts to critical child errors via `IChildCriticalErrorHandlingPolicy` (`SetErrorAndStop`, `SetErrorAndContinue`, `Ignore`) and checks hierarchical action admission via `IActionAdmissionPolicy` (`RequestActionAdmission`). With `SetErrorAndContinue`, the parent keeps its copied non-critical error and waits to call `OnRecover` until every enabled child has cleared its critical error.
 
 ### 3.4. `LeafAutomationComponent`
 
