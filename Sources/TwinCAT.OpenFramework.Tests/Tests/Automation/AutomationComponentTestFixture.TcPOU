@@ -33,6 +33,14 @@ VAR
 	_ResetIgnoreBranch : MockCompositeAutomationComponent(name := "ResetIgnore", parent := _TimeoutRoot);
 	_ResetContinueBranch : MockCompositeAutomationComponent(name := "ResetContinue", parent := _TimeoutRoot);
 	_ResetStopBranch : MockCompositeAutomationComponent(name := "ResetStop", parent := _TimeoutRoot);
+	_ResetInterlockLeaf : MockLeafAutomationComponent(name := "ResetInterlockLeaf", parent := _TimeoutRoot);
+	_PlainResetLeaf : OomLeafProbe(name := "PlainResetLeaf", parent := _TimeoutRoot);
+	_ResetInterlockBranch : MockCompositeAutomationComponent(name := "ResetInterlockBranch", parent := _TimeoutRoot);
+	_ResetRecheckBeforeBranch : MockCompositeAutomationComponent(name := "ResetRecheckBefore", parent := _TimeoutRoot);
+	_ResetRecheckChildBranch : MockCompositeAutomationComponent(name := "ResetRecheckChild", parent := _TimeoutRoot);
+	_ResetRecheckAfterBranch : MockCompositeAutomationComponent(name := "ResetRecheckAfter", parent := _TimeoutRoot);
+	_ResetNestedBranch : MockNestedAutomationComponent(name := "ResetNested", parent := _TimeoutRoot);
+	_InterlockLogProbe : ResetInterlockLogProbe;
 
 	_OrphanReadyLeaf : MockLeafAutomationComponent(name := "OrphanReadyLeaf", parent := 0);
 	_OrphanPendingLeaf : MockLeafAutomationComponent(name := "OrphanPendingLeaf", parent := 0);
@@ -242,6 +250,15 @@ END_VAR]]></Declaration>
 
 	AUTOMATION_COMPONENT_TEST_SCENARIO.DISABLE_HOOK_VISIBILITY_AND_NO_ROLLBACK:
 		testDisableHookVisibilityAndNoRollback(assertions := assertions);
+
+	AUTOMATION_COMPONENT_TEST_SCENARIO.RESET_INTERLOCK_LEAF:
+		testResetInterlockLeaf(assertions := assertions);
+
+	AUTOMATION_COMPONENT_TEST_SCENARIO.RESET_INTERLOCK_BRANCH:
+		testResetInterlockBranch(assertions := assertions);
+
+	AUTOMATION_COMPONENT_TEST_SCENARIO.RESET_INTERLOCK_RECHECKS:
+		testResetInterlockRechecks(assertions := assertions);
 ELSE
 	assertions.ThatBool(actual := FALSE, message := "Unknown automation component scenario").IsTrue();
 END_CASE]]></ST>
@@ -2679,6 +2696,603 @@ assertions.ThatInt(
 	actual := _DisableChildFaultBranch.ChildB.DisableCount,
 	message := "Child Disable exception stops traversal before later children"
 ).ToBe(expected := 0);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="testResetInterlockLeaf" Id="{eef735aa-a19c-4866-95ad-cb0501149aa4}" FolderPath="Service methods">
+      <Declaration><![CDATA[(*
+Checks leaf reset interlock denial, fail-closed evaluation failure, later recovery and a plain leaf without the role.
+
+Runs once on a fresh fixture. Borrowed objects remain live for the call.
+
+assertions — Valid assertion context borrowed from the active case.
+*)
+METHOD PRIVATE testResetInterlockLeaf
+VAR_INPUT
+	assertions : REFERENCE TO TOF_Testing.Assertions;
+END_VAR
+VAR
+	reasonBeforeReset : WSTRING(255);
+	savedLogger : TOF_Core.ILogger;
+	savedFilter : TOF_Core.ILogFilter;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_ResetInterlockLeaf.Initialize();
+_ResetInterlockLeaf.FailOnWorking := TRUE;
+_ResetInterlockLeaf.Execute();
+_ResetInterlockLeaf.FailOnWorking := FALSE;
+
+assertions.ThatBool(
+	actual := _ResetInterlockLeaf.OperationalState = TOF_Automation.OPERATIONAL_STATE.STOPPED
+		AND_THEN _ResetInterlockLeaf.HasError,
+	message := "The leaf must stop with an error before reset interlock checks"
+).IsTrue();
+reasonBeforeReset := _ResetInterlockLeaf.OperationalStateReason;
+
+_ResetInterlockLeaf.ResetInterlockBlockReason := "Safety door open";
+_ResetInterlockLeaf.ResetInterlockDenied := TRUE;
+_ResetInterlockLeaf.Reset();
+
+assertions.ThatDInt(
+	actual := TO_DINT(_ResetInterlockLeaf.OperationalState),
+	message := "A denied leaf Reset must leave STOPPED"
+).ToBe(expected := TO_DINT(TOF_Automation.OPERATIONAL_STATE.STOPPED));
+assertions.ThatBool(
+	actual := _ResetInterlockLeaf.HasError
+		AND_THEN _ResetInterlockLeaf.Error.Severity = TOF_Core.ERROR_SEVERITY.CRITICAL,
+	message := "A denied leaf Reset must preserve the stored error"
+).IsTrue();
+assertions.ThatWideString(
+	actual := _ResetInterlockLeaf.Error.TopMessage,
+	message := "A denied leaf Reset must not replace the stored diagnostic"
+).ToBe(expected := "Mock leaf failure on working");
+assertions.ThatWideString(
+	actual := _ResetInterlockLeaf.ResetBlockReason,
+	message := "A denied leaf Reset must record the interlock reason"
+).ToBe(expected := "Safety door open");
+assertions.ThatWideString(
+	actual := _ResetInterlockLeaf.OperationalStateReason,
+	message := "A denied leaf Reset must retain the previous state reason"
+).ToBe(expected := reasonBeforeReset);
+assertions.ThatInt(
+	actual := _ResetInterlockLeaf.ResetCount,
+	message := "A denied leaf Reset must not invoke OnReset"
+).ToBe(expected := 0);
+assertions.ThatBool(
+	actual := _ResetInterlockLeaf.ResetInterlockCheckCount > 0,
+	message := "The leaf interlock must be queried on denial"
+).IsTrue();
+
+_ResetInterlockLeaf.ResetInterlockBlockReason := "";
+_ResetInterlockLeaf.Reset();
+
+assertions.ThatWideString(
+	actual := _ResetInterlockLeaf.ResetBlockReason,
+	message := "An empty interlock reason must use the fallback text"
+).ToBe(expected := "Reset interlock denied");
+
+_ResetInterlockLeaf.ResetInterlockDenied := FALSE;
+_ResetInterlockLeaf.ThrowOnResetInterlock := TRUE;
+savedLogger := TOF_Core.LogManager.CurrentTaskLogger;
+savedFilter := TOF_Core.LogManager.Filter;
+TOF_Core.LogManager.CurrentTaskLogger := _InterlockLogProbe;
+TOF_Core.LogManager.Filter := 0;
+_ResetInterlockLeaf.Reset();
+TOF_Core.LogManager.Filter := savedFilter;
+TOF_Core.LogManager.CurrentTaskLogger := savedLogger;
+
+assertions.ThatBool(
+	actual := _ResetInterlockLeaf.OperationalState = TOF_Automation.OPERATIONAL_STATE.STOPPED
+		AND_THEN _ResetInterlockLeaf.HasError
+		AND_THEN _ResetInterlockLeaf.Error.Severity = TOF_Core.ERROR_SEVERITY.CRITICAL,
+	message := "An interlock exception must fail closed and preserve the stored error"
+).IsTrue();
+assertions.ThatUInt(
+	actual := _InterlockLogProbe.ExceptionLogCount,
+	message := "An interlock exception must be logged once"
+).ToBe(expected := 1);
+assertions.ThatDInt(
+	actual := TO_DINT(_InterlockLogProbe.LastSeverity),
+	message := "An interlock exception must be logged at ERROR severity"
+).ToBe(expected := TO_DINT(TOF_Core.ERROR_SEVERITY.ERROR));
+assertions.ThatWideString(
+	actual := _ResetInterlockLeaf.ResetBlockReason,
+	message := "An interlock exception must record the failure reason"
+).ToBe(expected := "Reset interlock evaluation failed");
+assertions.ThatWideString(
+	actual := _ResetInterlockLeaf.OperationalStateReason,
+	message := "An interlock exception must retain the previous state reason"
+).ToBe(expected := reasonBeforeReset);
+assertions.ThatInt(
+	actual := _ResetInterlockLeaf.ResetCount,
+	message := "An interlock exception must not invoke OnReset"
+).ToBe(expected := 0);
+
+_ResetInterlockLeaf.ThrowOnResetInterlock := FALSE;
+_ResetInterlockLeaf.ResetInterlockBlockReason := "Blocked after leaf hook";
+_ResetInterlockLeaf.DenyAfterReset := TRUE;
+_ResetInterlockLeaf.Reset();
+
+assertions.ThatDInt(
+	actual := TO_DINT(_ResetInterlockLeaf.OperationalState),
+	message := "A leaf denial after OnReset must leave STOPPED"
+).ToBe(expected := TO_DINT(TOF_Automation.OPERATIONAL_STATE.STOPPED));
+assertions.ThatBool(
+	actual := _ResetInterlockLeaf.HasError
+		AND_THEN _ResetInterlockLeaf.Error.Severity = TOF_Core.ERROR_SEVERITY.CRITICAL,
+	message := "A leaf denial after OnReset must preserve the stored error"
+).IsTrue();
+assertions.ThatWideString(
+	actual := _ResetInterlockLeaf.ResetBlockReason,
+	message := "A leaf denial after OnReset must record the new block reason"
+).ToBe(expected := "Blocked after leaf hook");
+assertions.ThatWideString(
+	actual := _ResetInterlockLeaf.OperationalStateReason,
+	message := "A leaf denial after OnReset must retain the previous state reason"
+).ToBe(expected := reasonBeforeReset);
+assertions.ThatInt(
+	actual := _ResetInterlockLeaf.ResetCount,
+	message := "The denied post-hook Reset must still have invoked OnReset once"
+).ToBe(expected := 1);
+
+_ResetInterlockLeaf.DenyAfterReset := FALSE;
+_ResetInterlockLeaf.ResetInterlockDenied := FALSE;
+_ResetInterlockLeaf.Reset();
+
+assertions.ThatDInt(
+	actual := TO_DINT(_ResetInterlockLeaf.OperationalState),
+	message := "A permitted leaf interlock must allow Reset to WORKING"
+).ToBe(expected := TO_DINT(TOF_Automation.OPERATIONAL_STATE.WORKING));
+assertions.ThatBool(
+	actual := NOT _ResetInterlockLeaf.HasError,
+	message := "A permitted leaf Reset must clear the error"
+).IsTrue();
+assertions.ThatWideString(
+	actual := _ResetInterlockLeaf.ResetBlockReason,
+	message := "A permitted leaf Reset must clear the previous block reason"
+).ToBe(expected := "");
+assertions.ThatInt(
+	actual := _ResetInterlockLeaf.ResetCount,
+	message := "A permitted leaf Reset must invoke OnReset once"
+).ToBe(expected := 2);
+
+_PlainResetLeaf.Initialize();
+_PlainResetLeaf.Stop(reason := "Plain stop");
+_PlainResetLeaf.Reset();
+
+assertions.ThatDInt(
+	actual := TO_DINT(_PlainResetLeaf.OperationalState),
+	message := "A leaf without IResetInterlock must reset normally"
+).ToBe(expected := TO_DINT(TOF_Automation.OPERATIONAL_STATE.WORKING));]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="testResetInterlockBranch" Id="{800e9deb-caf8-4a1e-af0b-a3636d61fb3f}" FolderPath="Service methods">
+      <Declaration><![CDATA[(*
+Checks branch subtree denial before hooks, child evaluation failure, disabled child skipping and later recovery.
+
+Runs once on a fresh fixture. Borrowed objects remain live for the call.
+
+assertions — Valid assertion context borrowed from the active case.
+*)
+METHOD PRIVATE testResetInterlockBranch
+VAR_INPUT
+	assertions : REFERENCE TO TOF_Testing.Assertions;
+END_VAR
+VAR
+	disabledInterlockChecksBefore : UDINT;
+	branchReasonBeforeReset : WSTRING(255);
+	disabledChildReasonBeforeReset : WSTRING(255);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_ResetInterlockBranch.Initialize();
+_ResetInterlockBranch.ChildCriticalErrorHandlingPolicy :=
+	TOF_Automation.ChildCriticalErrorHandlingPolicies.SetErrorAndStop;
+_ResetInterlockBranch.ChildA.FailOnWorking := TRUE;
+_ResetInterlockBranch.Execute();
+_ResetInterlockBranch.ChildA.FailOnWorking := FALSE;
+
+assertions.ThatBool(
+	actual := _ResetInterlockBranch.OperationalState = TOF_Automation.OPERATIONAL_STATE.STOPPED
+		AND_THEN _ResetInterlockBranch.HasError
+		AND_THEN _ResetInterlockBranch.Error.Severity = TOF_Core.ERROR_SEVERITY.CRITICAL,
+	message := "The branch must stop with a critical error before reset interlock checks"
+).IsTrue();
+branchReasonBeforeReset := _ResetInterlockBranch.OperationalStateReason;
+
+_ResetInterlockBranch.ChildB.ResetInterlockBlockReason := "Guard active";
+_ResetInterlockBranch.ChildB.ResetInterlockDenied := TRUE;
+_ResetInterlockBranch.Reset();
+
+assertions.ThatDInt(
+	actual := TO_DINT(_ResetInterlockBranch.OperationalState),
+	message := "A denied branch Reset must leave STOPPED"
+).ToBe(expected := TO_DINT(TOF_Automation.OPERATIONAL_STATE.STOPPED));
+assertions.ThatBool(
+	actual := _ResetInterlockBranch.HasError
+		AND_THEN _ResetInterlockBranch.Error.Severity = TOF_Core.ERROR_SEVERITY.CRITICAL,
+	message := "An initial branch denial must preserve the stored error"
+).IsTrue();
+assertions.ThatWideString(
+	actual := _ResetInterlockBranch.Error.TopMessage,
+	message := "An initial branch denial must not replace the stored diagnostic"
+).ToBe(expected := "Mock leaf failure on working");
+assertions.ThatWideString(
+	actual := _ResetInterlockBranch.ResetBlockReason,
+	message := "A child denial must record the path-qualified reason"
+).ToBe(expected := "Guard active [Child[1](ChildB)]");
+assertions.ThatWideString(
+	actual := _ResetInterlockBranch.OperationalStateReason,
+	message := "A child denial must retain the previous branch state reason"
+).ToBe(expected := branchReasonBeforeReset);
+assertions.ThatInt(
+	actual := _ResetInterlockBranch.BeforeResetCount,
+	message := "An initial branch denial must not invoke OnBeforeChildrenReset"
+).ToBe(expected := 0);
+assertions.ThatInt(
+	actual := _ResetInterlockBranch.AfterResetCount,
+	message := "An initial branch denial must not invoke OnAfterChildrenReset"
+).ToBe(expected := 0);
+assertions.ThatInt(
+	actual := _ResetInterlockBranch.ChildA.ResetCount,
+	message := "An initial branch denial must not reset earlier children"
+).ToBe(expected := 0);
+assertions.ThatInt(
+	actual := _ResetInterlockBranch.ChildB.ResetCount,
+	message := "An initial branch denial must not reset the denied child"
+).ToBe(expected := 0);
+
+_ResetInterlockBranch.ChildB.ResetInterlockDenied := FALSE;
+_ResetInterlockBranch.ChildB.ThrowOnResetInterlock := TRUE;
+_ResetInterlockBranch.Reset();
+
+assertions.ThatBool(
+	actual := _ResetInterlockBranch.OperationalState = TOF_Automation.OPERATIONAL_STATE.STOPPED
+		AND_THEN _ResetInterlockBranch.HasError
+		AND_THEN _ResetInterlockBranch.Error.Severity = TOF_Core.ERROR_SEVERITY.CRITICAL,
+	message := "A child interlock exception must fail closed and preserve the branch error"
+).IsTrue();
+assertions.ThatWideString(
+	actual := _ResetInterlockBranch.ResetBlockReason,
+	message := "A child interlock exception must record the path-qualified failure reason"
+).ToBe(expected := "Reset interlock evaluation failed [Child[1](ChildB)]");
+assertions.ThatWideString(
+	actual := _ResetInterlockBranch.OperationalStateReason,
+	message := "A child interlock exception must retain the previous branch state reason"
+).ToBe(expected := branchReasonBeforeReset);
+assertions.ThatInt(
+	actual := _ResetInterlockBranch.BeforeResetCount,
+	message := "A child interlock exception must not invoke branch reset hooks"
+).ToBe(expected := 0);
+assertions.ThatInt(
+	actual := _ResetInterlockBranch.ChildA.ResetCount,
+	message := "A child interlock exception must not reset earlier children"
+).ToBe(expected := 0);
+
+_ResetInterlockBranch.ChildB.ThrowOnResetInterlock := FALSE;
+_ResetInterlockBranch.Reset();
+
+assertions.ThatDInt(
+	actual := TO_DINT(_ResetInterlockBranch.OperationalState),
+	message := "Permitted child interlocks must allow the branch Reset to WORKING"
+).ToBe(expected := TO_DINT(TOF_Automation.OPERATIONAL_STATE.WORKING));
+assertions.ThatBool(
+	actual := NOT _ResetInterlockBranch.HasError,
+	message := "A permitted branch Reset must clear the stored error"
+).IsTrue();
+assertions.ThatWideString(
+	actual := _ResetInterlockBranch.OperationalStateReason,
+	message := "A permitted branch Reset must record the reset reason"
+).ToBe(expected := "Reset");
+assertions.ThatWideString(
+	actual := _ResetInterlockBranch.ResetBlockReason,
+	message := "A permitted branch Reset must clear the previous block reason"
+).ToBe(expected := "");
+assertions.ThatInt(
+	actual := _ResetInterlockBranch.BeforeResetCount,
+	message := "A permitted branch Reset must invoke OnBeforeChildrenReset once"
+).ToBe(expected := 1);
+assertions.ThatInt(
+	actual := _ResetInterlockBranch.AfterResetCount,
+	message := "A permitted branch Reset must invoke OnAfterChildrenReset once"
+).ToBe(expected := 1);
+assertions.ThatInt(
+	actual := _ResetInterlockBranch.ChildA.ResetCount,
+	message := "A permitted branch Reset must reset ChildA once"
+).ToBe(expected := 1);
+assertions.ThatInt(
+	actual := _ResetInterlockBranch.ChildB.ResetCount,
+	message := "A permitted branch Reset must reset ChildB once"
+).ToBe(expected := 1);
+
+_ResetInterlockBranch.ChildB.ResetInterlockDenied := TRUE;
+_ResetInterlockBranch.ChildB.ResetInterlockBlockReason := "Disabled guard";
+_ResetInterlockBranch.ChildB.Disable();
+_ResetInterlockBranch.Stop(reason := "Stop with disabled child");
+disabledInterlockChecksBefore := _ResetInterlockBranch.ChildB.ResetInterlockCheckCount;
+disabledChildReasonBeforeReset := _ResetInterlockBranch.ChildB.OperationalStateReason;
+
+_ResetInterlockBranch.Reset();
+
+assertions.ThatDInt(
+	actual := TO_DINT(_ResetInterlockBranch.OperationalState),
+	message := "A disabled denied child must not block branch Reset"
+).ToBe(expected := TO_DINT(TOF_Automation.OPERATIONAL_STATE.WORKING));
+assertions.ThatDInt(
+	actual := TO_DINT(_ResetInterlockBranch.ChildB.OperationalState),
+	message := "A disabled child must remain STOPPED during branch Reset"
+).ToBe(expected := TO_DINT(TOF_Automation.OPERATIONAL_STATE.STOPPED));
+assertions.ThatInt(
+	actual := _ResetInterlockBranch.ChildB.ResetCount,
+	message := "A disabled child must not be reset by its branch"
+).ToBe(expected := 1);
+assertions.ThatBool(
+	actual := _ResetInterlockBranch.ChildB.ResetInterlockCheckCount = disabledInterlockChecksBefore,
+	message := "A disabled child interlock must not be queried by branch Reset"
+).IsTrue();
+
+_ResetInterlockBranch.ChildB.Enable(includeChildren := TRUE);
+_ResetInterlockBranch.ChildB.Reset();
+
+assertions.ThatDInt(
+	actual := TO_DINT(_ResetInterlockBranch.ChildB.OperationalState),
+	message := "A direct Reset on the denied child must remain STOPPED"
+).ToBe(expected := TO_DINT(TOF_Automation.OPERATIONAL_STATE.STOPPED));
+assertions.ThatWideString(
+	actual := _ResetInterlockBranch.ChildB.ResetBlockReason,
+	message := "A direct denied child Reset must record its interlock reason"
+).ToBe(expected := "Disabled guard");
+assertions.ThatWideString(
+	actual := _ResetInterlockBranch.ChildB.OperationalStateReason,
+	message := "A direct denied child Reset must retain its previous state reason"
+).ToBe(expected := disabledChildReasonBeforeReset);
+assertions.ThatInt(
+	actual := _ResetInterlockBranch.ChildB.ResetCount,
+	message := "A direct denied child Reset must not invoke OnReset"
+).ToBe(expected := 1);
+
+_ResetInterlockBranch.ResetInterlockDenied := TRUE;
+_ResetInterlockBranch.ResetInterlockBlockReason := "Parent guard active";
+_ResetInterlockBranch.Stop(reason := "Parent guard stop");
+_ResetInterlockBranch.ChildB.ResetInterlockDenied := FALSE;
+_ResetInterlockBranch.ChildB.Reset();
+
+assertions.ThatDInt(
+	actual := TO_DINT(_ResetInterlockBranch.OperationalState),
+	message := "A direct child Reset must not consult the parent guard"
+).ToBe(expected := TO_DINT(TOF_Automation.OPERATIONAL_STATE.STOPPED));
+assertions.ThatDInt(
+	actual := TO_DINT(_ResetInterlockBranch.ChildB.OperationalState),
+	message := "A direct child Reset must succeed when only the parent guard denies"
+).ToBe(expected := TO_DINT(TOF_Automation.OPERATIONAL_STATE.WORKING));
+assertions.ThatInt(
+	actual := _ResetInterlockBranch.ChildB.ResetCount,
+	message := "The permitted direct child Reset must invoke OnReset"
+).ToBe(expected := 2);
+assertions.ThatWideString(
+	actual := _ResetInterlockBranch.ResetBlockReason,
+	message := "A direct child Reset must not update the parent block reason"
+).ToBe(expected := "");
+
+_ResetInterlockBranch.ResetInterlockDenied := FALSE;
+_ResetInterlockBranch.ChildB.ResetInterlockDenied := TRUE;
+_ResetInterlockBranch.ChildB.ResetInterlockBlockReason := "Working child guard";
+disabledInterlockChecksBefore := _ResetInterlockBranch.ChildB.ResetInterlockCheckCount;
+_ResetInterlockBranch.Reset();
+
+assertions.ThatDInt(
+	actual := TO_DINT(_ResetInterlockBranch.OperationalState),
+	message := "A WORKING descendant denial must not block branch Reset"
+).ToBe(expected := TO_DINT(TOF_Automation.OPERATIONAL_STATE.WORKING));
+assertions.ThatDInt(
+	actual := TO_DINT(_ResetInterlockBranch.ChildB.OperationalState),
+	message := "A WORKING descendant must remain WORKING after branch Reset"
+).ToBe(expected := TO_DINT(TOF_Automation.OPERATIONAL_STATE.WORKING));
+assertions.ThatBool(
+	actual := _ResetInterlockBranch.ChildB.ResetInterlockCheckCount = disabledInterlockChecksBefore,
+	message := "A WORKING descendant interlock must not be queried by branch Reset"
+).IsTrue();
+
+_ResetInterlockBranch.ChildB.ResetInterlockDenied := FALSE;
+_ResetInterlockBranch.ChildB.DenyAfterReset := TRUE;
+_ResetInterlockBranch.ChildB.ResetInterlockBlockReason := "Leaf hook denial";
+_ResetInterlockBranch.Stop(reason := "Leaf post-hook branch stop");
+_ResetInterlockBranch.Reset();
+
+assertions.ThatDInt(
+	actual := TO_DINT(_ResetInterlockBranch.OperationalState),
+	message := "A child denial after OnReset must keep the branch STOPPED"
+).ToBe(expected := TO_DINT(TOF_Automation.OPERATIONAL_STATE.STOPPED));
+assertions.ThatWideString(
+	actual := _ResetInterlockBranch.ResetBlockReason,
+	message := "A child denial after OnReset must report the full branch path"
+).ToBe(expected := "Leaf hook denial [Child[1](ChildB)]");
+assertions.ThatDInt(
+	actual := TO_DINT(_ResetInterlockBranch.ChildB.OperationalState),
+	message := "The child must remain STOPPED after its post-hook denial"
+).ToBe(expected := TO_DINT(TOF_Automation.OPERATIONAL_STATE.STOPPED));]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="testResetInterlockRechecks" Id="{3e34d36b-eb49-4973-91fd-14058753307a}" FolderPath="Service methods">
+      <Declaration><![CDATA[(*
+Checks interlock rechecks after OnBeforeChildrenReset, between children and after OnAfterChildrenReset.
+
+Each branch uses a fresh fixture component and an explicit hook trigger.
+assertions — Valid assertion context borrowed from the active case.
+*)
+METHOD PRIVATE testResetInterlockRechecks
+VAR_INPUT
+	assertions : REFERENCE TO TOF_Testing.Assertions;
+END_VAR
+VAR
+	beforeBranchReasonBeforeReset : WSTRING(255);
+	beforeBranchErrorMessage : TOF_Core.ERROR_MESSAGE;
+	childBranchReasonBeforeReset : WSTRING(255);
+	afterBranchReasonBeforeReset : WSTRING(255);
+	longResetReason : WSTRING(255);
+	i : INT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_ResetRecheckBeforeBranch.Initialize();
+_ResetRecheckBeforeBranch.ChildCriticalErrorHandlingPolicy :=
+	TOF_Automation.ChildCriticalErrorHandlingPolicies.SetErrorAndStop;
+_ResetRecheckBeforeBranch.ChildA.FailOnWorking := TRUE;
+_ResetRecheckBeforeBranch.Execute();
+_ResetRecheckBeforeBranch.ChildA.FailOnWorking := FALSE;
+beforeBranchReasonBeforeReset := _ResetRecheckBeforeBranch.OperationalStateReason;
+beforeBranchErrorMessage := _ResetRecheckBeforeBranch.Error.TopMessage;
+// ChildB passes the initial preflight and denies on the recheck after OnBeforeChildrenReset.
+_ResetRecheckBeforeBranch.ChildB.ResetInterlockBlockReason := "Blocked after before hook";
+_ResetRecheckBeforeBranch.DenyChildBOnBeforeReset := TRUE;
+_ResetRecheckBeforeBranch.Reset();
+
+assertions.ThatDInt(
+	actual := TO_DINT(_ResetRecheckBeforeBranch.OperationalState),
+	message := "A denial introduced by OnBeforeChildrenReset must leave the branch STOPPED"
+).ToBe(expected := TO_DINT(TOF_Automation.OPERATIONAL_STATE.STOPPED));
+assertions.ThatBool(
+	actual := _ResetRecheckBeforeBranch.HasError
+		AND_THEN _ResetRecheckBeforeBranch.Error.Severity = TOF_Core.ERROR_SEVERITY.CRITICAL
+		AND_THEN _ResetRecheckBeforeBranch.Error.TopMessage = beforeBranchErrorMessage,
+	message := "A denial after OnBeforeChildrenReset must preserve the stored error"
+).IsTrue();
+assertions.ThatWideString(
+	actual := _ResetRecheckBeforeBranch.ResetBlockReason,
+	message := "A denial after OnBeforeChildrenReset must record the path-qualified reason"
+).ToBe(expected := "Blocked after before hook [Child[1](ChildB)]");
+assertions.ThatWideString(
+	actual := _ResetRecheckBeforeBranch.OperationalStateReason,
+	message := "A denial after OnBeforeChildrenReset must retain the previous branch state reason"
+).ToBe(expected := beforeBranchReasonBeforeReset);
+assertions.ThatInt(
+	actual := _ResetRecheckBeforeBranch.BeforeResetCount,
+	message := "The before-children hook must run once before the recheck"
+).ToBe(expected := 1);
+assertions.ThatInt(
+	actual := _ResetRecheckBeforeBranch.AfterResetCount,
+	message := "The after-children hook must not run after the before-hook denial"
+).ToBe(expected := 0);
+assertions.ThatInt(
+	actual := _ResetRecheckBeforeBranch.ChildA.ResetCount,
+	message := "The before-hook denial must prevent resetting any child"
+).ToBe(expected := 0);
+assertions.ThatInt(
+	actual := _ResetRecheckBeforeBranch.ChildB.ResetCount,
+	message := "The before-hook denial must prevent resetting the denied child"
+).ToBe(expected := 0);
+
+_ResetRecheckChildBranch.Initialize();
+_ResetRecheckChildBranch.Stop(reason := "Child recheck stop");
+childBranchReasonBeforeReset := _ResetRecheckChildBranch.OperationalStateReason;
+// ChildB passes both subtree checks and denies only immediately before its own Reset.
+_ResetRecheckChildBranch.ChildB.ResetInterlockBlockReason := "Blocked after earlier child reset";
+_ResetRecheckChildBranch.DenyChildBAfterChildAReset := TRUE;
+_ResetRecheckChildBranch.Reset();
+
+assertions.ThatDInt(
+	actual := TO_DINT(_ResetRecheckChildBranch.OperationalState),
+	message := "A denial before a later child must leave the branch STOPPED"
+).ToBe(expected := TO_DINT(TOF_Automation.OPERATIONAL_STATE.STOPPED));
+assertions.ThatBool(
+	actual := NOT _ResetRecheckChildBranch.HasError,
+	message := "A later-child denial must not create a critical error"
+).IsTrue();
+assertions.ThatWideString(
+	actual := _ResetRecheckChildBranch.ResetBlockReason,
+	message := "A later-child denial must record the path-qualified reason"
+).ToBe(expected := "Blocked after earlier child reset [Child[1](ChildB)]");
+assertions.ThatWideString(
+	actual := _ResetRecheckChildBranch.OperationalStateReason,
+	message := "A later-child denial must retain the previous branch state reason"
+).ToBe(expected := childBranchReasonBeforeReset);
+assertions.ThatDInt(
+	actual := TO_DINT(_ResetRecheckChildBranch.ChildA.OperationalState),
+	message := "A later-child denial must not roll back an earlier reset child"
+).ToBe(expected := TO_DINT(TOF_Automation.OPERATIONAL_STATE.WORKING));
+assertions.ThatInt(
+	actual := _ResetRecheckChildBranch.ChildA.ResetCount,
+	message := "An earlier child must reset before the later-child denial is detected"
+).ToBe(expected := 1);
+assertions.ThatInt(
+	actual := _ResetRecheckChildBranch.ChildB.ResetCount,
+	message := "The denied later child must not reset"
+).ToBe(expected := 0);
+assertions.ThatInt(
+	actual := _ResetRecheckChildBranch.AfterResetCount,
+	message := "The after-children hook must not run after a later-child denial"
+).ToBe(expected := 0);
+
+_ResetRecheckAfterBranch.Initialize();
+_ResetRecheckAfterBranch.Stop(reason := "After recheck stop");
+afterBranchReasonBeforeReset := _ResetRecheckAfterBranch.OperationalStateReason;
+// The branch passes both subtree checks and denies on the final check after OnAfterChildrenReset.
+_ResetRecheckAfterBranch.ResetInterlockBlockReason := "Blocked after after hook";
+_ResetRecheckAfterBranch.DenyOnAfterChildrenReset := TRUE;
+_ResetRecheckAfterBranch.Reset();
+
+assertions.ThatDInt(
+	actual := TO_DINT(_ResetRecheckAfterBranch.OperationalState),
+	message := "A denial after OnAfterChildrenReset must prevent entering WORKING"
+).ToBe(expected := TO_DINT(TOF_Automation.OPERATIONAL_STATE.STOPPED));
+assertions.ThatBool(
+	actual := NOT _ResetRecheckAfterBranch.HasError,
+	message := "A final interlock denial must not create a critical error"
+).IsTrue();
+assertions.ThatWideString(
+	actual := _ResetRecheckAfterBranch.ResetBlockReason,
+	message := "A final interlock denial must record the branch interlock reason"
+).ToBe(expected := "Blocked after after hook");
+assertions.ThatWideString(
+	actual := _ResetRecheckAfterBranch.OperationalStateReason,
+	message := "A final interlock denial must retain the previous branch state reason"
+).ToBe(expected := afterBranchReasonBeforeReset);
+assertions.ThatInt(
+	actual := _ResetRecheckAfterBranch.BeforeResetCount,
+	message := "The before-children hook must run before the final denial"
+).ToBe(expected := 1);
+assertions.ThatInt(
+	actual := _ResetRecheckAfterBranch.AfterResetCount,
+	message := "The after-children hook must run before the final recheck"
+).ToBe(expected := 1);
+assertions.ThatInt(
+	actual := _ResetRecheckAfterBranch.ChildA.ResetCount,
+	message := "ChildA must reset before the final branch denial"
+).ToBe(expected := 1);
+assertions.ThatInt(
+	actual := _ResetRecheckAfterBranch.ChildB.ResetCount,
+	message := "ChildB must reset before the final branch denial"
+).ToBe(expected := 1);
+
+_ResetNestedBranch.Initialize();
+_ResetNestedBranch.Stop(reason := "Nested stop");
+_ResetNestedBranch.ChildBranch.ChildB.ResetInterlockBlockReason := "Nested guard";
+_ResetNestedBranch.ChildBranch.ChildB.ResetInterlockDenied := TRUE;
+_ResetNestedBranch.Reset();
+
+assertions.ThatDInt(
+	actual := TO_DINT(_ResetNestedBranch.OperationalState),
+	message := "A nested descendant denial must leave the root STOPPED"
+).ToBe(expected := TO_DINT(TOF_Automation.OPERATIONAL_STATE.STOPPED));
+assertions.ThatWideString(
+	actual := _ResetNestedBranch.ResetBlockReason,
+	message := "A nested denial must report the outer-to-inner path"
+).ToBe(expected := "Nested guard [Child[0](NestedChild): Child[1](ChildB)]");
+assertions.ThatInt(
+	actual := _ResetNestedBranch.ChildBranch.BeforeResetCount,
+	message := "A nested initial denial must not invoke branch reset hooks"
+).ToBe(expected := 0);
+
+FOR i := 0 TO 239 DO
+	longResetReason[i] := WORD#16#61;
+END_FOR
+
+longResetReason[240] := TO_WORD(TOF_Core.UnsignedInt16.MIN_VALUE);
+
+_ResetNestedBranch.ChildBranch.ChildB.ResetInterlockBlockReason := longResetReason;
+_ResetNestedBranch.Reset();
+
+assertions.ThatWideString(
+	actual := _ResetNestedBranch.ResetBlockReason,
+	message := "A long denial reason must be preserved before the truncated path"
+).ToStartWith(prefix := longResetReason);]]></ST>
       </Implementation>
     </Method>
   </POU>

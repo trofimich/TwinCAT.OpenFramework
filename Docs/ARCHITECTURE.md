@@ -36,7 +36,11 @@ boundaries between subsystems; detailed contracts live beside the declarations i
     technology I/O and work phases require `Enabled = TRUE`.
   - A state transition during the outputs phase stops further traversal of the branch outputs; during the input
     phase with `Enabled = TRUE` traversal continues.
-  - `Reset` (works only in `Enabled` and `STOPPED`) and `OnRecover` do not consult `ExceptionHandlingPolicy` for
+  - `Reset` (works only in `Enabled` and `STOPPED`) evaluates mandatory `IResetInterlock` guards on the component
+    and its enabled `STOPPED` descendants before invoking hooks, rechecks after reset hooks and child Reset
+    results, clears `Error` only on success, preserves `OperationalStateReason` and records denials in `ResetBlockReason`
+    without creating a `CRITICAL` error; guard exceptions are logged at `ERROR` and fail closed, terminal OOM
+    propagates. `Reset` and `OnRecover` do not consult `ExceptionHandlingPolicy` for
     their own hooks — their failure always records a `CRITICAL` error and moves/keeps the component in `STOPPED`.
     For child errors in `Branch.Reset`/`doWork`, `IChildCriticalErrorHandlingPolicy` applies
     (`Ignore`/`SetErrorAndContinue` continue traversing the remaining children); `Branch.doWork` does not call

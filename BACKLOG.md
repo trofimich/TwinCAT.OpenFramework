@@ -99,3 +99,8 @@ New entries: location, scenario/evidence, impact, recommendation, priority, conf
   The current locations are `Sources/TwinCAT.OpenFramework.Workflow/IWorkflowLifecycle.TcIO` and
   `Sources/TwinCAT.OpenFramework.Samples/DynamicWorkflow/Classes/MoveFromToActivity/MoveFromToActivity.TcPOU`.
   Update both paths and re-check the remaining guide links after the move.
+
+## Reset interlock follow-ups · 2026-12-22
+
+
+- **P3 — repeated reset interlock evaluation cost.** Location: `AutomationComponent.TcPOU` `checkResetInterlocksSubtree` and `BranchAutomationComponent.TcPOU` `Reset` rechecks. Scenario: a chain of `n` enabled STOPPED components with interlocks still has repeated whole-subtree checks after branch hooks, and each child rechecks its own subtree. Path construction and the duplicate per-child precheck are now removed, so deep-tree cost is lower but no target WCET measurement exists. Recommendation: measure on Build 4026 and accept or document the remaining cost. Priority: low. Confidence: high (static count); status: optional measurement.

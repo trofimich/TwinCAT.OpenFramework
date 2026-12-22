@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="LeafAutomationComponent" Id="{7c21300f-1ad4-4217-9d49-d0f060249ecb}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -419,28 +419,36 @@ PROPERTY FINAL Parent : IParentAutomationComponent]]></Declaration>
       <Declaration><![CDATA[(*!
 <summary>Resets the leaf component from an error state and transitions back to WORKING.</summary>
 <description>
-Served only while Enabled and STOPPED. Clears the execution error before invoking OnReset. If OnReset raises
-a non-terminal exception, the leaf remains STOPPED with a copied CRITICAL error without consulting
-ExceptionHandlingPolicy. Terminal OOM propagates to the task boundary. Completed hook effects are not
-rolled back.
+Served only while Enabled and STOPPED. Mandatory reset interlocks are evaluated on the leaf before invoking
+OnReset and rechecked after OnReset before entering WORKING. A denial returns without clearing Error or invoking
+OnReset, records the reason in ResetBlockReason, and leaves OperationalStateReason unchanged without a CRITICAL
+error. The previous error is cleared only when all checks and OnReset succeed before the WORKING transition. If
+OnReset raises a non-terminal exception, the old error is replaced by a copied CRITICAL error without consulting
+ExceptionHandlingPolicy. Terminal OOM propagates to the task boundary. Completed hook effects are not rolled back.
 </description>
 *)
 METHOD FINAL Reset
 VAR
 	exceptionCode : __SYSTEM.ExceptionCode;
 	exception : TOF_Core.IException;	
+	resetBlockReason : WSTRING(255);
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF NOT Enabled OR_ELSE _OperationalState <> OPERATIONAL_STATE.STOPPED THEN
 	RETURN;
 END_IF
 
-_Error.Clear();
+_ResetBlockReason := "";
+
+// Check interlocks before invoking OnReset; denial has no side effects beyond ResetBlockReason.
+IF NOT CheckResetInterlocks(blockReason := resetBlockReason) THEN
+	_ResetBlockReason := resetBlockReason;
+
+	RETURN;
+END_IF
 
 __TRY
 	OnReset();
-	
-	SetOperationalState(state := OPERATIONAL_STATE.WORKING, reason := "Reset");
 __CATCH(exceptionCode)		
 	// Terminal OOM bypasses component handling and propagates to the task boundary.
 	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
@@ -452,13 +460,27 @@ __CATCH(exceptionCode)
 		catchPointPosition := __POSITION()
 	);
 
+	_Error.Clear();
+
 	// A failed reset always keeps the leaf STOPPED with a critical error; the exception policy is not consulted.
 	ProcessException(
 		exception := exception,
 		exceptionReaction := TOF_Core.EXCEPTION_REACTION.SET_ERROR_AND_STOP,
 		exceptionSourceHint := "OnReset error"
 	);
-__ENDTRY]]></ST>
+
+	RETURN;
+__ENDTRY
+
+// OnReset may change interlock conditions; recheck before leaving STOPPED.
+IF NOT CheckResetInterlocks(blockReason := resetBlockReason) THEN
+	_ResetBlockReason := resetBlockReason;
+
+	RETURN;
+END_IF
+
+_Error.Clear();
+SetOperationalState(state := OPERATIONAL_STATE.WORKING, reason := "Reset");]]></ST>
       </Implementation>
     </Method>
     <Method Name="Stop" Id="{73828ae5-99ee-4c51-a656-702f6c6b2044}">

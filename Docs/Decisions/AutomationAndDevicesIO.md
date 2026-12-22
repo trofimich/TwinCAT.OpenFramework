@@ -17,3 +17,28 @@ The owner approved in chat the HMI range from −30 % to +30 %, which the comman
 ## 2026-12-01. Intersection phase name in HMI status
 
 The owner approved extending LightsStateName to full INTERSECTION_LIGHTS_STATE names. The owner chose STRING(32) with a margin of 9 characters for future names. Short labels would require a separate enum-to-text mapping. ADS clients with a fixed binary structure layout need to update the offset description.
+
+## 2026-12-22. Reset interlock contract
+
+**Status.** The owner approved the behavior in chat; implemented in source code.
+
+- `IResetInterlock` is an optional component role; `Reset` evaluates it on the enabled `STOPPED` component and its
+  enabled `STOPPED` descendants before clearing `Error` or invoking reset hooks. Parent and ancestor guards are
+  not evaluated by a direct descendant `Reset`: alarms and guards belong on the nodes whose conditions they
+  represent, and walking ancestors was rejected to avoid unintended blocking and duplicate evaluation.
+  Evaluations are synchronous, side-effect-free and fail closed: ordinary guard exceptions become denials and
+  are logged at `ERROR`, while terminal allocation failure propagates to the task boundary.
+- A denial preserves `Error` and `OperationalStateReason`, does not invoke reset hooks, and records the reason in
+  `ResetBlockReason`; an enabled `STOPPED` Reset attempt clears it before evaluation, and a failed reset hook leaves
+  it empty. A blank guard reason is replaced with `"Reset interlock denied"`. The reason comes before an optional
+  bracketed path suffix so path growth cannot truncate the guard reason; the path is built only on denial.
+  `Leaf.Reset` rechecks after `OnReset`; `Branch.Reset` rechecks after `OnBeforeChildrenReset`, lets each enabled
+  `STOPPED` child reset itself, rechecks after `OnAfterChildrenReset`, and inspects the child's state and
+  `ResetBlockReason` instead of prechecking it twice; later denials do not roll back completed effects. The
+  previous `Error` is cleared only when all checks and hooks succeed before entering `WORKING`; a reset hook
+  failure replaces it with a copied `CRITICAL` error.
+- `HMI_AUTOMATION_COMPONENT_STATUSES` publishes `ResetBlockReason` after `OperationalStateReason`; ADS clients with
+  a fixed binary layout must update their offset description.
+- Alternatives considered: replacing `OperationalStateReason` with the denial reason (rejected to keep the stop
+  reason readable), keeping the path prefix before the reason (rejected because deep paths truncated the cause),
+  and leaving guard exceptions silently folded into the fixed text (rejected for diagnostics).

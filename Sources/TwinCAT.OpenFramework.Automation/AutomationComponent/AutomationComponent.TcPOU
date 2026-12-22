@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="AutomationComponent" Id="{b4897826-50fc-4a14-bfab-9ca314d8ba3a}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -39,6 +39,8 @@ VAR
 	_OperationalStateRevision : UDINT;	
 	{attribute 'hide'} 
 	_OperationalStateReason : WSTRING(255);	
+	{attribute 'hide'}
+	_ResetBlockReason : WSTRING(255);
 
 	_InitializationTimer : Tc2_Standard.TON;
 	
@@ -121,6 +123,159 @@ VAR
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[OnEventReceived(event := event, stopPropagation => stopPropagation);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="CheckResetInterlocks" Id="{d3b615e8-ada0-47cb-93e1-48b7a9c87c7b}" FolderPath="Service methods">
+      <Declaration><![CDATA[(*!
+<summary>Checks the component and its enabled STOPPED descendants for a reset interlock denial.</summary>
+<description>
+Checks only an enabled STOPPED component. A component implementing IResetInterlock is asked through
+CheckResetPermission. A denial returns FALSE with blockReason containing the guard reason (or
+"Reset interlock denied" when the guard supplies no non-blank reason) followed by one bracketed path
+" [Child[index](Name): ...]" from the checked component to the denying one when the denial comes from a
+descendant; the path is truncated before the reason. The path is built only on denial. Ordinary interlock
+exceptions are treated as denials with a failure reason; terminal allocation failure propagates to the task
+boundary. Components without IResetInterlock and ineligible components permit Reset. Traversal borrows child
+interfaces and does not transfer ownership. The check is synchronous on the owner task and caches no result.
+</description>
+<param name="blockReason">Receives the denial reason when FALSE; meaningful only when FALSE.</param>
+*)
+METHOD PROTECTED FINAL CheckResetInterlocks : BOOL
+VAR_IN_OUT
+	blockReason : WSTRING(255);
+END_VAR
+VAR
+	path : WSTRING(255);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[CheckResetInterlocks := TRUE;
+
+IF NOT THIS^.Enabled
+	OR_ELSE THIS^.OperationalState <> OPERATIONAL_STATE.STOPPED
+THEN
+	RETURN;
+END_IF
+
+blockReason := "";
+path := "";
+
+IF NOT checkResetInterlocksSubtree(
+	component := THIS^,
+	blockReason := blockReason,
+	path := path
+) THEN
+	IF path <> "" AND_THEN TOF_Core.WideStrings.GetLength(value := blockReason) < 254 THEN
+		blockReason := TOF_Core.WideStrings.ConcatFit255(blockReason, " [", path, "]");
+	END_IF
+
+	CheckResetInterlocks := FALSE;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="checkResetInterlocksSubtree" Id="{34287F1C-9A8A-48A5-89C4-C8886902F77E}" FolderPath="Service methods">
+      <Declaration><![CDATA[(*
+Checks one eligible component and its enabled STOPPED descendants for a reset interlock denial.
+Builds the outer-to-inner path only while unwinding a denial.
+*)
+METHOD PRIVATE FINAL checkResetInterlocksSubtree : BOOL
+VAR_INPUT
+	component : IAutomationComponent;
+END_VAR
+VAR_IN_OUT
+	blockReason : WSTRING(255);
+	path : WSTRING(255);
+END_VAR
+VAR
+	i : INT;
+
+	child : IChildAutomationComponent;
+	parent : IParentAutomationComponent;
+
+	resetInterlock : IResetInterlock;
+
+	exceptionCode : __SYSTEM.ExceptionCode;
+	exception : TOF_Core.IException;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[checkResetInterlocksSubtree := TRUE;
+
+IF __QUERYINTERFACE(component, resetInterlock) THEN
+	__TRY
+		blockReason := "";
+
+		IF NOT resetInterlock.CheckResetPermission(blockReason := blockReason) THEN
+			IF TOF_Core.WideStrings.IsNullOrWhiteSpace(stringToCheck := blockReason) THEN
+				blockReason := "Reset interlock denied";
+			END_IF
+
+			checkResetInterlocksSubtree := FALSE;
+
+			RETURN;
+		END_IF
+	__CATCH(exceptionCode)
+		// Terminal OOM bypasses component handling and propagates to the task boundary.
+		TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
+		exception := TOF_Core.ExceptionManager.GetLastException(
+			exceptionCode := exceptionCode,
+			catchPointNamespaceName := NamespaceName,
+			catchPointPOUName := __POUNAME(),
+			catchPointPosition := __POSITION()
+		);
+
+		TOF_Core.LogManager.TryLogException(
+			exception := exception,
+			severity := TOF_Core.ERROR_SEVERITY.ERROR,
+			topic1 := "AutomationComponent",
+			topic2 := "AutomationComponent.CheckResetInterlocks"
+		);
+
+		blockReason := "Reset interlock evaluation failed";
+		checkResetInterlocksSubtree := FALSE;
+
+		RETURN;
+	__ENDTRY
+END_IF
+
+IF __QUERYINTERFACE(component, parent) THEN
+	FOR i := 0 TO parent.ChildCount - 1 DO
+		child := parent.TryGetChildByIndex(index := i);
+
+		IF child <> 0
+			AND_THEN child.Enabled
+			AND_THEN child.OperationalState = OPERATIONAL_STATE.STOPPED
+		THEN
+			IF NOT THIS^.checkResetInterlocksSubtree(
+				component := child,
+				blockReason := blockReason,
+				path := path
+			) THEN
+				IF path = "" THEN
+					path := TOF_Core.WideStrings.Concat255(
+						"Child[",
+						TO_WSTRING(i),
+						"](",
+						child.Name,
+						")"
+					);
+				ELSE
+					path := TOF_Core.WideStrings.Concat255(
+						"Child[",
+						TO_WSTRING(i),
+						"](",
+						child.Name,
+						"): ",
+						path
+					);
+				END_IF
+
+				checkResetInterlocksSubtree := FALSE;
+
+				RETURN;
+			END_IF
+		END_IF
+	END_FOR
+END_IF]]></ST>
       </Implementation>
     </Method>
     <Method Name="Disable" Id="{0d1971e1-5f59-4975-85f2-7a8ffd650e1f}">
@@ -444,6 +599,25 @@ PROPERTY FINAL OperationalStateReason : REFERENCE TO WSTRING(255)]]></Declaratio
         </Implementation>
       </Get>
     </Property>
+    <Property Name="ResetBlockReason" Id="{B756A02B-E9A4-47E1-8CF4-901F4605A516}">
+      <Declaration><![CDATA[(*!
+<summary>Borrows the reason reported by the last denied Reset interlock check.</summary>
+<description>
+Empty before an enabled STOPPED Reset attempt; the attempt clears the value before interlock evaluation. A
+denial stores the guard reason with an optional bracketed path suffix here without replacing
+OperationalStateReason or Error. A failed reset hook leaves the value empty. Read it on the owner task while
+the component is live.
+</description>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL ResetBlockReason : REFERENCE TO WSTRING(255)]]></Declaration>
+      <Get Name="Get" Id="{3796BAB5-D91A-4CD9-A451-46372F00DAC4}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[ResetBlockReason REF= _ResetBlockReason;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
     <Method Name="ProcessChildError" Id="{078f9fd6-7339-4d22-92c2-4a63371d65ff}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*!
 <summary>Applies a child critical-error reaction to this component.</summary>
@@ -569,9 +743,14 @@ END_IF]]></ST>
       <Declaration><![CDATA[(*!
 <summary>Attempts to recover an enabled stopped component to WORKING.</summary>
 <description>
-Served only while Enabled and STOPPED. Clears the previous error before reset hooks. A failure in the
-component's own reset hook always leaves the component STOPPED with a copied CRITICAL error without
-consulting ExceptionHandlingPolicy. The current OperationalStateReason is retained.
+Served only while Enabled and STOPPED. Mandatory reset interlocks are evaluated on the component and its
+enabled STOPPED descendants before invoking reset hooks; parent and ancestor guards are not evaluated. A leaf
+rechecks after OnReset and a branch rechecks after its reset hooks before entering WORKING. The previous error is
+cleared only when all checks and hooks succeed before the WORKING transition. A denial returns without clearing
+Error or invoking hooks, records the reason in ResetBlockReason, and leaves OperationalStateReason unchanged
+without a CRITICAL error. A failure in the component's own reset hook always leaves the component STOPPED with a
+copied CRITICAL error replacing the previous error without consulting ExceptionHandlingPolicy. The current
+OperationalStateReason is retained.
 </description>
 *)
 METHOD ABSTRACT Reset]]></Declaration>
