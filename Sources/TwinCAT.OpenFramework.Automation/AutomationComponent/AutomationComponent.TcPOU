@@ -25,7 +25,7 @@ Enabled, so a runtime stop reaction also stops a disabled working component and 
 </description>
 *)
 
-FUNCTION_BLOCK ABSTRACT AutomationComponent EXTENDS TOF_Core.Object IMPLEMENTS IAutomationComponent
+FUNCTION_BLOCK ABSTRACT AutomationComponent EXTENDS TOF_Core.Object IMPLEMENTS IAutomationComponent, IResetInterlocksChecker
 VAR
 	{attribute 'hide'} 
 	_Name : WSTRING;
@@ -40,7 +40,7 @@ VAR
 	{attribute 'hide'} 
 	_OperationalStateReason : WSTRING(255);	
 	{attribute 'hide'}
-	_ResetBlockReason : WSTRING(255);
+	_ResetBlockReason : TOF_Core.ERROR_MESSAGE;
 
 	_InitializationTimer : Tc2_Standard.TON;
 	
@@ -127,28 +127,30 @@ END_VAR]]></Declaration>
     </Method>
     <Method Name="CheckResetInterlocks" Id="{d3b615e8-ada0-47cb-93e1-48b7a9c87c7b}" FolderPath="Service methods">
       <Declaration><![CDATA[(*!
-<summary>Checks the component and its enabled STOPPED descendants for a reset interlock denial.</summary>
+<summary>Checks this component's local IResetInterlock when it is enabled and STOPPED.</summary>
 <description>
-Checks only an enabled STOPPED component. A component implementing IResetInterlock is asked through
-CheckResetPermission. A denial returns FALSE with blockReason containing the guard reason (or
-"Reset interlock denied" when the guard supplies no non-blank reason) followed by one bracketed path
-" [Child[index](Name): ...]" from the checked component to the denying one when the denial comes from a
-descendant; the path is truncated before the reason. The path is built only on denial. Ordinary interlock
-exceptions are treated as denials with a failure reason; terminal allocation failure propagates to the task
-boundary. Components without IResetInterlock and ineligible components permit Reset. Traversal borrows child
-interfaces and does not transfer ownership. The check is synchronous on the owner task and caches no result.
+Returns TRUE when ineligible, no interlock is implemented or the guard permits. On denial, blockReason
+contains the guard reason or fallback text. Evaluation exceptions are logged and fail closed except terminal
+allocation failure, which propagates to the task boundary. Clears blockPath because this implementation checks
+only the component itself; branches override it to check enabled STOPPED descendants and report a relative path.
 </description>
 <param name="blockReason">Receives the denial reason when FALSE; meaningful only when FALSE.</param>
+<param name="blockPath">Always cleared to an empty string by this implementation.</param>
 *)
-METHOD PROTECTED FINAL CheckResetInterlocks : BOOL
+METHOD CheckResetInterlocks : BOOL
 VAR_IN_OUT
 	blockReason : WSTRING(255);
+	blockPath : WSTRING(255);
 END_VAR
 VAR
-	path : WSTRING(255);
+	resetInterlock : IResetInterlock;
+
+	exceptionCode : __SYSTEM.ExceptionCode;
+	exception : TOF_Core.IException;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[CheckResetInterlocks := TRUE;
+blockPath := "";
 
 IF NOT THIS^.Enabled
 	OR_ELSE THIS^.OperationalState <> OPERATIONAL_STATE.STOPPED
@@ -157,58 +159,15 @@ THEN
 END_IF
 
 blockReason := "";
-path := "";
 
-IF NOT checkResetInterlocksSubtree(
-	component := THIS^,
-	blockReason := blockReason,
-	path := path
-) THEN
-	IF path <> "" AND_THEN TOF_Core.WideStrings.GetLength(value := blockReason) < 254 THEN
-		blockReason := TOF_Core.WideStrings.ConcatFit255(blockReason, " [", path, "]");
-	END_IF
-
-	CheckResetInterlocks := FALSE;
-END_IF]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="checkResetInterlocksSubtree" Id="{34287F1C-9A8A-48A5-89C4-C8886902F77E}" FolderPath="Service methods">
-      <Declaration><![CDATA[(*
-Checks one eligible component and its enabled STOPPED descendants for a reset interlock denial.
-Builds the outer-to-inner path only while unwinding a denial.
-*)
-METHOD PRIVATE FINAL checkResetInterlocksSubtree : BOOL
-VAR_INPUT
-	component : IAutomationComponent;
-END_VAR
-VAR_IN_OUT
-	blockReason : WSTRING(255);
-	path : WSTRING(255);
-END_VAR
-VAR
-	i : INT;
-
-	child : IChildAutomationComponent;
-	parent : IParentAutomationComponent;
-
-	resetInterlock : IResetInterlock;
-
-	exceptionCode : __SYSTEM.ExceptionCode;
-	exception : TOF_Core.IException;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[checkResetInterlocksSubtree := TRUE;
-
-IF __QUERYINTERFACE(component, resetInterlock) THEN
+IF __QUERYINTERFACE(THIS^, resetInterlock) THEN
 	__TRY
-		blockReason := "";
-
 		IF NOT resetInterlock.CheckResetPermission(blockReason := blockReason) THEN
 			IF TOF_Core.WideStrings.IsNullOrWhiteSpace(stringToCheck := blockReason) THEN
 				blockReason := "Reset interlock denied";
 			END_IF
 
-			checkResetInterlocksSubtree := FALSE;
+			CheckResetInterlocks := FALSE;
 
 			RETURN;
 		END_IF
@@ -231,50 +190,10 @@ IF __QUERYINTERFACE(component, resetInterlock) THEN
 		);
 
 		blockReason := "Reset interlock evaluation failed";
-		checkResetInterlocksSubtree := FALSE;
+		CheckResetInterlocks := FALSE;
 
 		RETURN;
 	__ENDTRY
-END_IF
-
-IF __QUERYINTERFACE(component, parent) THEN
-	FOR i := 0 TO parent.ChildCount - 1 DO
-		child := parent.TryGetChildByIndex(index := i);
-
-		IF child <> 0
-			AND_THEN child.Enabled
-			AND_THEN child.OperationalState = OPERATIONAL_STATE.STOPPED
-		THEN
-			IF NOT THIS^.checkResetInterlocksSubtree(
-				component := child,
-				blockReason := blockReason,
-				path := path
-			) THEN
-				IF path = "" THEN
-					path := TOF_Core.WideStrings.Concat255(
-						"Child[",
-						TO_WSTRING(i),
-						"](",
-						child.Name,
-						")"
-					);
-				ELSE
-					path := TOF_Core.WideStrings.Concat255(
-						"Child[",
-						TO_WSTRING(i),
-						"](",
-						child.Name,
-						"): ",
-						path
-					);
-				END_IF
-
-				checkResetInterlocksSubtree := FALSE;
-
-				RETURN;
-			END_IF
-		END_IF
-	END_FOR
 END_IF]]></ST>
       </Implementation>
     </Method>
@@ -604,13 +523,14 @@ PROPERTY FINAL OperationalStateReason : REFERENCE TO WSTRING(255)]]></Declaratio
 <summary>Borrows the reason reported by the last denied Reset interlock check.</summary>
 <description>
 Empty before an enabled STOPPED Reset attempt; the attempt clears the value before interlock evaluation. A
-denial stores the guard reason with an optional bracketed path suffix here without replacing
-OperationalStateReason or Error. A failed reset hook leaves the value empty. Read it on the owner task while
-the component is live.
+denial stores the full guard reason first and, when blockPath is non-empty and capacity permits, appends a
+bracketed path suffix fitted to ERROR_MESSAGE capacity; excess path text is truncated with an ellipsis while
+the guard reason is retained. A denial does not replace OperationalStateReason or Error. A failed reset hook
+leaves the value empty. Read it on the owner task while the component is live.
 </description>
 *)
 {attribute 'monitoring' := 'call'}
-PROPERTY FINAL ResetBlockReason : REFERENCE TO WSTRING(255)]]></Declaration>
+PROPERTY FINAL ResetBlockReason : REFERENCE TO TOF_Core.ERROR_MESSAGE]]></Declaration>
       <Get Name="Get" Id="{3796BAB5-D91A-4CD9-A451-46372F00DAC4}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>

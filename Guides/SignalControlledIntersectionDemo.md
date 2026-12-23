@@ -8,7 +8,7 @@ This guide walks through the `Intersection` demo application in `Sources/TwinCAT
    working phase, `OnBeforeChildrenWorking` runs the active mode, and `updateTraficLights` applies the phase to
    the groups. [IntersectionController.TcPOU](../Sources/TwinCAT.OpenFramework.Samples/Intersection/IntersectionController/IntersectionController.TcPOU)
 2. `TrafficLight.TrySetLight` asks `Parent.RequestActionAdmission` before setting the three `DigitalOutput.Value`
-   commands. The parent checks its configured admission policy and can delegate up the parent chain. A denial
+   commands. The parent checks its configured action admission provider and can delegate up the parent chain. A denial
    returns `FALSE` and its reason before any of the three commands change.
    [TrafficLight.TcPOU](../Sources/TwinCAT.OpenFramework.Samples/Intersection/IntersectionController/TrafficLight/TrafficLight.TcPOU) ·
    [BranchAutomationComponent.TcPOU](../Sources/TwinCAT.OpenFramework.Automation/AutomationComponent/Branches/BranchAutomationComponent.TcPOU)

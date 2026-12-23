@@ -13,7 +13,7 @@ Base automation component that coordinates children and routes requests through 
 </summary>
 <description>
 Action admission is checked locally and then through parents, stopping at the first rejection. A missing
-local policy allows that level; admission is granted only if no level rejects the request. Indexed Try
+local provider allows that level; admission is granted only if no level rejects the request. Indexed Try
 lookups return borrowed interfaces or null and do not propagate exceptions. Initialization validates required
 dependencies before hooks. Each fixed child slot must identify a distinct child whose Parent is this branch.
 Cycle-service hooks remain available while disabled in WORKING or STOPPED;
@@ -24,11 +24,12 @@ state changes end obsolete child phases. Use one owner task without recursive Ex
 FUNCTION_BLOCK ABSTRACT BranchAutomationComponent EXTENDS AutomationComponent IMPLEMENTS IParentAutomationComponent
 VAR
 	{attribute 'hide'} 
-	_ActionAdmissionPolicy : TOF_Core.IActionAdmissionPolicy;
+	_ActionAdmissionProvider : TOF_Core.IActionAdmissionProvider;
 	
 	{attribute 'hide'} 
 	_ChildCriticalErrorHandlingPolicy : IChildCriticalErrorHandlingPolicy;
 
+	{attribute 'hide'}
 	_ChildHierarchyValidated : BOOL;
 END_VAR]]></Declaration>
     <Implementation>
@@ -46,20 +47,21 @@ END_VAR]]></Declaration>
       <Folder Name="Stopped" Id="{02b22b82-b6c1-49fb-bdb0-d1a9b5d33b8b}" />
       <Folder Name="Working" Id="{ece9848d-4500-41ec-adca-c07b101d42a5}" />
     </Folder>
+    <Folder Name="Overriden methods" Id="{ae0a679a-d5fa-4ed4-b35e-27973577d88d}" />
     <Folder Name="Service methods" Id="{dfdc20d0-90da-4ee2-b28a-a82ad223cd59}" />
-    <Property Name="ActionAdmissionPolicy" Id="{054dbd07-72c3-45f7-894b-093095c1dba6}">
+    <Property Name="ActionAdmissionProvider" Id="{054dbd07-72c3-45f7-894b-093095c1dba6}">
       <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
-PROPERTY FINAL ActionAdmissionPolicy : TOF_Core.IActionAdmissionPolicy]]></Declaration>
+PROPERTY FINAL ActionAdmissionProvider : TOF_Core.IActionAdmissionProvider]]></Declaration>
       <Get Name="Get" Id="{07d3e363-d730-4860-822b-273a4c4eec04}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[ActionAdmissionPolicy := _ActionAdmissionPolicy;]]></ST>
+          <ST><![CDATA[ActionAdmissionProvider := _ActionAdmissionProvider;]]></ST>
         </Implementation>
       </Get>
       <Set Name="Set" Id="{ab25aa7b-2a0e-42ee-aa9e-30c719e242b4}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[_ActionAdmissionPolicy := ActionAdmissionPolicy;]]></ST>
+          <ST><![CDATA[_ActionAdmissionProvider := ActionAdmissionProvider;]]></ST>
         </Implementation>
       </Set>
     </Property>
@@ -195,6 +197,86 @@ PROPERTY FINAL ChildCriticalErrorHandlingPolicy : IChildCriticalErrorHandlingPol
         </Implementation>
       </Set>
     </Property>
+    <Method Name="CheckResetInterlocks" Id="{7a2624d2-ff31-49d8-9a9c-b2914bcb04b1}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(*!
+<summary>Checks this branch's local reset interlock and every enabled STOPPED child subtree.</summary>
+<description>
+Calls SUPER^.CheckResetInterlocks for this branch and checks children only when the branch is enabled and STOPPED.
+Builds blockPath relative to this branch while unwinding a denial. Traversal borrows child interfaces and does not
+transfer ownership.
+</description>
+<param name="blockReason">Receives the denial reason when FALSE; meaningful only when FALSE.</param>
+<param name="blockPath">Receives the relative path to the denying descendant when FALSE.</param>
+*)
+METHOD FINAL CheckResetInterlocks : BOOL
+VAR_IN_OUT
+	blockReason : WSTRING(255);
+	blockPath : WSTRING(255);
+END_VAR
+VAR
+	i : INT;
+	child : IChildAutomationComponent;
+	childChecker : IResetInterlocksChecker;
+	childBlockPath : WSTRING(255);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[CheckResetInterlocks := TRUE;
+blockPath := "";
+
+IF NOT Enabled OR_ELSE _OperationalState <> OPERATIONAL_STATE.STOPPED THEN
+	RETURN;
+END_IF
+
+IF NOT SUPER^.CheckResetInterlocks(
+	blockReason := blockReason,
+	blockPath := blockPath
+) THEN
+	CheckResetInterlocks := FALSE;
+
+	RETURN;
+END_IF
+
+FOR i := 0 TO ChildCount - 1 DO
+	child := TryGetChildByIndex(index := i);
+
+	IF child <> 0
+		AND_THEN child.Enabled
+		AND_THEN child.OperationalState = OPERATIONAL_STATE.STOPPED
+		AND_THEN __QUERYINTERFACE(child, childChecker)
+	THEN
+		childBlockPath := "";
+
+		IF NOT childChecker.CheckResetInterlocks(
+			blockReason := blockReason,
+			blockPath := childBlockPath
+		) THEN
+			IF childBlockPath = "" THEN
+				blockPath := TOF_Core.WideStrings.Concat255(
+					"Child[",
+					TO_WSTRING(i),
+					"](",
+					child.Name,
+					")"
+				);
+			ELSE
+				blockPath := TOF_Core.WideStrings.Concat255(
+					"Child[",
+					TO_WSTRING(i),
+					"](",
+					child.Name,
+					"): ",
+					childBlockPath
+				);
+			END_IF
+
+			CheckResetInterlocks := FALSE;
+
+			RETURN;
+		END_IF
+	END_IF
+END_FOR]]></ST>
+      </Implementation>
+    </Method>
     <Method Name="Disable" Id="{9f8a3623-08ea-465f-bfda-4ce58abe2bf9}">
       <Declaration><![CDATA[(*!
 <summary>Disables the branch, its children and invokes disable hooks.</summary>
@@ -1219,7 +1301,7 @@ END_IF]]></ST>
 Checks local admission and then requests admission from the parent, stopping at the first rejection.
 </summary>
 <description>
-A missing local policy allows this level. The local policy receives this branch as evaluatingObject; the
+A missing local provider allows this level. The local provider receives this branch as evaluatingObject; the
 original descriptor and requester are forwarded unchanged to the parent. Returns TRUE only if no level rejects
 the request. On FALSE, rejectReason contains the rejecting level's reason; on TRUE it must be ignored.
 Evaluation exceptions propagate to the caller without becoming ordinary rejections. Inputs must be non-null
@@ -1227,6 +1309,15 @@ and live. Arguments are borrowed only during this synchronous call, without owne
 </description>
 *)
 
+//! <param name="actionDescriptor">
+//! Describes the requested action; must be a non-null reference to a live object for the duration of the call.
+//! </param>
+//! <param name="requestingObject">
+//! Identifies the requester; must be a non-null reference to a live object for the duration of the call.
+//! </param>
+//! <param name="rejectReason">
+//! Receives the rejecting level's reason on FALSE; meaningful only when the result is FALSE.
+//! </param>
 METHOD FINAL RequestActionAdmission : BOOL
 VAR_INPUT
 	actionDescriptor : TOF_Core.INamed;
@@ -1240,8 +1331,8 @@ VAR
 	parent : IParentAutomationComponent;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF _ActionAdmissionPolicy <> 0 THEN 
-	RequestActionAdmission := _ActionAdmissionPolicy.CheckActionAdmission(
+        <ST><![CDATA[IF _ActionAdmissionProvider <> 0 THEN
+	RequestActionAdmission := _ActionAdmissionProvider.RequestActionAdmission(
 		actionDescriptor := actionDescriptor,
 		requestingObject := requestingObject,
 		evaluatingObject := THIS^,
@@ -1293,6 +1384,7 @@ VAR
 	exception : TOF_Core.IException;	
 	
 	resetBlockReason : WSTRING(255);
+	resetBlockPath : WSTRING(255);
 
 	childCriticalErrorReaction : CHILD_CRITICAL_ERROR_REACTION;
 	
@@ -1309,8 +1401,11 @@ END_IF
 _ResetBlockReason := "";
 
 // Check the whole subtree before running hooks so an initial denial has no side effects.
-IF NOT CheckResetInterlocks(blockReason := resetBlockReason) THEN
-	_ResetBlockReason := resetBlockReason;
+IF NOT CheckResetInterlocks(
+	blockReason := resetBlockReason,
+	blockPath := resetBlockPath
+) THEN
+	updateResetBlockReason(reason := resetBlockReason, blockPath := resetBlockPath);
 
 	RETURN;
 END_IF
@@ -1345,8 +1440,11 @@ IF NOT Enabled OR_ELSE _OperationalState <> OPERATIONAL_STATE.STOPPED THEN
 END_IF
 
 // OnBeforeChildrenReset may change interlock conditions; recheck before resetting any child.
-IF NOT CheckResetInterlocks(blockReason := resetBlockReason) THEN
-	_ResetBlockReason := resetBlockReason;
+IF NOT CheckResetInterlocks(
+	blockReason := resetBlockReason,
+	blockPath := resetBlockPath
+) THEN
+	updateResetBlockReason(reason := resetBlockReason, blockPath := resetBlockPath);
 
 	RETURN;
 END_IF
@@ -1363,8 +1461,11 @@ FOR i := 0 TO ChildCount - 1 DO
 		IF child.OperationalState <> OPERATIONAL_STATE.WORKING THEN
 			IF child.ResetBlockReason <> "" THEN
 				// Re-evaluate on failure only so the branch reports the full path to the denying node.
-				IF NOT CheckResetInterlocks(blockReason := resetBlockReason) THEN
-					_ResetBlockReason := resetBlockReason;
+				IF NOT CheckResetInterlocks(
+					blockReason := resetBlockReason,
+					blockPath := resetBlockPath
+				) THEN
+					updateResetBlockReason(reason := resetBlockReason, blockPath := resetBlockPath);
 				ELSE
 					_ResetBlockReason := child.ResetBlockReason;
 				END_IF
@@ -1429,8 +1530,11 @@ IF NOT Enabled OR_ELSE _OperationalState <> OPERATIONAL_STATE.STOPPED THEN
 END_IF
 
 // OnAfterChildrenReset may change interlock conditions; recheck before leaving STOPPED.
-IF NOT CheckResetInterlocks(blockReason := resetBlockReason) THEN
-	_ResetBlockReason := resetBlockReason;
+IF NOT CheckResetInterlocks(
+	blockReason := resetBlockReason,
+	blockPath := resetBlockPath
+) THEN
+	updateResetBlockReason(reason := resetBlockReason, blockPath := resetBlockPath);
 
 	RETURN;
 END_IF
@@ -1513,6 +1617,35 @@ VAR_INPUT
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="updateResetBlockReason" Id="{ff961118-c894-4a5e-b381-6cc57b836086}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Stores the denial reason and fits an optional bracketed path suffix into ResetBlockReason.
+
+The full guard reason is kept at the beginning; when blockPath is non-empty and capacity remains after the
+reason, the suffix is appended and only excess path text is truncated with an ellipsis.
+*)
+METHOD PRIVATE updateResetBlockReason
+VAR_INPUT
+	reason : WSTRING(255);
+	blockPath : WSTRING(255);
+END_VAR
+VAR
+	maxChars : UDINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_ResetBlockReason := reason;
+
+maxChars := TO_UDINT(TOF_Core.Parameters.ERROR_MESSAGE_WIDE_CHAR_SIZE);
+
+IF blockPath <> TOF_Core.WideStrings.EMPTY
+	AND_THEN TOF_Core.WideStrings.GetLength(value := reason) < maxChars - 1
+THEN
+	TOF_Core.WideStrings.TryAppendFit(targetString := _ResetBlockReason, sourceString := " [");
+	TOF_Core.WideStrings.TryAppendFit(targetString := _ResetBlockReason, sourceString := blockPath);
+	TOF_Core.WideStrings.TryAppendFit(targetString := _ResetBlockReason, sourceString := "]");
+END_IF]]></ST>
       </Implementation>
     </Method>
     <Method Name="Validate" Id="{58f157ed-c4fb-44bd-b2b9-b50da01a7f12}" FolderPath="Methods to override\">

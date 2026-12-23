@@ -42,3 +42,20 @@ The owner approved extending LightsStateName to full INTERSECTION_LIGHTS_STATE n
 - Alternatives considered: replacing `OperationalStateReason` with the denial reason (rejected to keep the stop
   reason readable), keeping the path prefix before the reason (rejected because deep paths truncated the cause),
   and leaving guard exceptions silently folded into the fixed text (rejected for diagnostics).
+
+## 2026-12-23. `ResetBlockReason` capacity for the reason and path
+
+**Status.** The owner approved the focused reset-only variant in chat; implemented in source code.
+
+- Only `ResetBlockReason` uses `TOF_Core.ERROR_MESSAGE` capacity (500 wide characters by default via
+  `Parameters.ERROR_MESSAGE_WIDE_CHAR_SIZE`); `OperationalStateReason`, `Stop`, `SetOperationalState` and
+  `IResetInterlock.CheckResetPermission` keep `WSTRING(255)`.
+- A denial stores the full guard reason first. When the relative path is non-empty and capacity remains after
+  the reason, a bracketed path suffix is appended with a wide-string fitting helper; excess path text is
+  truncated with U+2026 while the guard reason prefix is never truncated.
+- `HMI_AUTOMATION_COMPONENT_STATUSES.ResetBlockReason` uses the same `ERROR_MESSAGE` capacity while
+  `OperationalStateReason` keeps its narrower field. Fixed-layout ADS clients must update the last field width
+  and structure size; offsets of preceding fields are unchanged.
+- Alternatives considered: migrating both reasons and the full Stop/SetOperationalState/guard pipeline to
+  `ERROR_MESSAGE` (rejected as a broader breaking API and memory change without a current need for longer
+  operational reasons), and keeping `WSTRING(255)` (rejected because long guard reasons lost the path suffix).
