@@ -538,7 +538,7 @@ Deferred and rejected alternatives:
    `Configure`, prevent per-field reset on `FB_TcSourceInfo`, and quadruple the public/protected API surface.
 
 Scope: `Sources/TwinCAT.OpenFramework.Core/EventLogger/Message/*`,
-`Sources/TwinCAT.OpenFramework.Core/EventLogger/Alarm/*`, `TwinCAT_OpenFramework_Core.plcproj`,
+`Sources/TwinCAT.OpenFramework.Core/EventLogger/Alarms/*`, `TwinCAT_OpenFramework_Core.plcproj`,
 `Sources/TwinCAT.OpenFramework.Tests/Tests/Core/*` (`TypedEventLoggerMessageProbe`, `EventLoggerMessageTest`,
 `EventLoggerAlarmTest`, `MockAlarmProbe`, `AlarmGroupTest`, `EventLoggerAlarmTestGroup`),
 `JsonConfigurationTestRunner.TcPOU`, `TwinCAT_OpenFramework_Tests.plcproj`,
@@ -589,3 +589,50 @@ Scope: `Sources/TwinCAT.OpenFramework.Core/EventLogger/Alarms/AlarmGroup/*`,
 `EventLoggerAlarmTest`, `FixedAlarmGroupTest`, `MockEmptyFixedAlarmGroup`, `MockFixedAlarmGroup`,
 `EventLoggerAlarmTestGroup`), `TwinCAT_OpenFramework_Tests.plcproj`, `Docs/ARCHITECTURE.md`,
 `Guides/ChoosingAPIs.md`, `Guides/JsonAndEventLoggerOwnership.md`, `TECHNICAL_DESCRIPTION.md`, and this record.
+
+<a id="alarm-reset-permission-and-enabled-2026-12-24"></a>
+
+## 2026-12-24. `IAlarmGroup.CheckResetPermission`, unconfigured-slot fail-closed, and `IAlarm.Enabled`
+
+**Owner decision 2026-12-24, implemented.**
+
+- **`IAlarmGroup.CheckResetPermission(blockReason : WSTRING(255)) : BOOL`:** added alongside
+  `HasResetBlockingAlarms` and `CanResetEquipment` (kept for Watch/HMI monitoring and simple boolean checks),
+  matching the `IResetInterlock.CheckResetPermission` signature for direct forwarding. Backed by a shared
+  private `evaluateResetPermission` helper in `AbstractAlarmGroup` so the boolean properties skip string
+  formatting. Returns `FALSE` with an English diagnostic for missing storage, null slots, unconfigured
+  `IEventLoggerAlarm` slots, inspection exceptions (terminal OOM now propagates via
+  `RaiseIfAllocationFailed`), or one or more blocking alarms (total count, raised/unconfirmed counts, highest
+  severity, and first blocking slot with `EventEntry.nEventId` when available).
+- **Unconfigured `IEventLoggerAlarm` fail-closed:** `AddAlarm` continues allowing registration before
+  `Configure`, while `HasResetBlockingAlarms` and `CheckResetPermission` fail closed when a slot implements
+  `IEventLoggerAlarm` and reports `IsConfigured = FALSE`.
+- **`IAlarm.Enabled : BOOL` (default `TRUE`):** suppresses only new `Raise`/`TryRaise`/`SetCondition(TRUE)`/
+  `TrySetCondition(TRUE)` transitions (without creating a native handle). An alarm already raised or waiting
+  for confirmation stays active/unconfirmed and continues blocking reset until cleared and confirmed.
+  Orthogonal to `IsConfigured`: unconfigured alarms still fail fast even when `Enabled = FALSE`.
+  Alternatives rejected: auto-clearing active alarms on disable (can hide active faults) and throwing
+  `Disable()` methods (awkward for cyclic `alarm.Enabled := cfg.Option;` bindings).
+
+
+## 2026-12-24. Rename `Utilities/Configuration` to `Utilities/Serialization` and remove `ConfigurationNodes`
+
+The owner approved renaming the format-neutral serialization contracts in `TOF_Core` (and matching `TOF_JSON`
+reader/writer implementations) from `Configuration` to `Serialization` so naming matches their actual
+structured serialization role rather than setup/configuration:
+
+- Folder `Utilities/Configuration/` -> `Utilities/Serialization/` (`TOF_Core`) and `Configuration/` ->
+  `Serialization/` (`TOF_JSON`; `JsonErrorCodes.TcGVL` keeps its name).
+- `IConfigurationSerializable` -> `ISerializable`, `IConfigurationDeserializationContext` ->
+  `IDeserializationContext`, `IConfigurationReader` -> `ISerializationReader`, `IConfigurationWriter` ->
+  `ISerializationWriter`.
+- `CONFIGURATION_VALUE_TYPE` -> `SERIALIZATION_VALUE_TYPE`, `ConfigurationValueTypes` ->
+  `SerializationValueTypes`.
+- `CONFIGURATION_NODE` -> `SERIALIZATION_NODE` (kept as a 1-field `STRUCT Handle : __XWORD; END_STRUCT` for
+  compile-time type safety in ST with zero runtime overhead; a `TYPE` alias in TwinCAT ST is not strongly typed).
+- `ConfigurationNodes` deleted: its single constant `EMPTY_NODE` had one call site (`FindField` in
+  `JsonSerializationReader`), now written directly as `FindField.Handle := 0;`.
+- `JsonConfigurationReader` / `JsonConfigurationWriter` -> `JsonSerializationReader` /
+  `JsonSerializationWriter` (matching JSON tests and `HowTo/JSON/JsonSerializationExample` renamed to match;
+  `MockConfigurationWritable` -> `MockSerializable`).
+- Existing JSON v1 wire format and runtime error text (`"Cannot write configuration document"`) are unchanged.

@@ -236,7 +236,7 @@ remaining before the next coordinate change. The hook cancels and advances
 the timer on the stopping path and returns `WORK_STOPPED` once the timer is no
 longer running. Cancellation discards the run. A subsequent fresh start uses the
 full interval. Coordinates keep the values written before stopping.
-[MoveFromToActivity](../Sources/TwinCAT.OpenFramework.Samples/Workflow/Classes/MoveFromToActivity/MoveFromToActivity.TcPOU)
+[MoveFromToActivity](../Sources/TwinCAT.OpenFramework.Samples/DynamicWorkflow/Classes/MoveFromToActivity/MoveFromToActivity.TcPOU)
 
 Handle recoverable stop failures in the activity's stopping lifecycle. For example, after a
 communication timeout, an activity can check the remote state or repeat a command that the
@@ -260,7 +260,7 @@ and continues driving the task until it can read the final result.
 
 ## Declaring a local variable in a workflow
 
-`Workflow` and `Activity` implement `IOwnedVariableScope`.
+`Workflow` and `Activity` implement `IVariableScope`.
 Use `CreateLocalVariable` during setup to create a writable scalar that the node owns.
 Pass a typed PLC variable holding the starting value. The source only needs to stay
 alive for the call because the node copies the value.
@@ -284,7 +284,7 @@ activities and Workflow at their current values. Workflow restores its own value
 after the root successfully completes an accepted workflow reset. The owner's
 current values remain in place when its reset is refused, pending or fails.
 
-Use `BindPlcVariable` through `IExternalVariableBinder` to share an existing PLC
+Use `BindPlcVariable` through `IVariableScope` to share an existing PLC
 signal from a workflow or activity. The application owns the referenced
 memory and keeps it alive for the binding's lifetime. Reset leaves this memory
 intact. An activity or workflow uses a shared namespace for declarations and
@@ -297,9 +297,12 @@ For workflow construction in ST, use `CreateLocalVariable`.
 
 ## How workflow variable names are resolved
 
-Lookup stops at the first matching name. Names are case-sensitive, so `Limit` and
-`limit` are different. Each scope contains only the names explicitly declared or bound
-there. Bind a PLC field or global with `BindPlcVariable` before referring to it by name.
+Lookup stops at the first matching name. Names are ASCII case-insensitive (`A`–`Z`/`a`–`z`),
+so `Limit` and `limit` refer to the same variable and cannot coexist in the same scope;
+the originally declared casing is preserved when saving recipes and in diagnostics.
+Non-ASCII UTF-8 bytes are compared byte-for-byte. Each scope contains only the names
+explicitly declared or bound there. Bind a PLC field or global with `BindPlcVariable`
+before referring to it by name.
 
 | Where the lookup starts | Search order for standard elements |
 | --- | --- |
@@ -327,13 +330,13 @@ For troubleshooting, call `TryGetVariable` on the activity or condition that use
 name. A missing name returns `FALSE`. On `TRUE` the descriptor borrows the live value.
 During execution, a missing named operand in a standard variable comparison or
 assignment raises `WorkflowVariableNotFoundException`. For a JSON recipe,
-`WorkflowLoader` builds the tree, calls `IWorkflowVariableBinder` if supplied, and
+`WorkflowLoader` builds the tree, calls `IWorkflowLoadVariableBinder` if supplied, and
 checks that required names resolve from the nodes that use them. A missing name
 aborts the load with `Unresolved workflow variable` in the configuration error.
 
 Custom activities control the search they receive through `TryGetVariable`. The
 standard resolver delegates to that method and uses its result.
-[Activity and workflow contract](../Sources/TwinCAT.OpenFramework.Workflow/Workflow/IWorkflowLifecycle.TcIO) ·
+[Variable scope contract](../Sources/TwinCAT.OpenFramework.Workflow/Variables/IVariableScope.TcIO) ·
 [Condition contract](../Sources/TwinCAT.OpenFramework.Workflow/Conditions/ICondition.TcIO)
 
 ## Exchanging workflow variables over ADS
@@ -429,7 +432,7 @@ condition `variables` field, including an empty legacy array, with a configurati
 error. Delete the field and move each declaration to the chosen owner, then update
 every affected operand name. A recipe written by an older version must be corrected
 before loading; there is no compatibility mode. For loaded recipes, use
-`IWorkflowVariableBinder` to reconnect external PLC variables before the loader
+`IWorkflowLoadVariableBinder` to reconnect external PLC variables before the loader
 validates operand names.
 
 Rebuild consumers of the workflow library against the updated interfaces.
@@ -515,8 +518,8 @@ Use `Workflows.IsTransitionAllowed` to query the workflow state table and
 
 ## Loading and Saving Workflow Configurations (JSON)
 
-`TOF_Workflow` implements `TOF_Core.IConfigurationSerializable` independently of file format.
-`TOF_JSON` adds JSON support through `JsonConfigurationReader` and `JsonConfigurationWriter`.
+`TOF_Workflow` implements `TOF_Core.ISerializable` independently of file format.
+`TOF_JSON` adds JSON support through `JsonSerializationReader` and `JsonSerializationWriter`.
 
 For a recipe that uses built-in types and needs no application bindings, pass the active
 reader and the root node to `WorkflowLoader.Load`.
@@ -534,27 +537,27 @@ Pass the optional arguments when the recipe needs application support.
 | Argument | When to pass it |
 | --- | --- |
 | `factory` (`IWorkflowElementFactory`) | The recipe names an application-specific activity or condition. The same factory can create nodes through `Workflows.CreateElement` when assembling the graph from ST. |
-| `dependencyFactory` (`IWorkflowDependencyFactory`) | The recipe names a custom root workflow or an embedded task or comparer. The factory supplies a fresh instance. |
+| `dependencyFactory` (`IWorkflowObjectFactory`) | The recipe names a custom root workflow or an embedded task or comparer. The factory supplies a fresh instance. |
 | `resolver` (`IWorkflowDependencyResolver`) | A task or comparer is stored by key. The resolver returns an existing instance that the application keeps alive. |
-| `binder` (`IWorkflowVariableBinder`) | The recipe needs live PLC variables. The binder runs after the graph is built, before required variable names are checked. |
+| `binder` (`IWorkflowLoadVariableBinder`) | The recipe needs live PLC variables. The binder runs after the graph is built, before required variable names are checked. |
 
 To save a workflow, call `writer.Serialize(source := workflow, document := jsonDocument)` on a
-`JsonConfigurationWriter`. Variable declarations store their `initialValue` for the next load.
+`JsonSerializationWriter`. Variable declarations store their `initialValue` for the next load.
 Condition nodes omit `variables`; the loader rejects a condition that has this field, even as `[]`.
 Activity nodes with an enabled execution budget store the optional TIME field `executionTimeout` in v1.
 Older recipes without that field load with the budget disabled. Custom node serializers using
-`WorkflowConfiguration.ReadNodeHeader` and `WriteNodeHeader` get the same behavior.
+`WorkflowSerialization.ReadNodeHeader` and `WriteNodeHeader` get the same behavior.
 
 A task supplied directly through `InvokeTaskActivity.Configure` is available for execution. To save that
 step in a recipe, use `Workflows.BindExternalTask` for an application-owned task resolved by key, or
 `Workflows.BindEmbeddedTask` for a fresh dynamic task the workflow owns. Embedded tasks implement
-`IConfigurationSerializable` and need a dependency factory when the recipe is loaded. A custom task
-activity that supports these recipe bindings implements `IWorkflowTaskBindingTarget`.
+`ISerializable` and need a dependency factory when the recipe is loaded. A custom task
+activity that supports these recipe bindings implements `IInvokeTaskActivity`.
 
 For a comparer used in a saved recipe, use `Workflows.BindExternalComparer` with a stable key
 for an application-owned instance, or `Workflows.BindEmbeddedComparer` for a fresh dynamic
 serializable instance that the workflow takes ownership of. A custom comparison condition
-that supports these bindings implements `IWorkflowComparerBindingTarget`.
+that supports these bindings implements `ICompareVariableCondition`.
 
 To migrate a saved v1 node of type `TOF_Workflow.WaitVariableValueActivity`, change its
 `type` to `TOF_Workflow.WaitConditionActivity` and keep its nested `condition` object.
@@ -566,9 +569,9 @@ recipe version and the `variable` and `value` fields. Load the migrated recipe w
 updated library. In ST, replace `VariableHasValueCondition` and `IVariableHasValueCondition`
 with `VariableEqualsValueCondition` and `IVariableEqualsValueCondition`.
 
-Custom `Serialize` and `Deserialize` implementations can use `TOF_Workflow.WorkflowConfiguration`
+Custom `Serialize` and `Deserialize` implementations can use `TOF_Workflow.WorkflowSerialization`
 to write and read node headers, nested elements, literals and dependency bindings. Use the
-`WorkflowConfiguration.FIELD_*` constants for shared version 1 field names; element-specific field names
+`WorkflowSerialization.FIELD_*` constants for shared version 1 field names; element-specific field names
 are local constants of their element classes. Use `WriteNodeHeader` and `ReadNodeHeader` for the common
 fields. `ReadOwnedLiteral` hands the
 caller a buffer to release after use. This buffer has its own lifetime, while a descriptor from
@@ -580,4 +583,4 @@ When migrating from `IWorkflowLoader`, replace `BindDependency` with `BindTask` 
 and pass the target's recipe-binding interface. Rebuild ST clients that use the former interface.
 
 For existing ST consumers, switch configuration helpers previously on `Workflows` to
-`WorkflowConfiguration` and rebuild against the updated library. [WorkflowConfiguration declarations](../Sources/TwinCAT.OpenFramework.Workflow/Configuration/WorkflowConfiguration.TcPOU)
+`WorkflowSerialization` and rebuild against the updated library. [WorkflowSerialization declarations](../Sources/TwinCAT.OpenFramework.Workflow/Configuration/WorkflowSerialization.TcPOU)

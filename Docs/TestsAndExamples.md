@@ -3,7 +3,7 @@
 ## Plan step 6 — short public API examples
 
 `BorrowedListExample`, `CyclicTimerTaskExample`, `CheckDirectoryExample`, `TextFileExample`,
-`ExceptionSnapshotExample` and `JsonConfigurationExample` are connected to `HowTo`. The examples run independently in a
+`ExceptionSnapshotExample` and `JsonSerializationExample` are connected to `HowTo`. The examples run independently in a
 cyclic task; file operations start on an explicit request from Watch. Every setup and its results are described in the
 [HowTo README](../Sources/TwinCAT.OpenFramework.HowTo/README.md). The required libraries are linked to the HowTo
 project. Previous library resolutions are preserved. Compilation and execution of the examples are deferred.

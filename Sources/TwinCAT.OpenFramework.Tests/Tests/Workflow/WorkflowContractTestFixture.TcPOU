@@ -20,9 +20,9 @@ The case releases it before fixture destruction, including when a scenario repor
 {attribute 'no_explicit_call' := 'do not call this function block directly'}
 FUNCTION_BLOCK WorkflowContractTestFixture EXTENDS TOF_Core.Object
 	IMPLEMENTS TOF_Workflow.IWorkflowElementFactory,
-		TOF_Workflow.IWorkflowDependencyFactory,
+		TOF_Workflow.IWorkflowObjectFactory,
 		TOF_Workflow.IWorkflowDependencyResolver,
-		TOF_Workflow.IWorkflowVariableBinder
+		TOF_Workflow.IWorkflowLoadVariableBinder
 VAR_STAT
 	// Initialized static metadata available during inherited base initialization.
 	_ClassName : STRING := __POUNAME();
@@ -39,7 +39,7 @@ VAR
 	_LoadEmbeddedInvoke : TOF_Workflow.InvokeTaskActivity(workflow := _LoadSource);
 	_LoadExternalInvoke : TOF_Workflow.InvokeTaskActivity(workflow := _LoadSource);
 	_LoadAssign : TOF_Workflow.AssignVariableActivity(workflow := _LoadSource);
-	_LoadReader : TOF_JSON.JsonConfigurationReader;
+	_LoadReader : TOF_JSON.JsonSerializationReader;
 	_LoadLoader : TOF_Workflow.WorkflowLoader;
 	// Owns the loaded workflow until the release check or fixture teardown.
 	_Loaded : TOF_Workflow.IWorkflow;
@@ -58,7 +58,7 @@ VAR
 	_WriteWorkflow : TOF_Workflow.Workflow;
 	_WriteSequence : TOF_Workflow.SequenceActivity(workflow := _WriteWorkflow);
 	_WriteDelay : TOF_Workflow.DelayActivity(workflow := _WriteWorkflow);
-	_ConfigWriter : TOF_JSON.JsonConfigurationWriter;
+	_ConfigWriter : TOF_JSON.JsonSerializationWriter;
 	_ConfigDocument : TOF_Core.JSON_DOCUMENT;
 	_ConfigParser : Tc3_JsonXml.FB_JsonDomParser;
 	_NullContextSequence : TOF_Workflow.SequenceActivity(workflow := 0);
@@ -445,8 +445,8 @@ END_VAR
 VAR
 	leaf : TOF_Workflow.ICondition;
 	parent : TOF_Workflow.ICondition;
-	binder : TOF_Workflow.IExternalVariableBinder;
-	declarations : TOF_Workflow.IOwnedVariableScope;
+	binder : TOF_Workflow.IVariableScope;
+	declarations : TOF_Workflow.IVariableScope;
 	operand : TOF_Core.GENERIC_VALUE;
 	found : BOOL;
 END_VAR]]></Declaration>
@@ -740,7 +740,7 @@ VAR
 	rootType : Tc3_JsonXml.SJsonValue;
 	conditionType : Tc3_JsonXml.SJsonValue;
 	root : TOF_Workflow.IActivity;
-	scope : TOF_Workflow.IOwnedVariableScope;
+	scope : TOF_Workflow.IVariableScope;
 	target : TOF_Core.GENERIC_VALUE;
 END_VAR]]></Declaration>
       <Implementation>
@@ -2431,8 +2431,10 @@ VAR
 	initial : UINT := 4;
 	recordValue : TOF_Core.GENERIC_KEY_VALUE_PAIR;
 	workflow : TOF_Workflow.IWorkflow;
-	declarations : TOF_Workflow.IOwnedVariableScope;
+	declarations : TOF_Workflow.IVariableScope;
 	resolved : TOF_Core.GENERIC_VALUE;
+	declaredName : STRING;
+	declarationPosition : DINT;
 	found : BOOL;
 	caught : BOOL;
 	exceptionCode : __SYSTEM.ExceptionCode;
@@ -2452,7 +2454,7 @@ END_IF
 _DeclarationValidation.BindPlcVariable(name := 'Borrowed', plcVariable := _DeclarationInput);
 declarations.CreateLocalVariable(name := 'Owned', initialValue := initial);
 
-FOR i := 1 TO 5 DO
+FOR i := 1 TO 7 DO
 	caught := FALSE;
 
 	__TRY
@@ -2467,6 +2469,10 @@ FOR i := 1 TO 5 DO
 				_DeclarationValidation.CreateLocalVariable(name := '', initialValue := initial);
 			5:
 				_DeclarationValidation.CreateLocalVariable(name := 'Invalid', initialValue := recordValue);
+			6:
+				_DeclarationValidation.CreateLocalVariable(name := 'borrowed', initialValue := initial);
+			7:
+				_DeclarationValidation.BindPlcVariable(name := 'OWNED', plcVariable := _DeclarationInput);
 		END_CASE
 	__CATCH(exceptionCode)
 		exception := TOF_Core.ExceptionManager.GetLastException(
@@ -2495,7 +2501,22 @@ assertions.ThatBool(
 	message := "Borrowed binding survives"
 ).IsTrue();
 found := _DeclarationValidation.TryGetVariable(name := 'Invalid', variable => resolved);
-assertions.ThatBool(actual := found, message := "Rejected type must leave the scope unchanged").IsFalse();]]></ST>
+assertions.ThatBool(actual := found, message := "Rejected type must leave the scope unchanged").IsFalse();
+found := _DeclarationValidation.TryGetVariable(name := 'owned', variable => resolved);
+assertions.ThatBool(
+	actual := found AND_THEN resolved.AsUInt() = initial,
+	message := "Case-insensitive lookup must resolve Owned"
+).IsTrue();
+declarationPosition := 0;
+found := _DeclarationValidation.ReadNextVariableDeclaration(
+	position := declarationPosition,
+	name => declaredName,
+	variable => resolved
+);
+assertions.ThatBool(
+	actual := found AND_THEN declaredName = 'Owned',
+	message := "Original declared casing must be preserved for serialization"
+).IsTrue();]]></ST>
       </Implementation>
     </Method>
     <Method Name="testDelayLifecycle" Id="{8a705608-0fe1-495e-a6d9-5e201d173db0}" FolderPath="Service methods\">
@@ -2689,9 +2710,9 @@ VAR
 	binding : Tc3_JsonXml.SJsonValue;
 	keyField : Tc3_JsonXml.SJsonValue;
 	elementFactory : TOF_Workflow.IWorkflowElementFactory;
-	dependencyFactory : TOF_Workflow.IWorkflowDependencyFactory;
+	dependencyFactory : TOF_Workflow.IWorkflowObjectFactory;
 	dependencyResolver : TOF_Workflow.IWorkflowDependencyResolver;
-	variableBinder : TOF_Workflow.IWorkflowVariableBinder;
+	variableBinder : TOF_Workflow.IWorkflowLoadVariableBinder;
 	factoryObject : TOF_Core.IObject;
 END_VAR]]></Declaration>
       <Implementation>
@@ -2961,7 +2982,7 @@ checkExternalComparerRecipe(assertions := assertions);]]></ST>
       <Declaration><![CDATA[(*
 Verifies that workflow element deserialization rejects null context and context-free succeeds.
 
-A workflow element requiring a loader raises WorkflowConfiguration when deserialized with context = 0.
+A workflow element requiring a loader raises WorkflowSerialization when deserialized with context = 0.
 A context-free element (DelayActivity) succeeds when deserialized with context = 0.
 
 assertions — Valid assertion context borrowed from the active case.
@@ -2971,8 +2992,8 @@ VAR_INPUT
 	assertions : REFERENCE TO TOF_Testing.Assertions;
 END_VAR
 VAR
-	workflowNode : TOF_Core.CONFIGURATION_NODE;
-	delayNode : TOF_Core.CONFIGURATION_NODE;
+	workflowNode : TOF_Core.SERIALIZATION_NODE;
+	delayNode : TOF_Core.SERIALIZATION_NODE;
 	caught : BOOL;
 	exceptionCode : __SYSTEM.ExceptionCode;
 	exception : TOF_Core.IException;
@@ -3177,8 +3198,8 @@ VAR
 	element : TOF_Workflow.IWorkflowElement;
 	sequence : TOF_Workflow.ISequenceActivity;
 	child : TOF_Workflow.IActivity;
-	scope : TOF_Workflow.IOwnedVariableScope;
-	binder : TOF_Workflow.IExternalVariableBinder;
+	scope : TOF_Workflow.IVariableScope;
+	binder : TOF_Workflow.IVariableScope;
 	firstValue : BYTE := BYTE#2;
 	secondValue : BYTE := BYTE#5;
 	initialCopy : BYTE;
@@ -3487,9 +3508,9 @@ VAR
 	tryCatchNode : TOF_Workflow.IActivity;
 	tryCatch : TOF_Workflow.ITryCatchActivity;
 	loadedTryBody : TOF_Workflow.IActivity;
-	rootScope : TOF_Workflow.IOwnedVariableScope;
+	rootScope : TOF_Workflow.IVariableScope;
 	loadedCondition : TOF_Workflow.ICondition;
-	loadedConfiguration : TOF_Core.IConfigurationSerializable;
+	loadedConfiguration : TOF_Core.ISerializable;
 	document : Tc3_JsonXml.SJsonValue;
 	rootNode : Tc3_JsonXml.SJsonValue;
 	conditionNode : Tc3_JsonXml.SJsonValue;
@@ -3684,7 +3705,7 @@ IF _Loaded <> 0 THEN
 	ELSE
 		assertions.ThatBool(
 			actual := FALSE,
-			message := "The loaded workflow must implement IConfigurationSerializable"
+			message := "The loaded workflow must implement ISerializable"
 		).IsTrue();
 	END_IF
 
@@ -3804,73 +3825,75 @@ VAR
 	configurationError : TOF_Workflow.IWorkflowConfigurationException;
 	parsedComp : TOF_Workflow.COMPARISON_OPERATOR;
 	parsedLog : TOF_Workflow.LOGICAL_OPERATOR;
+	parsedType : __SYSTEM.AnyType;
 	formattedOperator : STRING(16);
+	formattedType : STRING;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[// Format comparison operators
-formattedOperator := TOF_Workflow.WorkflowConfiguration.FormatComparisonOperator(
+formattedOperator := TOF_Workflow.WorkflowSerialization.FormatComparisonOperator(
 	comparisonOperator := TOF_Workflow.COMPARISON_OPERATOR.EQUAL
 );
 assertions.ThatString(actual := formattedOperator, message := "Format EQUAL").ToBe(expected := '=');
-formattedOperator := TOF_Workflow.WorkflowConfiguration.FormatComparisonOperator(
+formattedOperator := TOF_Workflow.WorkflowSerialization.FormatComparisonOperator(
 	comparisonOperator := TOF_Workflow.COMPARISON_OPERATOR.NOT_EQUAL
 );
 assertions.ThatString(actual := formattedOperator, message := "Format NOT_EQUAL").ToBe(expected := '<>');
-formattedOperator := TOF_Workflow.WorkflowConfiguration.FormatComparisonOperator(
+formattedOperator := TOF_Workflow.WorkflowSerialization.FormatComparisonOperator(
 	comparisonOperator := TOF_Workflow.COMPARISON_OPERATOR.LESS_THAN
 );
 assertions.ThatString(actual := formattedOperator, message := "Format LESS_THAN").ToBe(expected := '<');
-formattedOperator := TOF_Workflow.WorkflowConfiguration.FormatComparisonOperator(
+formattedOperator := TOF_Workflow.WorkflowSerialization.FormatComparisonOperator(
 	comparisonOperator := TOF_Workflow.COMPARISON_OPERATOR.LESS_THAN_OR_EQUAL
 );
 assertions.ThatString(actual := formattedOperator, message := "Format LESS_THAN_OR_EQUAL").ToBe(expected := '<=');
-formattedOperator := TOF_Workflow.WorkflowConfiguration.FormatComparisonOperator(
+formattedOperator := TOF_Workflow.WorkflowSerialization.FormatComparisonOperator(
 	comparisonOperator := TOF_Workflow.COMPARISON_OPERATOR.GREATER_THAN
 );
 assertions.ThatString(actual := formattedOperator, message := "Format GREATER_THAN").ToBe(expected := '>');
-formattedOperator := TOF_Workflow.WorkflowConfiguration.FormatComparisonOperator(
+formattedOperator := TOF_Workflow.WorkflowSerialization.FormatComparisonOperator(
 	comparisonOperator := TOF_Workflow.COMPARISON_OPERATOR.GREATER_THAN_OR_EQUAL
 );
 assertions.ThatString(actual := formattedOperator, message := "Format GREATER_THAN_OR_EQUAL").ToBe(expected := '>=');
 
 // Parse comparison operators and synonyms
-parsedComp := TOF_Workflow.WorkflowConfiguration.ParseComparisonOperator(rawOperator := '=');
+parsedComp := TOF_Workflow.WorkflowSerialization.ParseComparisonOperator(rawOperator := '=');
 assertions.ThatBool(actual := parsedComp = TOF_Workflow.COMPARISON_OPERATOR.EQUAL, message := "Parse =").IsTrue();
 
-parsedComp := TOF_Workflow.WorkflowConfiguration.ParseComparisonOperator(rawOperator := '==');
+parsedComp := TOF_Workflow.WorkflowSerialization.ParseComparisonOperator(rawOperator := '==');
 assertions.ThatBool(actual := parsedComp = TOF_Workflow.COMPARISON_OPERATOR.EQUAL, message := "Parse ==").IsTrue();
 
-parsedComp := TOF_Workflow.WorkflowConfiguration.ParseComparisonOperator(rawOperator := '<>');
+parsedComp := TOF_Workflow.WorkflowSerialization.ParseComparisonOperator(rawOperator := '<>');
 assertions.ThatBool(
 	actual := parsedComp = TOF_Workflow.COMPARISON_OPERATOR.NOT_EQUAL,
 	message := "Parse <>"
 ).IsTrue();
 
-parsedComp := TOF_Workflow.WorkflowConfiguration.ParseComparisonOperator(rawOperator := '!=');
+parsedComp := TOF_Workflow.WorkflowSerialization.ParseComparisonOperator(rawOperator := '!=');
 assertions.ThatBool(
 	actual := parsedComp = TOF_Workflow.COMPARISON_OPERATOR.NOT_EQUAL,
 	message := "Parse !="
 ).IsTrue();
 
-parsedComp := TOF_Workflow.WorkflowConfiguration.ParseComparisonOperator(rawOperator := '<');
+parsedComp := TOF_Workflow.WorkflowSerialization.ParseComparisonOperator(rawOperator := '<');
 assertions.ThatBool(
 	actual := parsedComp = TOF_Workflow.COMPARISON_OPERATOR.LESS_THAN,
 	message := "Parse <"
 ).IsTrue();
 
-parsedComp := TOF_Workflow.WorkflowConfiguration.ParseComparisonOperator(rawOperator := '<=');
+parsedComp := TOF_Workflow.WorkflowSerialization.ParseComparisonOperator(rawOperator := '<=');
 assertions.ThatBool(
 	actual := parsedComp = TOF_Workflow.COMPARISON_OPERATOR.LESS_THAN_OR_EQUAL,
 	message := "Parse <="
 ).IsTrue();
 
-parsedComp := TOF_Workflow.WorkflowConfiguration.ParseComparisonOperator(rawOperator := '>');
+parsedComp := TOF_Workflow.WorkflowSerialization.ParseComparisonOperator(rawOperator := '>');
 assertions.ThatBool(
 	actual := parsedComp = TOF_Workflow.COMPARISON_OPERATOR.GREATER_THAN,
 	message := "Parse >"
 ).IsTrue();
 
-parsedComp := TOF_Workflow.WorkflowConfiguration.ParseComparisonOperator(rawOperator := '>=');
+parsedComp := TOF_Workflow.WorkflowSerialization.ParseComparisonOperator(rawOperator := '>=');
 assertions.ThatBool(
 	actual := parsedComp = TOF_Workflow.COMPARISON_OPERATOR.GREATER_THAN_OR_EQUAL,
 	message := "Parse >="
@@ -3879,7 +3902,7 @@ assertions.ThatBool(
 // Invalid comparison operator
 caught := FALSE;
 __TRY
-	parsedComp := TOF_Workflow.WorkflowConfiguration.ParseComparisonOperator(rawOperator := 'INVALID');
+	parsedComp := TOF_Workflow.WorkflowSerialization.ParseComparisonOperator(rawOperator := 'INVALID');
 __CATCH(exceptionCode)
 	exception := TOF_Core.ExceptionManager.GetLastException(
 		exceptionCode := exceptionCode,
@@ -3892,53 +3915,53 @@ __ENDTRY
 assertions.ThatBool(actual := caught, message := "Unknown comparison operator must raise").IsTrue();
 
 // Format logical operators
-formattedOperator := TOF_Workflow.WorkflowConfiguration.FormatLogicalOperator(
+formattedOperator := TOF_Workflow.WorkflowSerialization.FormatLogicalOperator(
 	logicalOperator := TOF_Workflow.LOGICAL_OPERATOR.CONJUNCTION
 );
 assertions.ThatString(actual := formattedOperator, message := "Format CONJUNCTION").ToBe(expected := 'AND');
-formattedOperator := TOF_Workflow.WorkflowConfiguration.FormatLogicalOperator(
+formattedOperator := TOF_Workflow.WorkflowSerialization.FormatLogicalOperator(
 	logicalOperator := TOF_Workflow.LOGICAL_OPERATOR.DISJUNCTION
 );
 assertions.ThatString(actual := formattedOperator, message := "Format DISJUNCTION").ToBe(expected := 'OR');
 
 // Parse logical operators
-parsedLog := TOF_Workflow.WorkflowConfiguration.ParseLogicalOperator(rawOperator := 'AND');
+parsedLog := TOF_Workflow.WorkflowSerialization.ParseLogicalOperator(rawOperator := 'AND');
 assertions.ThatBool(actual := parsedLog = TOF_Workflow.LOGICAL_OPERATOR.CONJUNCTION, message := "Parse AND").IsTrue();
 
-parsedLog := TOF_Workflow.WorkflowConfiguration.ParseLogicalOperator(rawOperator := 'and');
+parsedLog := TOF_Workflow.WorkflowSerialization.ParseLogicalOperator(rawOperator := 'and');
 assertions.ThatBool(
 	actual := parsedLog = TOF_Workflow.LOGICAL_OPERATOR.CONJUNCTION,
 	message := "Parse and lowercase"
 ).IsTrue();
 
-parsedLog := TOF_Workflow.WorkflowConfiguration.ParseLogicalOperator(rawOperator := 'AND_THEN');
+parsedLog := TOF_Workflow.WorkflowSerialization.ParseLogicalOperator(rawOperator := 'AND_THEN');
 assertions.ThatBool(
 	actual := parsedLog = TOF_Workflow.LOGICAL_OPERATOR.CONJUNCTION,
 	message := "Parse AND_THEN"
 ).IsTrue();
 
-parsedLog := TOF_Workflow.WorkflowConfiguration.ParseLogicalOperator(rawOperator := 'and_then');
+parsedLog := TOF_Workflow.WorkflowSerialization.ParseLogicalOperator(rawOperator := 'and_then');
 assertions.ThatBool(
 	actual := parsedLog = TOF_Workflow.LOGICAL_OPERATOR.CONJUNCTION,
 	message := "Parse and_then lowercase"
 ).IsTrue();
 
-parsedLog := TOF_Workflow.WorkflowConfiguration.ParseLogicalOperator(rawOperator := 'OR');
+parsedLog := TOF_Workflow.WorkflowSerialization.ParseLogicalOperator(rawOperator := 'OR');
 assertions.ThatBool(actual := parsedLog = TOF_Workflow.LOGICAL_OPERATOR.DISJUNCTION, message := "Parse OR").IsTrue();
 
-parsedLog := TOF_Workflow.WorkflowConfiguration.ParseLogicalOperator(rawOperator := 'or');
+parsedLog := TOF_Workflow.WorkflowSerialization.ParseLogicalOperator(rawOperator := 'or');
 assertions.ThatBool(
 	actual := parsedLog = TOF_Workflow.LOGICAL_OPERATOR.DISJUNCTION,
 	message := "Parse or lowercase"
 ).IsTrue();
 
-parsedLog := TOF_Workflow.WorkflowConfiguration.ParseLogicalOperator(rawOperator := 'OR_ELSE');
+parsedLog := TOF_Workflow.WorkflowSerialization.ParseLogicalOperator(rawOperator := 'OR_ELSE');
 assertions.ThatBool(
 	actual := parsedLog = TOF_Workflow.LOGICAL_OPERATOR.DISJUNCTION,
 	message := "Parse OR_ELSE"
 ).IsTrue();
 
-parsedLog := TOF_Workflow.WorkflowConfiguration.ParseLogicalOperator(rawOperator := 'or_else');
+parsedLog := TOF_Workflow.WorkflowSerialization.ParseLogicalOperator(rawOperator := 'or_else');
 assertions.ThatBool(
 	actual := parsedLog = TOF_Workflow.LOGICAL_OPERATOR.DISJUNCTION,
 	message := "Parse or_else lowercase"
@@ -3947,7 +3970,7 @@ assertions.ThatBool(
 // Invalid logical operator
 caught := FALSE;
 __TRY
-	parsedLog := TOF_Workflow.WorkflowConfiguration.ParseLogicalOperator(rawOperator := 'XOR');
+	parsedLog := TOF_Workflow.WorkflowSerialization.ParseLogicalOperator(rawOperator := 'XOR');
 __CATCH(exceptionCode)
 	exception := TOF_Core.ExceptionManager.GetLastException(
 		exceptionCode := exceptionCode,
@@ -3961,7 +3984,7 @@ assertions.ThatBool(actual := caught, message := "Unknown logical operator must 
 
 caught := FALSE;
 __TRY
-	parsedLog := TOF_Workflow.WorkflowConfiguration.ParseLogicalOperator(rawOperator := 'AND_');
+	parsedLog := TOF_Workflow.WorkflowSerialization.ParseLogicalOperator(rawOperator := 'AND_');
 __CATCH(exceptionCode)
 	exception := TOF_Core.ExceptionManager.GetLastException(
 		exceptionCode := exceptionCode,
@@ -3975,7 +3998,7 @@ assertions.ThatBool(actual := caught, message := "Removed AND_ operator must rai
 
 caught := FALSE;
 __TRY
-	parsedLog := TOF_Workflow.WorkflowConfiguration.ParseLogicalOperator(rawOperator := 'OR_');
+	parsedLog := TOF_Workflow.WorkflowSerialization.ParseLogicalOperator(rawOperator := 'OR_');
 __CATCH(exceptionCode)
 	exception := TOF_Core.ExceptionManager.GetLastException(
 		exceptionCode := exceptionCode,
@@ -3986,6 +4009,46 @@ __CATCH(exceptionCode)
 	caught := __QUERYINTERFACE(exception, configurationError);
 __ENDTRY
 assertions.ThatBool(actual := caught, message := "Removed OR_ operator must raise").IsTrue();
+
+// Case-insensitive IEC type parsing with canonical uppercase formatting
+parsedType := TOF_Workflow.WorkflowSerialization.ParseIecTypeName(typeName := 'bool');
+assertions.ThatBool(
+	actual := parsedType.TypeClass = __SYSTEM.TYPE_CLASS.TYPE_BOOL AND_THEN parsedType.diSize = 1,
+	message := "Parse lowercase bool"
+).IsTrue();
+formattedType := TOF_Workflow.WorkflowSerialization.FormatIecTypeName(
+	typeClass := parsedType.TypeClass,
+	size := TO_UDINT(parsedType.diSize)
+);
+assertions.ThatString(actual := formattedType, message := "Format BOOL uppercase").ToBe(expected := 'BOOL');
+
+parsedType := TOF_Workflow.WorkflowSerialization.ParseIecTypeName(typeName := 'dint');
+assertions.ThatBool(
+	actual := parsedType.TypeClass = __SYSTEM.TYPE_CLASS.TYPE_DINT AND_THEN parsedType.diSize = 4,
+	message := "Parse lowercase dint"
+).IsTrue();
+
+parsedType := TOF_Workflow.WorkflowSerialization.ParseIecTypeName(typeName := 'string(16)');
+assertions.ThatBool(
+	actual := parsedType.TypeClass = __SYSTEM.TYPE_CLASS.TYPE_STRING AND_THEN parsedType.diSize = 17,
+	message := "Parse lowercase string(16)"
+).IsTrue();
+formattedType := TOF_Workflow.WorkflowSerialization.FormatIecTypeName(
+	typeClass := parsedType.TypeClass,
+	size := TO_UDINT(parsedType.diSize)
+);
+assertions.ThatString(actual := formattedType, message := "Format STRING(16) uppercase").ToBe(expected := 'STRING(16)');
+
+parsedType := TOF_Workflow.WorkflowSerialization.ParseIecTypeName(typeName := 'WString(8)');
+assertions.ThatBool(
+	actual := parsedType.TypeClass = __SYSTEM.TYPE_CLASS.TYPE_WSTRING AND_THEN parsedType.diSize = 18,
+	message := "Parse mixed-case WString(8)"
+).IsTrue();
+formattedType := TOF_Workflow.WorkflowSerialization.FormatIecTypeName(
+	typeClass := parsedType.TypeClass,
+	size := TO_UDINT(parsedType.diSize)
+);
+assertions.ThatString(actual := formattedType, message := "Format WSTRING(8) uppercase").ToBe(expected := 'WSTRING(8)');
 
 TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();]]></ST>
       </Implementation>
@@ -6352,7 +6415,17 @@ assertions.ThatBool(
 	message := "Local lookup must retain activity storage"
 ).IsTrue();
 found := _LookupCondition.TryGetVariable(name := 'Missing', variable => resolved);
-assertions.ThatBool(actual := found, message := "Missing variables are a normal Try failure").IsFalse();]]></ST>
+assertions.ThatBool(actual := found, message := "Missing variables are a normal Try failure").IsFalse();
+found := _LookupChild.TryGetVariable(name := 'shared', variable => resolved);
+assertions.ThatBool(
+	actual := found AND_THEN resolved.Address = ADR(_LookupParentValue),
+	message := "Activity lookup must match variable names ASCII case-insensitively"
+).IsTrue();
+found := _LookupCondition.TryGetVariable(name := 'LOCAL', variable => resolved);
+assertions.ThatBool(
+	actual := found AND_THEN resolved.Address = ADR(_LookupChildValue),
+	message := "Condition lookup must match variable names ASCII case-insensitively"
+).IsTrue();]]></ST>
       </Implementation>
     </Method>
     <Method Name="testWorkflowConfiguredContract" Id="{67d4e296-0e55-44a3-85b1-40c794b04234}" FolderPath="Service methods\">

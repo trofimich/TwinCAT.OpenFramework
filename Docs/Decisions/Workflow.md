@@ -892,3 +892,46 @@ New field placement rule: shared node-header, literal, dependency-binding and cr
 (for example, ADS fields in `AdsVariableActivity`). Do not add element-private fields to `WorkflowConfiguration`;
 custom elements define local constants. Keep values unchanged when extracting constants; do not change
 `FORMAT_VERSION` for a literal-only refactor.
+
+
+## 2026-12-24. Simplification of `TOF_Workflow` interfaces and serialization naming
+
+The owner approved simplifying `TOF_Workflow` for readability without changing runtime behavior or the JSON v1
+recipe format:
+
+- **`WorkflowLifecycleObject`** (renamed from `StatefulWorkflowObject`): explicitly `IMPLEMENTS IWorkflowLifecycle,
+  IVariableScope` and declares the 8 previously missing `IWorkflowLifecycle` members (`RequestStart`,
+  `RequestSuspend`, `RequestCancel`, `RequestReset`, `StartingAllowed`, `SuspendingAllowed`, `CancellingAllowed`,
+  `ResettingAllowed`) as `ABSTRACT`.
+- **`IVariableScope`**: merges `IExternalVariableBinder`, `IOwnedVariableScope`, and
+  `IWorkflowLifecycle.TryGetVariable` into one cohesive interface (8 methods backed by `_VariableScope`).
+  `IWorkflow` extends `IWorkflowLifecycle, IVariableScope`; `IActivity` extends `IWorkflowElement,
+  IWorkflowLifecycle, IVariableScope`. `ICondition.TryGetVariable` remains on `ICondition` (conditions have no
+  own variables or PLC bindings).
+- **Merged recipe binding targets**: `IWorkflowTaskBindingTarget.BindTask` moved into `IInvokeTaskActivity` and
+  `IWorkflowComparerBindingTarget.BindComparer` moved into `ICompareVariableCondition` (zero external uses
+  outside `TOF_Workflow`; resulting interfaces remain small and cohesive).
+- **Renames**: `IWorkflowVariableBinder` -> `IWorkflowLoadVariableBinder` (distinguishes one-shot load callback
+  from variable scope), `IWorkflowDependencyFactory` -> `IWorkflowObjectFactory`, `WorkflowConfiguration` ->
+  `WorkflowSerialization`. `WorkflowLoader`, `IWorkflowDeserializationContext`, `IWorkflowElementFactory`,
+  `IWorkflowDependencyResolver`, `WorkflowConfigurationException`, `VariableScope` (internal), and
+  `IWorkflowRebindTarget` (hidden internal) keep their names.
+- All cross-library `TOF_Core` serialization contracts updated to `ISerializable`, `IDeserializationContext`,
+  `ISerializationReader`, `ISerializationWriter`, `SERIALIZATION_NODE`, `SERIALIZATION_VALUE_TYPE`, and
+  `SerializationValueTypes`.
+
+## 2026-12-24. ASCII case-insensitive workflow variable names and IEC type parsing
+
+The owner approved making workflow variable names and elementary IEC type parsing case-insensitive while keeping
+qualified element/dependency type names, JSON field names, and `IWorkflowDependencyResolver.FindExternalDependency`
+keys unchanged:
+
+- **`AsciiCaseInsensitiveKeyComparer`**: internal stateless `IEqualityComparer` in `Variables/Internal/` used by
+  `VariableScope._Variables` (`Dictionary<0>`) and `VariableScope.TryRebindPlcVariable`. Folds only ASCII letters
+  (`A`–`Z` to `a`–`z`) with FNV-1a hashing and zero dynamic allocations; non-ASCII UTF-8 bytes stay byte-exact.
+  The originally declared key casing is preserved for enumeration, JSON serialization, and diagnostics. Names
+  differing only by ASCII case are treated as duplicates within the same scope.
+- **`WorkflowSerialization.ParseIecTypeName`**: normalizes input with `Tc2_Utilities.F_ToUCase`, matching
+  `ParseComparisonOperator` and `ParseLogicalOperator`. `FormatIecTypeName` continues writing canonical uppercase.
+- **Unchanged**: qualified element/dependency type names (`TOF_Workflow.*`), JSON member names, and external
+  dependency resolver keys.

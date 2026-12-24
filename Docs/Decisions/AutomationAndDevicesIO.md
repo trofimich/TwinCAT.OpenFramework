@@ -59,3 +59,32 @@ The owner approved extending LightsStateName to full INTERSECTION_LIGHTS_STATE n
 - Alternatives considered: migrating both reasons and the full Stop/SetOperationalState/guard pipeline to
   `ERROR_MESSAGE` (rejected as a broader breaking API and memory change without a current need for longer
   operational reasons), and keeping `WSTRING(255)` (rejected because long guard reasons lost the path suffix).
+
+## 2026-12-24. Orthogonal `Enabled` and `OperationalState` hierarchy invariants
+
+**Status.** The owner approved the behavior in chat; implemented in source code.
+
+- `OperationalState` and `Enabled` follow two explicit axes:
+  - **Stop-latch axis (`OperationalState`):** transitions into `STOPPED` (`Stop`, runtime fault reactions, parent
+    cascade, and the `advanceStoppedChildren` safety guard for `WORKING` children) always ignore `Enabled`.
+    Direct child `Reset` is rejected when `Parent.OperationalState <> OPERATIONAL_STATE.WORKING` (blocking
+    `INITIALIZING`, `STOPPED`, and `INVALID`) without clearing `Error`, changing `OperationalStateReason`, or
+    invoking reset hooks, recording `"Parent component (<Name>) is <State>"` in `ResetBlockReason`; post-hook
+    rechecks enforce the same condition. Parent `IResetInterlock` guards remain excluded from direct child
+    `Reset` per the 2026-12-22 decision.
+  - **Parent-orchestrated `Reset`:** because a branch remains `STOPPED` until its children and reset hooks
+    succeed, `BranchAutomationComponent.Reset` invokes children via the hidden internal interface
+    `IChildResetTarget.ResetFromParent`, bypassing only the parent-state check without changing public
+    `IAutomationComponent`.
+  - **Execution/bypass axis (`Enabled`):** `InputLeafAutomationComponent.ProcessInput`,
+    `OutputLeafAutomationComponent.ProcessOutput`, `InputOutputLeafAutomationComponent.ProcessInput`/`ProcessOutput`,
+    and `CompositeAutomationComponent.ProcessInput`/`ProcessOutput` enforce `Enabled` themselves (and
+    `Composite` rechecks `Enabled` during traversal before each child and `OnAfterChildren*`). Controller
+    cycle-service hooks, events, `RequestActionAdmission`, and startup `Initialize` remain independent of
+    `Enabled`. Upward `Enable(includeChildren := FALSE)` propagation is retained to maintain the tree invariant
+    `child.Enabled => parent.Enabled`.
+- Alternatives considered: rejecting direct child `Reset` only when `Parent.OperationalState = STOPPED`
+  (rejected because `INITIALIZING` and `INVALID` parents must not host directly reset `WORKING` children),
+  keeping the cyclic `advanceStoppedChildren` guard as the sole enforcement (rejected because it allowed a
+  spurious `STOPPED -> WORKING -> STOPPED` cycle), and adding a parameter to public `IAutomationComponent.Reset`
+  (rejected to preserve the public contract).

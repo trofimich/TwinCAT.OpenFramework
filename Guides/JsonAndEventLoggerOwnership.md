@@ -1,7 +1,7 @@
 # JSON and EventLogger: task ownership
 
-`TOF_JSON.AutomaticJsonSerializer`, `TOF_JSON.JsonConfigurationReader`,
-`TOF_JSON.JsonConfigurationWriter`, `TOF_Core.FixedEventLoggerMessage`,
+`TOF_JSON.AutomaticJsonSerializer`, `TOF_JSON.JsonSerializationReader`,
+`TOF_JSON.JsonSerializationWriter`, `TOF_Core.FixedEventLoggerMessage`,
 `TOF_Core.ConfigurableEventLoggerMessage`, `TOF_Core.FixedEventLoggerAlarm`,
 `TOF_Core.ConfigurableEventLoggerAlarm`, `TOF_Core.FixedAlarmGroup<N>`, and
 `TOF_Core.ConfigurableAlarmGroup<N>` must each be used by **one PLC task only**. Every method call, property read/write, initialization,
@@ -18,8 +18,8 @@ end-of-cycle exception cleanup (`ExceptionManager.Cleanup()`,
 `DynamicMemoryManager.RaiseIfAllocationFailed()` outside `__TRY`/`__CATCH` recovery
 blocks (`AutomationRunner` handles this automatically if you use it).
 
-Use `AutomaticJsonSerializer` for a typed PLC data snapshot. Use the configuration
-reader and writer for a component's explicit `IConfigurationSerializable` contract.
+Use `AutomaticJsonSerializer` for a typed PLC data snapshot. Use the serialization
+reader and writer for a component's explicit `ISerializable` contract.
 The reader's nodes belong to its current document and expire at the next `Parse`.
 Consume output only after successful conversion. A successful EventLogger send
 reports native acceptance for that call. The event instance stays with its owning task.
@@ -183,16 +183,18 @@ that add instance fields must override `ClassName`, `NamespaceName`, and `SelfSi
 
 ## Operator alarms and alarm groups
 
-`FixedEventLoggerAlarm` and `ConfigurableEventLoggerAlarm` implement `IAlarm` over
+`FixedEventLoggerAlarm` and `ConfigurableEventLoggerAlarm` implement `IEventLoggerAlarm` (extending `IAlarm`) over
 `AbstractEventLoggerAlarm`, wrapping `Tc3_EventLogger.FB_TcAlarm` with idempotent
 ISA-18.2 transitions (`Raise`, `Clear`, `Confirm`, `SetCondition`, and their `Try*`
-variants), `I_TcArguments` and JSON attribute helpers, and Online Change reattachment
+variants), `I_TcArguments` and JSON attribute helpers, `Enabled` (default `TRUE`; setting
+`FALSE` suppresses only new raises without hiding already active or unconfirmed occurrences),
+and Online Change reattachment
 (`FB_exit` sets a reattach flag when `bInCopyCode` is `TRUE`, and `FB_reinit` calls
 `FB_TcEventLogger.GetAlarmEx` with a `CreateEx` fallback). Unconfigured
 `ConfigurableEventLoggerAlarm` instances fail fast with `InvalidStateException` (or
-`FALSE` in `Try*`), including `SetCondition(isActive := FALSE)`. Active or unconfirmed
-alarms cannot be reconfigured or manually released until cleared and confirmed so native
-alarms are not orphaned in the EventLogger service.
+`FALSE` in `Try*`), including `SetCondition(isActive := FALSE)` and even when `Enabled = FALSE`.
+Active or unconfirmed alarms cannot be reconfigured or manually released until cleared and
+confirmed so native alarms are not orphaned in the EventLogger service.
 
 `FixedAlarmGroup<ALARM_COUNT>` (`ABSTRACT` over `AbstractAlarmGroup`, implementing `IAlarmGroup`) lets a concrete
 alarm-catalog FB declare its own persistent alarm fields and expose them through `PROTECTED Alarms` without
@@ -203,7 +205,9 @@ interface arrays for Online Change). `ConfigurableAlarmGroup<ALARM_CAPACITY>` (c
 Defaults enforce strict two-step ISA-18.2 reset interlocking (`MinimumBlockingSeverity := TcEventSeverity.Error`,
 `RequireConfirmationBeforeReset := TRUE`): physically raised blocking alarms always block reset
 (`CanResetEquipment = FALSE`), and cleared unconfirmed blocking alarms (fleeting alarms) continue blocking reset
-until `Confirm` unless `RequireConfirmationBeforeReset` is set to `FALSE`. `TryConfirmAll` and `TryClearAll`
+until `Confirm` unless `RequireConfirmationBeforeReset` is set to `FALSE`. Use
+`IAlarmGroup.CheckResetPermission(blockReason)` inside `IResetInterlock.CheckResetPermission` to return a summary
+diagnostic and fail closed on missing storage, null slots, or unconfigured `IEventLoggerAlarm` slots. `TryConfirmAll` and `TryClearAll`
 continue traversing remaining slots after a non-OOM `FALSE` result or null slot so healthy alarms still progress.
 `ClearRegistrations` on `IConfigurableAlarmGroup` only drops references inside the group without clearing or
 releasing the alarms.

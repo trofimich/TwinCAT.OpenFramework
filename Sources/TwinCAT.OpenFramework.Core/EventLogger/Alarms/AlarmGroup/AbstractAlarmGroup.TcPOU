@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="AbstractAlarmGroup" Id="{f4719aa7-cb6a-4d38-b539-54b9cd1c2152}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -46,6 +46,28 @@ PROPERTY FINAL CanResetEquipment : BOOL]]></Declaration>
         </Implementation>
       </Get>
     </Property>
+    <Method Name="CheckResetPermission" Id="{637e285d-8a59-470a-9838-6dff9c97f7a7}">
+      <Declaration><![CDATA[(*!
+<summary>Reports whether equipment reset is permitted and supplies a summary reason on denial.</summary>
+<description>
+Returns TRUE when all slots are valid, configured, and free of reset-blocking alarms. Returns FALSE
+(fail-closed) and writes a non-blank English diagnostic to blockReason when backing storage is missing, a slot
+is null, an IEventLoggerAlarm slot is not configured, slot inspection raises a non-terminal exception, or one or
+more alarms block reset. Terminal allocation failure propagates to the task boundary.
+</description>
+<param name="blockReason">Receives the denial reason when FALSE; meaningful only when FALSE.</param>
+*)
+METHOD FINAL CheckResetPermission : BOOL
+VAR_IN_OUT
+	blockReason : WSTRING(255);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[CheckResetPermission := evaluateResetPermission(
+	writeReason := TRUE,
+	blockReason := blockReason
+);]]></ST>
+      </Implementation>
+    </Method>
     <Method Name="ClearAll" Id="{da00590d-561c-4d48-a469-d1dd124d3b23}">
       <Declaration><![CDATA[(*!
 <summary>Calls Clear on every alarm in group order.</summary>
@@ -328,31 +350,46 @@ END_FOR]]></ST>
         </Implementation>
       </Get>
     </Property>
-    <Property Name="HasResetBlockingAlarms" Id="{87b889fa-7a71-4192-b2c3-7374ddc8b9ac}">
-      <Declaration><![CDATA[(*!
-<summary>Reports whether any alarm currently blocks equipment reset.</summary>
-<description>
-An alarm blocks reset when its Severity is at least MinimumBlockingSeverity and it is raised, or when
-RequireConfirmationBeforeReset is TRUE and it is waiting for confirmation. Also returns TRUE (fail-closed)
-when a non-empty group has missing alarm storage, a null slot, or fails while inspecting slots.
-</description>
-*)
-{attribute 'monitoring' := 'call'}
-PROPERTY FINAL HasResetBlockingAlarms : BOOL]]></Declaration>
-      <Get Name="Get" Id="{c5a9fd21-636a-4b91-b7ea-b78d0028846c}">
-        <Declaration><![CDATA[VAR
+    <Method Name="evaluateResetPermission" Id="{9ce21e6d-82f8-4f13-a237-607031850002}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Evaluates reset blocking across all slots; writes diagnostic text only when writeReason is TRUE. *)
+METHOD PRIVATE evaluateResetPermission : BOOL
+VAR_INPUT
+	writeReason : BOOL;
+END_VAR
+VAR_IN_OUT
+	blockReason : WSTRING(255);
+END_VAR
+VAR
 	i : INT;
 	alarmCount : INT_LENGTH;
 	currentAlarm : IAlarm;
+	eventLoggerAlarm : IEventLoggerAlarm;
+	isRaised : BOOL;
+	isWaitingForConfirmation : BOOL;
+	currentSeverity : Global.TcEventSeverity;
+	blockingCount : INT;
+	raisedCount : INT;
+	unconfirmedCount : INT;
+	highestSeverity : Global.TcEventSeverity;
+	firstIndex : INT;
+	firstAlarm : IAlarm;
+	firstIsRaised : BOOL;
 END_VAR]]></Declaration>
-        <Implementation>
-          <ST><![CDATA[__TRY
+      <Implementation>
+        <ST><![CDATA[IF writeReason THEN
+	blockReason := WideStrings.EMPTY;
+END_IF
+
+__TRY
 	alarmCount := Count;
 
 	IF alarmCount > 0
 		AND_THEN NOT HasAlarmStorage()
 	THEN
-		HasResetBlockingAlarms := TRUE;
+		IF writeReason THEN
+			blockReason := "Alarm group storage is missing";
+		END_IF
+
 		RETURN;
 	END_IF
 
@@ -360,23 +397,185 @@ END_VAR]]></Declaration>
 		currentAlarm := GetAlarmSlot(index := i);
 
 		IF currentAlarm = 0 THEN
-			HasResetBlockingAlarms := TRUE;
+			IF writeReason THEN
+				blockReason := WideStrings.Concat255("Alarm slot [", TO_WSTRING(i), "] is null");
+			END_IF
+
 			RETURN;
 		END_IF
 
-		IF TO_INT(currentAlarm.Severity) >= TO_INT(_MinimumBlockingSeverity)
-			AND_THEN (
-				currentAlarm.IsRaised
-				OR_ELSE (_RequireConfirmationBeforeReset AND_THEN currentAlarm.IsWaitingForConfirmation)
-			)
+		IF __QUERYINTERFACE(currentAlarm, eventLoggerAlarm)
+			AND_THEN NOT eventLoggerAlarm.IsConfigured
 		THEN
-			HasResetBlockingAlarms := TRUE;
+			IF writeReason THEN
+				blockReason := WideStrings.Concat255("Alarm slot [", TO_WSTRING(i), "] is not configured");
+			END_IF
+
 			RETURN;
 		END_IF
+
+		isRaised := currentAlarm.IsRaised;
+		isWaitingForConfirmation := _RequireConfirmationBeforeReset
+			AND_THEN currentAlarm.IsWaitingForConfirmation;
+		currentSeverity := currentAlarm.Severity;
+
+		IF TO_INT(currentSeverity) >= TO_INT(_MinimumBlockingSeverity)
+			AND_THEN (isRaised OR_ELSE isWaitingForConfirmation)
+		THEN
+			IF NOT writeReason THEN
+				RETURN;
+			END_IF
+
+			blockingCount := blockingCount + 1;
+
+			IF isRaised THEN
+				raisedCount := raisedCount + 1;
+			ELSE
+				unconfirmedCount := unconfirmedCount + 1;
+			END_IF
+
+			IF blockingCount = 1 THEN
+				firstIndex := i;
+				firstAlarm := currentAlarm;
+				firstIsRaised := isRaised;
+				highestSeverity := currentSeverity;
+			ELSIF TO_INT(currentSeverity) > TO_INT(highestSeverity) THEN
+				highestSeverity := currentSeverity;
+			END_IF
+		END_IF
 	END_FOR
+
+	IF blockingCount = 0 THEN
+		evaluateResetPermission := TRUE;
+		RETURN;
+	END_IF
+
+	formatResetBlockReason(
+		blockingCount := blockingCount,
+		raisedCount := raisedCount,
+		unconfirmedCount := unconfirmedCount,
+		highestSeverity := highestSeverity,
+		firstIndex := firstIndex,
+		firstAlarm := firstAlarm,
+		firstIsRaised := firstIsRaised,
+		blockReason := blockReason
+	);
 __CATCH
-	HasResetBlockingAlarms := TRUE;
+	DynamicMemoryManager.RaiseIfAllocationFailed();
+
+	IF writeReason THEN
+		blockReason := "Alarm group inspection failed";
+	END_IF
+
+	evaluateResetPermission := FALSE;
 __ENDTRY]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="formatResetBlockReason" Id="{ed060d6d-b314-497e-a1d0-673e96d19e3e}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Formats a summary English denial reason for one or more blocking alarms. *)
+METHOD PRIVATE formatResetBlockReason
+VAR_INPUT
+	blockingCount : INT;
+	raisedCount : INT;
+	unconfirmedCount : INT;
+	highestSeverity : Global.TcEventSeverity;
+	firstIndex : INT;
+	firstAlarm : IAlarm;
+	firstIsRaised : BOOL;
+END_VAR
+VAR_IN_OUT
+	blockReason : WSTRING(255);
+END_VAR
+VAR
+	eventLoggerAlarm : IEventLoggerAlarm;
+	eventEntry : REFERENCE TO Global.TcEventEntry;
+	eventIdSuffix : WSTRING(32);
+	severityText : WSTRING(16);
+	stateText : WSTRING(16);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF firstAlarm <> 0
+	AND_THEN __QUERYINTERFACE(firstAlarm, eventLoggerAlarm)
+THEN
+	eventEntry REF= eventLoggerAlarm.EventEntry;
+
+	IF __ISVALIDREF(eventEntry) THEN
+		eventIdSuffix := WideStrings.Concat255(" id=", TO_WSTRING(eventEntry.nEventId));
+	END_IF
+END_IF
+
+CASE highestSeverity OF
+	Global.TcEventSeverity.Verbose:
+		severityText := "Verbose";
+
+	Global.TcEventSeverity.Info:
+		severityText := "Info";
+
+	Global.TcEventSeverity.Warning:
+		severityText := "Warning";
+
+	Global.TcEventSeverity.Error:
+		severityText := "Error";
+
+	Global.TcEventSeverity.Critical:
+		severityText := "Critical";
+ELSE
+	severityText := TO_WSTRING(TO_INT(highestSeverity));
+END_CASE
+
+IF blockingCount = 1 THEN
+	stateText := SEL(firstIsRaised, "unconfirmed", "raised");
+
+	blockReason := WideStrings.ConcatFit255(
+		"Alarm [",
+		TO_WSTRING(firstIndex),
+		"]",
+		eventIdSuffix,
+		" (",
+		severityText,
+		", ",
+		stateText,
+		")"
+	);
+ELSE
+	blockReason := WideStrings.ConcatFit255(
+		TO_WSTRING(blockingCount),
+		" blocking alarms (",
+		TO_WSTRING(raisedCount),
+		" raised, ",
+		TO_WSTRING(unconfirmedCount),
+		" unconfirmed; highest: ",
+		severityText,
+		"; first: [",
+		TO_WSTRING(firstIndex),
+		"]",
+		eventIdSuffix,
+		")"
+	);
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="HasResetBlockingAlarms" Id="{87b889fa-7a71-4192-b2c3-7374ddc8b9ac}">
+      <Declaration><![CDATA[(*!
+<summary>Reports whether any alarm currently blocks equipment reset.</summary>
+<description>
+An alarm blocks reset when its Severity is at least MinimumBlockingSeverity and it is raised, or when
+RequireConfirmationBeforeReset is TRUE and it is waiting for confirmation. Also returns TRUE (fail-closed)
+when a non-empty group has missing alarm storage, a null slot, an unconfigured IEventLoggerAlarm slot, or
+fails while inspecting slots. Terminal allocation failure propagates to the task boundary.
+</description>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL HasResetBlockingAlarms : BOOL]]></Declaration>
+      <Get Name="Get" Id="{c5a9fd21-636a-4b91-b7ea-b78d0028846c}">
+        <Declaration><![CDATA[VAR
+	unusedReason : WSTRING(255);
+END_VAR]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[HasResetBlockingAlarms := NOT evaluateResetPermission(
+	writeReason := FALSE,
+	blockReason := unusedReason
+);]]></ST>
         </Implementation>
       </Get>
     </Property>

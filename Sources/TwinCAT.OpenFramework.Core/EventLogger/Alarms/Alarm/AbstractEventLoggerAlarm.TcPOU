@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="AbstractEventLoggerAlarm" Id="{8e7594d4-6050-42c7-a834-f35c1ca17a6c}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -28,6 +28,8 @@ FUNCTION_BLOCK ABSTRACT AbstractEventLoggerAlarm EXTENDS Object IMPLEMENTS IEven
 VAR
 	{attribute 'hide'}
 	_Configured : BOOL;
+	{attribute 'hide'}
+	_Enabled : BOOL := TRUE;
 	{attribute 'hide'}
 	_Created : BOOL;
 	{attribute 'hide'}
@@ -309,6 +311,31 @@ END_IF]]></ST>
         </Implementation>
       </Get>
     </Property>
+    <Property Name="Enabled" Id="{e46fa4d4-2a45-4840-b96f-1bbc04252562}">
+      <Declaration><![CDATA[(*!
+<summary>Gets or sets whether new alarm raises are enabled.</summary>
+<description>
+Defaults to TRUE. Setting Enabled to FALSE suppresses only new Raise, TryRaise, SetCondition(TRUE), and
+TrySetCondition(TRUE) transitions without creating a native handle. An alarm that is already raised or waiting
+for confirmation remains active/unconfirmed and continues to block reset until cleared and confirmed.
+Orthogonal to IsConfigured: unconfigured alarms still fail fast even when Enabled is FALSE.
+</description>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL Enabled : BOOL]]></Declaration>
+      <Get Name="Get" Id="{814c7441-d246-4923-b869-d25460f9eead}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[Enabled := _Enabled;]]></ST>
+        </Implementation>
+      </Get>
+      <Set Name="Set" Id="{a9ec9bd5-1fae-414e-806d-2a1a91c1fd15}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[_Enabled := Enabled;]]></ST>
+        </Implementation>
+      </Set>
+    </Property>
     <Method Name="EnsureConfigured" Id="{f193ca4d-c927-47af-a585-2cf3f535cbc2}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*!
 <summary>Raises InvalidStateException when this alarm has not been configured yet.</summary>
@@ -473,39 +500,6 @@ PROPERTY FINAL IsActiveOrUnconfirmed : BOOL]]></Declaration>
         </Implementation>
       </Get>
     </Property>
-    <Method Name="isBlankString255" Id="{bf7db7b6-ad7e-47b4-bf39-b22a79b12530}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(* Returns TRUE when value is empty or contains only ASCII whitespace bytes before the null terminator. *)
-METHOD PRIVATE isBlankString255 : BOOL
-VAR_INPUT
-	value : STRING(255);
-END_VAR
-VAR
-	i : INT;
-	currentByte : BYTE;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[isBlankString255 := TRUE;
-
-FOR i := 0 TO 255 DO
-	currentByte := value[i];
-
-	IF currentByte = 0 THEN
-		RETURN;
-	END_IF
-
-	IF currentByte <> 16#20
-		AND_THEN currentByte <> 16#09
-		AND_THEN currentByte <> 16#0A
-		AND_THEN currentByte <> 16#0B
-		AND_THEN currentByte <> 16#0C
-		AND_THEN currentByte <> 16#0D
-	THEN
-		isBlankString255 := FALSE;
-		RETURN;
-	END_IF
-END_FOR]]></ST>
-      </Implementation>
-    </Method>
     <Property Name="IsConfigured" Id="{7b5daace-8dba-4dba-88dc-617a3acf5078}">
       <Declaration><![CDATA[(*!
 <summary>Reports whether this alarm has valid event-entry configuration and is ready for use.</summary>
@@ -619,10 +613,11 @@ PrepareArguments := localArguments;]]></ST>
     </Method>
     <Method Name="Raise" Id="{10731f9e-351e-48f3-b9f7-ffaf91147d84}">
       <Declaration><![CDATA[(*!
-<summary>Raises the alarm when the condition is not already active.</summary>
+<summary>Raises the alarm when Enabled is TRUE and the condition is not already active.</summary>
 <description>
-Raises InvalidStateException when IsConfigured is FALSE. Idempotent while IsRaised is TRUE so cyclic calls
-do not trigger ADS_E_INVALIDSTATE or clear an existing confirmation for the same active occurrence.
+Raises InvalidStateException when IsConfigured is FALSE (even when Enabled is FALSE). Returns without creating
+a native handle when Enabled is FALSE. Idempotent while IsRaised is TRUE so cyclic calls do not trigger
+ADS_E_INVALIDSTATE or clear an existing confirmation for the same active occurrence.
 </description>
 *)
 METHOD FINAL Raise
@@ -632,6 +627,11 @@ END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[DynamicMemoryManager.RaiseIfAllocationFailed();
 EnsureConfigured();
+
+IF NOT _Enabled THEN
+	RETURN;
+END_IF
+
 ensureCreated();
 
 IF _Alarm.bRaised THEN
@@ -745,7 +745,7 @@ END_VAR]]></Declaration>
         <ST><![CDATA[DynamicMemoryManager.RaiseIfAllocationFailed();
 EnsureConfigured();
 
-IF isBlankString255(value := jsonAttribute) THEN
+IF Strings.IsNullOrWhiteSpace(stringToCheck := jsonAttribute) THEN
 	Exceptions.ThrowArgumentValueNotSupported(
 		sourceNamespaceName := NamespaceName,
 		sourceClassName := ClassName,
@@ -1082,47 +1082,53 @@ VAR
 	result : HRESULT;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF DynamicMemoryManager.HasAllocationFailed THEN
-	RETURN;
-END_IF
-
-IF _Created THEN
-	tryEnsureCreated := TRUE;
-	RETURN;
-END_IF
-
-IF _ReattachAfterOnlineChange THEN
-	result := _EventLogger.GetAlarmEx(
-		stEventEntry := _EventEntry,
-		ipSourceInfo := _SourceInfo,
-		fbAlarm := _Alarm
-	);
-
-	_ReattachAfterOnlineChange := FALSE;
-
+        <ST><![CDATA[__TRY
 	IF DynamicMemoryManager.HasAllocationFailed THEN
 		RETURN;
 	END_IF
 
-	IF result = Tc3_Module.S_OK THEN
-		_Created := TRUE;
+	IF _Created THEN
 		tryEnsureCreated := TRUE;
 		RETURN;
 	END_IF
-END_IF
 
-result := _Alarm.CreateEx(
-	stEventEntry := _EventEntry,
-	bWithConfirmation := _WithConfirmation,
-	ipSourceInfo := _SourceInfo
-);
+	IF _ReattachAfterOnlineChange THEN
+		result := _EventLogger.GetAlarmEx(
+			stEventEntry := _EventEntry,
+			ipSourceInfo := _SourceInfo,
+			fbAlarm := _Alarm
+		);
 
-IF result <> Tc3_Module.S_OK OR_ELSE DynamicMemoryManager.HasAllocationFailed THEN
-	RETURN;
-END_IF
+		_ReattachAfterOnlineChange := FALSE;
 
-_Created := TRUE;
-tryEnsureCreated := TRUE;]]></ST>
+		IF DynamicMemoryManager.HasAllocationFailed THEN
+			RETURN;
+		END_IF
+
+		IF result = Tc3_Module.S_OK THEN
+			_Created := TRUE;
+			tryEnsureCreated := TRUE;
+			RETURN;
+		END_IF
+	END_IF
+
+	result := _Alarm.CreateEx(
+		stEventEntry := _EventEntry,
+		bWithConfirmation := _WithConfirmation,
+		ipSourceInfo := _SourceInfo
+	);
+
+	IF result <> Tc3_Module.S_OK OR_ELSE DynamicMemoryManager.HasAllocationFailed THEN
+		RETURN;
+	END_IF
+
+	_Created := TRUE;
+	tryEnsureCreated := TRUE;
+__CATCH
+	_ReattachAfterOnlineChange := FALSE;
+	_Created := FALSE;
+	tryEnsureCreated := FALSE;
+__ENDTRY]]></ST>
       </Implementation>
     </Method>
     <Method Name="TryPrepareArguments" Id="{4fe3e0b4-2d27-457d-baeb-09beee48ca51}">
@@ -1180,8 +1186,9 @@ __ENDTRY]]></ST>
       <Declaration><![CDATA[(*!
 <summary>Attempts to raise the alarm without throwing exceptions.</summary>
 <description>
-Returns FALSE when IsConfigured is FALSE, and on native failure, terminal allocation failure, or caught
-exception. Returns TRUE on success or when IsRaised is already TRUE.
+Returns FALSE when IsConfigured is FALSE (even when Enabled is FALSE), and on native failure, terminal
+allocation failure, or caught exception. Returns TRUE on success, when Enabled is FALSE (suppressed no-op
+without creating a native handle), or when IsRaised is already TRUE.
 </description>
 *)
 METHOD FINAL TryRaise : BOOL
@@ -1193,6 +1200,11 @@ END_VAR]]></Declaration>
 	IF DynamicMemoryManager.HasAllocationFailed
 		OR_ELSE NOT _Configured
 	THEN
+		RETURN;
+	END_IF
+
+	IF NOT _Enabled THEN
+		TryRaise := TRUE;
 		RETURN;
 	END_IF
 
@@ -1300,7 +1312,7 @@ END_VAR]]></Declaration>
 		RETURN;
 	END_IF
 
-	IF isBlankString255(value := jsonAttribute) THEN
+	IF Strings.IsNullOrWhiteSpace(stringToCheck := jsonAttribute) THEN
 		RETURN;
 	END_IF
 

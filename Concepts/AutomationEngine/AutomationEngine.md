@@ -35,7 +35,7 @@ The base class shared by every node in the machine tree (`TOF_Automation.Automat
   * `WORKING` — normal cyclic operation after startup succeeds.
   * `STOPPED` — entered via `Stop(reason)` (works `WORKING -> STOPPED` even if `Enabled = FALSE`) or when an error policy stops the component; requires `Reset()` while `Enabled = TRUE` to return to `WORKING`.
   * `INVALID` — failed setup state entered if required dependencies, tree wiring, or initialization fail (cannot be recovered at runtime).
-* **Safe recovery**: if a component's own reset step (`OnReset`, `OnBeforeChildrenReset`, `OnAfterChildrenReset`) or automatic recovery step (`OnRecover`) throws an error, the component always records a `CRITICAL` error and stays in (or moves to) `STOPPED` — it does not ask `ExceptionHandlingPolicy` whether to ignore it.
+* **Safe recovery**: if a component's own reset step (`OnReset`, `OnBeforeChildrenReset`, `OnAfterChildrenReset`) or automatic recovery step (`OnRecover`) throws an error, the component always records a `CRITICAL` error and stays in (or moves to) `STOPPED` — it does not ask `ExceptionHandlingPolicy` whether to ignore it. Components implementing the optional `IResetInterlock` role can block `Reset` fail-closed (for example via `IAlarmGroup.CheckResetPermission`), publishing the denial reason and relative child path in `ResetBlockReason` without replacing `OperationalStateReason` or clearing the stored `Error`.
 * **Events**: `BroadcastEvent` (top-down) and `BubbleEvent` (bottom-up) pass events through the tree immediately, even when a node is stopped or `Enabled = FALSE`. Setting `stopPropagation := TRUE` stops forwarding along that branch.
 
 ### 3.3. `BranchAutomationComponent`

@@ -12,10 +12,10 @@ boundaries between subsystems; detailed contracts live beside the declarations i
   `System` (per-task readiness/time/cycle count), `LogManager` (task-local
   `CurrentTaskLogger`/`ExecuteCurrentTaskLogger` with per-task re-entry protection),
   `IEventLoggerMessage`/`AbstractEventLoggerMessage`/`FixedEventLoggerMessage`/`ConfigurableEventLoggerMessage`,
-  `IAlarm`/`AbstractEventLoggerAlarm`/`FixedEventLoggerAlarm`/`ConfigurableEventLoggerAlarm`,
+  `IAlarm`/`IEventLoggerAlarm`/`AbstractEventLoggerAlarm`/`FixedEventLoggerAlarm`/`ConfigurableEventLoggerAlarm`,
   `IAlarmGroup`/`IConfigurableAlarmGroup`/`AbstractAlarmGroup`/`FixedAlarmGroup<N>`/`ConfigurableAlarmGroup<N>`,
-  `IConfigurationSerializable` / `IConfigurationReader` / `IConfigurationWriter` /
-  `IConfigurationDeserializationContext`, base `Actions`/`Events` interfaces.
+  `ISerializable` / `ISerializationReader` / `ISerializationWriter` /
+  `IDeserializationContext`, base `Actions`/`Events` interfaces.
 - **`Comparison` (`TOF_Comparison`) & `Collections` (`TOF_Collections`)**:
   - `Comparison` provides comparison and equality strategies for `GENERIC_VALUE`; `GENERIC_VALUE.CompareTo`
     implements NaN-first ordering, exact mixed integer/real comparison and full string comparison.
@@ -32,11 +32,16 @@ boundaries between subsystems; detailed contracts live beside the declarations i
   - The fixed tree is validated before initialization hooks (mandatory constructor-bound `Parent`, non-zero and
     unique `Children` slots).
   - Controller cycle-service hooks (`OnCycleStart` / `OnCycleEnd` for `IAutomationControllerPlugin` /
-    `HmiAutomationComponentElement`) are serviced in `WORKING` and `STOPPED` even with `Enabled = FALSE`;
-    technology I/O and work phases require `Enabled = TRUE`.
+    `HmiAutomationComponentElement`), events, `RequestActionAdmission`, and startup `Initialize` run
+    independently of `Enabled`; technology I/O (`ProcessInput` / `ProcessOutput` on I/O leaves and composites)
+    and work phases enforce `Enabled = TRUE` themselves. `Enable(includeChildren := FALSE)` propagates upward to
+    preserve `child.Enabled => parent.Enabled`.
   - A state transition during the outputs phase stops further traversal of the branch outputs; during the input
     phase with `Enabled = TRUE` traversal continues.
-  - `Reset` (works only in `Enabled` and `STOPPED`) evaluates mandatory `IResetInterlock` guards on the component
+  - `Reset` (works only in `Enabled` and `STOPPED`) rejects a direct child call when
+    `Parent.OperationalState <> OPERATIONAL_STATE.WORKING` (while `Branch.Reset` uses the internal
+    `IChildResetTarget.ResetFromParent` to reset eligible children before the branch enters `WORKING`),
+    evaluates mandatory `IResetInterlock` guards on the component
     and its enabled `STOPPED` descendants before invoking hooks, rechecks after reset hooks and child Reset
     results, clears `Error` only on success, preserves `OperationalStateReason` and records denials in `ResetBlockReason`
     without creating a `CRITICAL` error; guard exceptions are logged at `ERROR` and fail closed, terminal OOM
@@ -47,8 +52,8 @@ boundaries between subsystems; detailed contracts live beside the declarations i
     `OnRecover` while an enabled child has an active critical error under `SET_ERROR_AND_CONTINUE`.
   - `OnAfterChildrenInitializing` is called through `AND_THEN` only after all children are ready;
     `InitializationTimeout` immediately replaces `T#0S` in the setter and is extended in a branch to the maximum
-    among children; `Stop` moves `WORKING → STOPPED` regardless of `Enabled`, and `Enable` does not run an automatic
-    `Reset`.
+    among children; `Stop` and the `advanceStoppedChildren` safety guard move `WORKING → STOPPED` regardless of
+    `Enabled`, and `Enable` does not run an automatic `Reset`.
 - **`IO.Models` (`TOF_IOModels`) & `Devices.IO` (`TOF_Devices_IO`)**:
   - `IO.Models` — passive mapping structures for EtherCAT terminals (`EL*`/`EP*` + `_EX`), verified against
     Beckhoff ESI; a single owner task, no built-in locks or link checks ([Guides/IOModels.md](../Guides/IOModels.md)).
@@ -68,14 +73,14 @@ boundaries between subsystems; detailed contracts live beside the declarations i
     file/directory state machine), `EventLogger` (wraps `Tc3_EventLogger.FB_TcEventLogger` directly) and
     `QueuedLogger` (a safe bridge to a shared backend with a single owner task).
 - **`JSON` (`TOF_JSON`) & `Workflow` (`TOF_Workflow`)**:
-  - `JSON`: `AutomaticJsonSerializer` (`ANY`/`VAR_INFO`) and `JsonConfigurationReader` / `JsonConfigurationWriter`
-    (streaming read/write of `IConfigurationSerializable`). These classes, the `Fixed*`/`Configurable*`
+  - `JSON`: `AutomaticJsonSerializer` (`ANY`/`VAR_INFO`) and `JsonSerializationReader` / `JsonSerializationWriter`
+    (streaming read/write of `ISerializable`). These classes, the `Fixed*`/`Configurable*`
     EventLogger message and alarm classes, and `FixedAlarmGroup<N>`/`ConfigurableAlarmGroup<N>` require one owner task
     per instance, without reentrancy ([Guides/JsonAndEventLoggerOwnership.md](../Guides/JsonAndEventLoggerOwnership.md)).
   - `Workflow` executes scenarios of activities, conditions, and variable scopes of activities and of the Workflow
-    (`IWorkflowLifecycle.TryGetVariable`, `IOwnedVariableScope`, `IExternalVariableBinder`). The application owner
+    (`IVariableScope` — lookup, owned declarations, external PLC bindings and online-change rebinding). The application owner
     assembles a static or dynamic graph in ST, and `WorkflowLoader` restores the graph from configuration through
-    `IConfigurationSerializable`. A set root marks readiness in all three cases.
+    `ISerializable`. A set root marks readiness in all three cases.
     [Workflow decisions](Decisions/Workflow.md#external-workflow-construction)
   - `ILoopActivity` defines the nearest cycle boundary (`While`, `For`) for Break and Continue.
     `IExclusiveCompositeActivity` passes the successful transition from the active child before selecting the next
@@ -91,7 +96,7 @@ boundaries between subsystems; detailed contracts live beside the declarations i
     Suspend, and expiry follows the regular failure path.
     [Decision](Decisions/Workflow.md#workflow-execution-timeout-2026-12-05)
   - `Workflows` provides assembly operations from ST, task and comparator bindings for recipes, and access to the
-    transition table. `WorkflowConfiguration` reads and writes shared node fields, nested configurations and
+    transition table. `WorkflowSerialization` reads and writes shared node fields, nested configurations and
     bindings, and interprets the IEC types and operators of the stored scenario.
     [API split decision](Decisions/Workflow.md#workflow-program-api-2026-12-04)
 - **`Testing` (`TOF_Testing`), `Tests`, `Samples`, `HowTo`**:

@@ -19,7 +19,8 @@ cause clears and can report other diagnostics independently.
 </description>
 *)
 
-FUNCTION_BLOCK ABSTRACT LeafAutomationComponent EXTENDS AutomationComponent IMPLEMENTS IChildAutomationComponent
+FUNCTION_BLOCK ABSTRACT LeafAutomationComponent EXTENDS AutomationComponent
+	IMPLEMENTS IChildAutomationComponent, IChildResetTarget
 VAR
 	{attribute 'hide'}
 	{attribute 'no_copy'}
@@ -71,13 +72,13 @@ METHOD PROTECTED CanRecoverExecutionError : BOOL]]></Declaration>
         <ST><![CDATA[CanRecoverExecutionError := TRUE;]]></ST>
       </Implementation>
     </Method>
-    <Method Name="CheckResetInterlocks" Id="{9bf1edd9-7311-429a-b0e8-9a44c39a0342}" FolderPath="Overriden methods\">
-      <Declaration><![CDATA[(*!
-<summary>Checks this leaf's local reset interlock only; blockPath is always empty for a leaf.</summary>
-<description>
+    <Method Name="CheckResetInterlocks" Id="{9bf1edd9-7311-429a-b0e8-9a44c39a0342}">
+      <Declaration><![CDATA[(*
+Checks this leaf's local reset interlock only; blockPath is always empty for a leaf.
+
 Delegates to SUPER^.CheckResetInterlocks and is FINAL so no leaf descendant can override the local-only check.
-</description>
 *)
+{attribute 'hide'}
 METHOD FINAL CheckResetInterlocks : BOOL
 VAR_IN_OUT
 	blockReason : WSTRING(255);
@@ -435,22 +436,17 @@ PROPERTY FINAL Parent : IParentAutomationComponent]]></Declaration>
         </Implementation>
       </Get>
     </Property>
-    <Method Name="Reset" Id="{39108ecc-e8fc-41d2-84a8-8d829dba9e49}">
-      <Declaration><![CDATA[(*!
-<summary>Resets the leaf component from an error state and transitions back to WORKING.</summary>
-<description>
-Served only while Enabled and STOPPED. Mandatory reset interlocks are evaluated on the leaf before invoking
-OnReset and rechecked after OnReset before entering WORKING. A denial returns without clearing Error or invoking
-OnReset, records the reason in ResetBlockReason, and leaves OperationalStateReason unchanged without a CRITICAL
-error. The previous error is cleared only when all checks and OnReset succeed before the WORKING transition. If
-OnReset raises a non-terminal exception, the old error is replaced by a copied CRITICAL error without consulting
-ExceptionHandlingPolicy. Terminal OOM propagates to the task boundary. Completed hook effects are not rolled back.
-</description>
+    <Method Name="executeReset" Id="{76517005-dbe7-4452-85b6-6491f2e888f7}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Performs leaf reset with optional parent-state bypass for an active parent branch Reset.
 *)
-METHOD FINAL Reset
+METHOD PRIVATE executeReset
+VAR_INPUT
+	allowNonWorkingParent : BOOL;
+END_VAR
 VAR
 	exceptionCode : __SYSTEM.ExceptionCode;
-	exception : TOF_Core.IException;	
+	exception : TOF_Core.IException;
 	resetBlockReason : WSTRING(255);
 	resetBlockPath : WSTRING(255);
 END_VAR]]></Declaration>
@@ -460,6 +456,14 @@ END_VAR]]></Declaration>
 END_IF
 
 _ResetBlockReason := "";
+
+IF NOT allowNonWorkingParent
+	AND_THEN NOT isParentWorking(blockReason => resetBlockReason)
+THEN
+	_ResetBlockReason := resetBlockReason;
+
+	RETURN;
+END_IF
 
 // Check interlocks before invoking OnReset; denial has no side effects beyond ResetBlockReason.
 IF NOT CheckResetInterlocks(
@@ -473,7 +477,7 @@ END_IF
 
 __TRY
 	OnReset();
-__CATCH(exceptionCode)		
+__CATCH(exceptionCode)
 	// Terminal OOM bypasses component handling and propagates to the task boundary.
 	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 
@@ -496,6 +500,18 @@ __CATCH(exceptionCode)
 	RETURN;
 __ENDTRY
 
+IF NOT Enabled OR_ELSE _OperationalState <> OPERATIONAL_STATE.STOPPED THEN
+	RETURN;
+END_IF
+
+IF NOT allowNonWorkingParent
+	AND_THEN NOT isParentWorking(blockReason => resetBlockReason)
+THEN
+	_ResetBlockReason := resetBlockReason;
+
+	RETURN;
+END_IF
+
 // OnReset may change interlock conditions; recheck before leaving STOPPED.
 IF NOT CheckResetInterlocks(
 	blockReason := resetBlockReason,
@@ -508,6 +524,58 @@ END_IF
 
 _Error.Clear();
 SetOperationalState(state := OPERATIONAL_STATE.WORKING, reason := "Reset");]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="isParentWorking" Id="{abaee63d-f6b2-4464-b35a-3042daceffc4}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Checks whether the bound parent is in WORKING; returns the denial reason when it is not.
+*)
+METHOD PRIVATE isParentWorking : BOOL
+VAR_OUTPUT
+	blockReason : WSTRING(255);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[isParentWorking := TRUE;
+
+IF _Parent <> 0 AND_THEN _Parent.OperationalState <> OPERATIONAL_STATE.WORKING THEN
+	blockReason := TOF_Core.WideStrings.Concat255(
+		"Parent component (",
+		_Parent.Name,
+		") is ",
+		TO_WSTRING(_Parent.OperationalState)
+	);
+	isParentWorking := FALSE;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="Reset" Id="{39108ecc-e8fc-41d2-84a8-8d829dba9e49}">
+      <Declaration><![CDATA[(*!
+<summary>Resets the leaf component from an error state and transitions back to WORKING.</summary>
+<description>
+Served only while Enabled and STOPPED. Rejects reset when the parent is not in WORKING (without clearing Error,
+invoking OnReset, or changing OperationalStateReason) and records the reason in ResetBlockReason. Mandatory
+reset interlocks are evaluated on the leaf before invoking OnReset and rechecked (along with parent state)
+after OnReset before entering WORKING. A denial returns without clearing Error or invoking OnReset, records
+the reason in ResetBlockReason, and leaves OperationalStateReason unchanged without a CRITICAL error. The
+previous error is cleared only when all checks and OnReset succeed before the WORKING transition. If OnReset
+raises a non-terminal exception, the old error is replaced by a copied CRITICAL error without consulting
+ExceptionHandlingPolicy. Terminal OOM propagates to the task boundary. Completed hook effects are not rolled
+back.
+</description>
+*)
+METHOD FINAL Reset]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[executeReset(allowNonWorkingParent := FALSE);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="ResetFromParent" Id="{40883507-db92-4864-b753-e00db821d0e7}">
+      <Declaration><![CDATA[(*
+Resets this leaf on behalf of an active parent branch Reset without blocking on the parent's STOPPED state.
+*)
+{attribute 'hide'}
+METHOD FINAL ResetFromParent]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[executeReset(allowNonWorkingParent := TRUE);]]></ST>
       </Implementation>
     </Method>
     <Method Name="Stop" Id="{73828ae5-99ee-4c51-a656-702f6c6b2044}">

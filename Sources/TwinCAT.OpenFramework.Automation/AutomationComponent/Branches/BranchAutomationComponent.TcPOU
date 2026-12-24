@@ -21,7 +21,8 @@ state changes end obsolete child phases. Use one owner task without recursive Ex
 </description>
 *)
 
-FUNCTION_BLOCK ABSTRACT BranchAutomationComponent EXTENDS AutomationComponent IMPLEMENTS IParentAutomationComponent
+FUNCTION_BLOCK ABSTRACT BranchAutomationComponent EXTENDS AutomationComponent
+	IMPLEMENTS IParentAutomationComponent, IChildResetTarget
 VAR
 	{attribute 'hide'} 
 	_ActionAdmissionProvider : TOF_Core.IActionAdmissionProvider;
@@ -67,7 +68,8 @@ PROPERTY FINAL ActionAdmissionProvider : TOF_Core.IActionAdmissionProvider]]></D
     </Property>
     <Method Name="advanceStoppedChildren" Id="{fadbfe1d-ca09-4a95-993b-a39e08204bb6}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
-Stops working children and executes stopped children while the branch remains enabled and stopped.
+Stops working children regardless of Enabled and executes enabled stopped children while the branch remains
+enabled and stopped.
 *)
 METHOD PRIVATE FINAL advanceStoppedChildren
 VAR
@@ -78,7 +80,7 @@ END_VAR]]></Declaration>
         <ST><![CDATA[FOR i := 0 TO ChildCount - 1 DO
 	child := TryGetChildByIndex(index := i);
 
-	IF child = 0 OR_ELSE NOT child.Enabled THEN
+	IF child = 0 THEN
 		CONTINUE;
 	END_IF
 
@@ -87,7 +89,9 @@ END_VAR]]></Declaration>
 			child.Stop(reason := TOF_Core.WideStrings.Concat255("Parent device (", Name, ") stopped"));
 
 		OPERATIONAL_STATE.STOPPED:
-			child.Execute();
+			IF child.Enabled THEN
+				child.Execute();
+			END_IF
 	END_CASE
 
 	IF NOT Enabled OR_ELSE _OperationalState <> OPERATIONAL_STATE.STOPPED THEN
@@ -197,17 +201,15 @@ PROPERTY FINAL ChildCriticalErrorHandlingPolicy : IChildCriticalErrorHandlingPol
         </Implementation>
       </Set>
     </Property>
-    <Method Name="CheckResetInterlocks" Id="{7a2624d2-ff31-49d8-9a9c-b2914bcb04b1}" FolderPath="Overriden methods\">
-      <Declaration><![CDATA[(*!
-<summary>Checks this branch's local reset interlock and every enabled STOPPED child subtree.</summary>
-<description>
+    <Method Name="CheckResetInterlocks" Id="{7a2624d2-ff31-49d8-9a9c-b2914bcb04b1}">
+      <Declaration><![CDATA[(*
+Checks this branch's local reset interlock and every enabled STOPPED child subtree.
+
 Calls SUPER^.CheckResetInterlocks for this branch and checks children only when the branch is enabled and STOPPED.
 Builds blockPath relative to this branch while unwinding a denial. Traversal borrows child interfaces and does not
 transfer ownership.
-</description>
-<param name="blockReason">Receives the denial reason when FALSE; meaningful only when FALSE.</param>
-<param name="blockPath">Receives the relative path to the denying descendant when FALSE.</param>
 *)
+{attribute 'hide'}
 METHOD FINAL CheckResetInterlocks : BOOL
 VAR_IN_OUT
 	blockReason : WSTRING(255);
@@ -1177,7 +1179,7 @@ METHOD PROTECTED OnBeforeChildrenProcessOutput]]></Declaration>
     </Method>
     <Method Name="OnBeforeChildrenReset" Id="{aa65b3fc-dc5d-407d-aeaa-d2722c18b445}" FolderPath="Methods to override\Reset\">
       <Declaration><![CDATA[(*!
-<summary>Runs after the branch clears its error and before it resets eligible children.</summary>
+<summary>Runs before the branch resets eligible children; the branch error is still preserved until Reset succeeds.</summary>
 *)
 METHOD PROTECTED OnBeforeChildrenReset]]></Declaration>
       <Implementation>
@@ -1301,11 +1303,13 @@ END_IF]]></ST>
 Checks local admission and then requests admission from the parent, stopping at the first rejection.
 </summary>
 <description>
-A missing local provider allows this level. The local provider receives this branch as evaluatingObject; the
-original descriptor and requester are forwarded unchanged to the parent. Returns TRUE only if no level rejects
-the request. On FALSE, rejectReason contains the rejecting level's reason; on TRUE it must be ignored.
-Evaluation exceptions propagate to the caller without becoming ordinary rejections. Inputs must be non-null
-and live. Arguments are borrowed only during this synchronous call, without ownership transfer.
+Evaluated independently of Enabled and operational state, like event delivery; providers inspect component
+state when their rules require it. A missing local provider allows this level. The local provider receives this
+branch as evaluatingObject; the original descriptor and requester are forwarded unchanged to the parent.
+Returns TRUE only if no level rejects the request. On FALSE, rejectReason contains the rejecting level's
+reason; on TRUE it must be ignored. Evaluation exceptions propagate to the caller without becoming ordinary
+rejections. Inputs must be non-null and live. Arguments are borrowed only during this synchronous call,
+without ownership transfer.
 </description>
 *)
 
@@ -1357,41 +1361,29 @@ THEN
 END_IF]]></ST>
       </Implementation>
     </Method>
-    <Method Name="Reset" Id="{0fac72fb-ac13-45be-8a20-c7e96145e4d2}">
-      <Declaration><![CDATA[(*!
-<summary>Attempts to resume an enabled stopped branch and its enabled children.</summary>
-<description>
-Mandatory reset interlocks are evaluated on the branch and its enabled STOPPED descendants before invoking
-reset hooks. A denial returns without clearing Error or invoking hooks, records the reason with optional path
-suffix in ResetBlockReason, and leaves OperationalStateReason unchanged without a CRITICAL error. The subtree is
-checked again after OnBeforeChildrenReset before any child is reset and after OnAfterChildrenReset before entering
-WORKING. Enabled STOPPED children reset themselves; the branch checks their resulting state and ResetBlockReason
-to detect a denial without a duplicate precheck. Denial after hooks leaves the branch STOPPED with the updated
-ResetBlockReason, preserves Error and OperationalStateReason, and does not roll back completed effects. The
-previous branch error is cleared only when all checks and hooks succeed before the WORKING transition.
-Disabled children are skipped and remain STOPPED if later enabled until explicitly Reset. A non-terminal failure
-of the branch's own reset hook (OnBeforeChildrenReset or OnAfterChildrenReset) replaces the previous error with a
-copied CRITICAL error without consulting ExceptionHandlingPolicy; later children are not reset after
-OnBeforeChildrenReset fails. Terminal OOM propagates to the task boundary. Ignore and continue allow later
-children to reset and the branch to enter WORKING even if a child remains stopped. Continue copies that error at
-ERROR severity; ignore leaves it local. Stop leaves the branch STOPPED. Reset may be called from a stopped-cycle
-hook, but reset hooks must not reenter Reset. State or enablement changes end traversal; completed effects remain.
-</description>
+    <Method Name="executeReset" Id="{364965ff-7bc2-4752-ad40-08aa3c6a9b38}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Performs branch reset with optional parent-state bypass for an active parent branch Reset.
 *)
-METHOD FINAL Reset
+METHOD PRIVATE executeReset
+VAR_INPUT
+	allowNonWorkingParent : BOOL;
+END_VAR
 VAR
 	exceptionCode : __SYSTEM.ExceptionCode;
-	exception : TOF_Core.IException;	
-	
+	exception : TOF_Core.IException;
+
 	resetBlockReason : WSTRING(255);
 	resetBlockPath : WSTRING(255);
 
 	childCriticalErrorReaction : CHILD_CRITICAL_ERROR_REACTION;
-	
+
 	i : INT;
-		
-	child : IChildAutomationComponent;	
-	childErrorCopied : BOOL;
+
+	child : IChildAutomationComponent;
+	childResetTarget : IChildResetTarget;
+	pendingChild : IChildAutomationComponent;
+	pendingChildIndex : INT;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF NOT Enabled OR_ELSE _OperationalState <> OPERATIONAL_STATE.STOPPED THEN
@@ -1399,6 +1391,14 @@ END_VAR]]></Declaration>
 END_IF
 
 _ResetBlockReason := "";
+
+IF NOT allowNonWorkingParent
+	AND_THEN NOT isParentWorking(blockReason => resetBlockReason)
+THEN
+	_ResetBlockReason := resetBlockReason;
+
+	RETURN;
+END_IF
 
 // Check the whole subtree before running hooks so an initial denial has no side effects.
 IF NOT CheckResetInterlocks(
@@ -1412,7 +1412,7 @@ END_IF
 
 __TRY
 	OnBeforeChildrenReset();
-__CATCH(exceptionCode)		
+__CATCH(exceptionCode)
 	// Terminal OOM bypasses component handling and propagates to the task boundary.
 	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 
@@ -1439,6 +1439,14 @@ IF NOT Enabled OR_ELSE _OperationalState <> OPERATIONAL_STATE.STOPPED THEN
 	RETURN;
 END_IF
 
+IF NOT allowNonWorkingParent
+	AND_THEN NOT isParentWorking(blockReason => resetBlockReason)
+THEN
+	_ResetBlockReason := resetBlockReason;
+
+	RETURN;
+END_IF
+
 // OnBeforeChildrenReset may change interlock conditions; recheck before resetting any child.
 IF NOT CheckResetInterlocks(
 	blockReason := resetBlockReason,
@@ -1451,12 +1459,16 @@ END_IF
 
 FOR i := 0 TO ChildCount - 1 DO
 	child := TryGetChildByIndex(index := i);
-	
+
 	IF child <> 0
 		AND_THEN child.Enabled
 		AND_THEN child.OperationalState = OPERATIONAL_STATE.STOPPED
 	THEN
-		child.Reset();
+		IF __QUERYINTERFACE(child, childResetTarget) THEN
+			childResetTarget.ResetFromParent();
+		ELSE
+			child.Reset();
+		END_IF
 
 		IF child.OperationalState <> OPERATIONAL_STATE.WORKING THEN
 			IF child.ResetBlockReason <> "" THEN
@@ -1476,19 +1488,26 @@ FOR i := 0 TO ChildCount - 1 DO
 			IF child.HasError AND_THEN child.Error.Severity = TOF_Core.ERROR_SEVERITY.CRITICAL THEN
 				childCriticalErrorReaction := HandleChildCriticalError(childWithError := child);
 
-				_Error.Clear();
-
-				ProcessChildError(
-					childError := child.Error,
-					childErrorReaction := childCriticalErrorReaction,
-					childErrorSourceHint := TOF_Core.WideStrings.Concat255("Child[", TO_WSTRING(i), "](", child.Name, ").Reset error")
-				);
-
 				IF childCriticalErrorReaction = CHILD_CRITICAL_ERROR_REACTION.SET_ERROR_AND_CONTINUE THEN
-					childErrorCopied := TRUE;
-				END_IF
+					IF pendingChild = 0 THEN
+						pendingChild := child;
+						pendingChildIndex := i;
+					END_IF
+				ELSIF childCriticalErrorReaction = CHILD_CRITICAL_ERROR_REACTION.SET_ERROR_AND_STOP THEN
+					_Error.Clear();
 
-				IF childCriticalErrorReaction = CHILD_CRITICAL_ERROR_REACTION.SET_ERROR_AND_STOP THEN
+					ProcessChildError(
+						childError := child.Error,
+						childErrorReaction := childCriticalErrorReaction,
+						childErrorSourceHint := TOF_Core.WideStrings.Concat255(
+							"Child[",
+							TO_WSTRING(i),
+							"](",
+							child.Name,
+							").Reset error"
+						)
+					);
+
 					RETURN;
 				END_IF
 			END_IF
@@ -1502,7 +1521,7 @@ END_FOR
 
 __TRY
 	OnAfterChildrenReset();
-__CATCH(exceptionCode)		
+__CATCH(exceptionCode)
 	// Terminal OOM bypasses component handling and propagates to the task boundary.
 	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 
@@ -1529,6 +1548,14 @@ IF NOT Enabled OR_ELSE _OperationalState <> OPERATIONAL_STATE.STOPPED THEN
 	RETURN;
 END_IF
 
+IF NOT allowNonWorkingParent
+	AND_THEN NOT isParentWorking(blockReason => resetBlockReason)
+THEN
+	_ResetBlockReason := resetBlockReason;
+
+	RETURN;
+END_IF
+
 // OnAfterChildrenReset may change interlock conditions; recheck before leaving STOPPED.
 IF NOT CheckResetInterlocks(
 	blockReason := resetBlockReason,
@@ -1539,11 +1566,93 @@ IF NOT CheckResetInterlocks(
 	RETURN;
 END_IF
 
-IF NOT childErrorCopied THEN
-	_Error.Clear();
+_Error.Clear();
+
+IF pendingChild <> 0 THEN
+	ProcessChildError(
+		childError := pendingChild.Error,
+		childErrorReaction := CHILD_CRITICAL_ERROR_REACTION.SET_ERROR_AND_CONTINUE,
+		childErrorSourceHint := TOF_Core.WideStrings.Concat255(
+			"Child[",
+			TO_WSTRING(pendingChildIndex),
+			"](",
+			pendingChild.Name,
+			").Reset error"
+		)
+	);
 END_IF
 
 SetOperationalState(state := OPERATIONAL_STATE.WORKING, reason := "Reset");]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="isParentWorking" Id="{d6488724-16ec-4d57-9316-bf8af54d41c8}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Checks whether this branch has a non-WORKING parent; roots without IChildAutomationComponent are allowed.
+*)
+METHOD PRIVATE isParentWorking : BOOL
+VAR_OUTPUT
+	blockReason : WSTRING(255);
+END_VAR
+VAR
+	thisAsChildAutomationComponent : IChildAutomationComponent;
+	parent : IParentAutomationComponent;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[isParentWorking := TRUE;
+
+IF __QUERYINTERFACE(THIS^, thisAsChildAutomationComponent) THEN
+	parent := thisAsChildAutomationComponent.Parent;
+
+	IF parent <> 0 AND_THEN parent.OperationalState <> OPERATIONAL_STATE.WORKING THEN
+		blockReason := TOF_Core.WideStrings.Concat255(
+			"Parent component (",
+			parent.Name,
+			") is ",
+			TO_WSTRING(parent.OperationalState)
+		);
+		isParentWorking := FALSE;
+	END_IF
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="Reset" Id="{0fac72fb-ac13-45be-8a20-c7e96145e4d2}">
+      <Declaration><![CDATA[(*!
+<summary>Attempts to resume an enabled stopped branch and its enabled children.</summary>
+<description>
+Served only while Enabled and STOPPED. For child branches, rejects a direct Reset when the parent is not in
+WORKING (without clearing Error, invoking hooks, or changing OperationalStateReason) and records the reason in
+ResetBlockReason. Mandatory reset interlocks are evaluated on the branch and its enabled STOPPED descendants
+before invoking reset hooks. A denial returns without clearing Error or invoking hooks, records the reason with
+optional path suffix in ResetBlockReason, and leaves OperationalStateReason unchanged without a CRITICAL error.
+The subtree is checked again (along with parent state on a direct call) after OnBeforeChildrenReset before any
+child is reset and after OnAfterChildrenReset before entering WORKING. Enabled STOPPED children are reset via
+IChildResetTarget.ResetFromParent while this branch stays STOPPED; the branch checks their resulting state and
+ResetBlockReason to detect a denial without a duplicate precheck. Denial after hooks leaves the branch STOPPED
+with the updated ResetBlockReason, preserves Error and OperationalStateReason, and does not roll back completed
+effects. The previous branch error is cleared only when all checks and hooks succeed before the WORKING
+transition. Disabled children are skipped and remain STOPPED if later enabled until explicitly Reset. A
+non-terminal failure of the branch's own reset hook (OnBeforeChildrenReset or OnAfterChildrenReset) replaces the
+previous error with a copied CRITICAL error without consulting ExceptionHandlingPolicy; later children are not
+reset after OnBeforeChildrenReset fails. Terminal OOM propagates to the task boundary. Ignore and continue allow
+later children to reset and the branch to enter WORKING even if a child remains stopped. Continue copies that
+error at ERROR severity; ignore leaves it local. Stop leaves the branch STOPPED. Reset may be called from a
+stopped-cycle hook, but reset hooks must not reenter Reset. State or enablement changes end traversal; completed
+effects remain.
+</description>
+*)
+METHOD FINAL Reset]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[executeReset(allowNonWorkingParent := FALSE);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="ResetFromParent" Id="{6659e6bf-35de-4fa0-978f-f0a5ed8edd70}">
+      <Declaration><![CDATA[(*
+Resets this branch on behalf of an active parent branch Reset without blocking on the parent's STOPPED state.
+*)
+{attribute 'hide'}
+METHOD FINAL ResetFromParent]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[executeReset(allowNonWorkingParent := TRUE);]]></ST>
       </Implementation>
     </Method>
     <Method Name="Stop" Id="{da5c54bb-6397-492a-8106-733766e78f84}">
