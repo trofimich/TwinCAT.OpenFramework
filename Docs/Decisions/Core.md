@@ -365,6 +365,28 @@ and size of the descriptor before reading it. The existing cursor ownership in t
   [CollectionsContractTestFixture](../../Sources/TwinCAT.OpenFramework.Tests/Tests/Collections/Contract/CollectionsContractTestFixture.TcPOU) ·
   [Open Comparison questions](../../BACKLOG.md#4-comparison-workflow-filesystem-and-multitask-logging)
 
+<a id="comparison-string-comparers-2026-12-24"></a>
+
+## 2026-12-24. Shared capacity-bounded `TOF_Comparison.StringComparers` catalogue
+
+- **Code.** Added `PROGRAM StringComparers` alongside `StandardComparers` with 7 stateless, zero-allocation,
+  capacity-bounded string comparers that each implement **both** `TOF_Core.IComparer` and
+  `TOF_Core.IEqualityComparer`: `Ordinal`, `AsciiCaseInsensitive`, `WStringOrdinal`,
+  `WStringAsciiCaseInsensitive`, `Natural`, `TrimmedOrdinal`, and `TrimmedAsciiCaseInsensitive`. Existing
+  `StandardComparers.StringComparer` and `StandardComparers.WStringComparer` remain unchanged for compatibility.
+  [StringComparers](../../Sources/TwinCAT.OpenFramework.Comparison/Comparers/StringComparers.TcPOU)
+- **Contract.** Shared helpers (`Internal/StringComparisonHelpers`) bound reads by `Size` and the first NUL
+  code unit (supporting >255 chars; ignoring odd trailing byte for `STRING_16`), treat `Address = 0` or
+  `Size = 0` as empty strings consistently across `Compare`, `AreEqual`, and `GetValueHashCode`, delegate
+  mismatched `TypeClass` operands to `GENERIC_VALUE`, and compute masked 64-bit FNV-1a folded to `UDINT`
+  (matching `GENERIC_VALUE.GetHashCode`; endian-independent low/high byte feed for `WORD`).
+  `Natural` is case-sensitive, compares ASCII digit runs without `ULINT` overflow (significant-digit count,
+  then significant digits), and breaks ties by total digit-run length (`"Item1" < "Item01" < "Item2" < "Item10"`),
+  keeping `Compare = 0` equivalent to byte equality and matching raw-byte hashing.
+  `Trimmed*` strips the exact ASCII whitespace set used by `TOF_Core.Strings.IsNullOrWhiteSpace`
+  (`16#20`, `16#09`, `16#0A`, `16#0B`, `16#0C`, `16#0D`). Cross-encoding (`STRING_8` ↔ `STRING_16`) and full
+  Unicode case folding remain outside scope.
+
 <a id="core-configuration-2026-11-23"></a>
 
 ## 2026-11-23. Core contracts at the JSON configuration and Workflow boundary

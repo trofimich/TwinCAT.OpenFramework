@@ -926,9 +926,11 @@ The owner approved making workflow variable names and elementary IEC type parsin
 qualified element/dependency type names, JSON field names, and `IWorkflowDependencyResolver.FindExternalDependency`
 keys unchanged:
 
-- **`AsciiCaseInsensitiveKeyComparer`**: internal stateless `IEqualityComparer` in `Variables/Internal/` used by
-  `VariableScope._Variables` (`Dictionary<0>`) and `VariableScope.TryRebindPlcVariable`. Folds only ASCII letters
-  (`A`–`Z` to `a`–`z`) with FNV-1a hashing and zero dynamic allocations; non-ASCII UTF-8 bytes stay byte-exact.
+- **Variable key comparer**: `VariableScope._Variables` (`Dictionary<0>`) and `VariableScope.TryRebindPlcVariable`
+  use the shared `TOF_Comparison.StringComparers.AsciiCaseInsensitive` instance (including its
+  `EqualsAsciiIgnoreCase` buffer helper), replacing the former internal
+  `Variables/Internal/AsciiCaseInsensitiveKeyComparer`. It folds only ASCII letters (`A`–`Z` to `a`–`z`) with
+  masked 64-bit FNV-1a hashing and zero dynamic allocations; non-ASCII UTF-8 bytes stay byte-exact.
   The originally declared key casing is preserved for enumeration, JSON serialization, and diagnostics. Names
   differing only by ASCII case are treated as duplicates within the same scope.
 - **`WorkflowSerialization.ParseIecTypeName`**: normalizes input with `Tc2_Utilities.F_ToUCase`, matching

@@ -1,0 +1,188 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="StringNaturalComparer" Id="{68cbb5c7-d0d9-4b91-86fb-251457cc6b7b}" SpecialFunc="None">
+    <Declaration><![CDATA[(*
+SPDX-FileCopyrightText: © 2026 Oleksandr Tiutyk <trofimich@gmail.com>
+SPDX-License-Identifier: MIT
+License: https://opensource.org/license/mit
+*)
+
+(*!
+<summary>Compares STRING_8 values using human-friendly natural (alphanumeric) ordering.</summary>
+<description>
+In standard byte-by-byte (ordinal) sorting, strings with embedded numbers sort digit-by-digit, placing
+<c>'Axis10'</c> before <c>'Axis2'</c>. Natural ordering treats consecutive ASCII decimal digits
+(<c>'0'..'9'</c>) as whole non-negative integers so <c>'Axis2'</c> sorts before <c>'Axis10'</c>, which is
+useful for sorting numbered axes, valves, files, recipes, or step names.
+
+How comparison works:
+1. Both strings are scanned from left to right up to the first NUL byte or descriptor Size (strings longer
+than 255 characters are supported).
+2. When both cursors are on an ASCII digit (<c>'0'..'9'</c>), the maximal digit run is read from each string
+and compared without converting to an integer type, so arbitrarily long numbers never overflow ULINT:
+   a. Leading zeros (<c>'0'</c>) are skipped to find the significant digits.
+   b. The run with fewer significant digits is smaller (for example, <c>'9'</c> is less than <c>'10'</c>).
+   c. If significant digit counts match, significant digits are compared left to right (for example,
+      <c>'12'</c> is less than <c>'19'</c>).
+   d. If numeric values are still equal, the shorter total digit run sorts first as a tie-breaker so
+      strings with different leading-zero counts are never treated as equal (for example, <c>'Item1'</c> is
+      less than <c>'Item01'</c>, and <c>'Item0'</c> is less than <c>'Item00'</c>).
+3. Otherwise, the current bytes are compared by raw unsigned byte value. Comparison is therefore
+case-sensitive (<c>'A'</c> before <c>'a'</c>) and preserves exact ordering for non-ASCII UTF-8 bytes.
+4. If one string ends before the other while all preceding tokens match, the shorter string is smaller.
+
+Equality and hashing contract:
+Because leading zeros are broken deterministically by total run length, two STRING_8 values compare equal if
+and only if their active byte sequences are identical. AreEqual therefore agrees with exact byte equality,
+and GetValueHashCode hashes the raw bytes using masked 64-bit FNV-1a folded to UDINT (matching
+StringOrdinalComparer and GENERIC_VALUE.GetHashCode).
+
+Limits and defaults:
+Only unsigned runs of ASCII digits (<c>'0'..'9'</c>) are interpreted as numbers; minus signs, decimal
+points, thousands separators, whitespace, and locale rules are compared as ordinary bytes. Descriptors with
+Address = 0 or Size = 0 are treated consistently as empty strings. For non-STRING_8 operands, Compare,
+AreEqual, and GetValueHashCode delegate to GENERIC_VALUE. Allocates no dynamic memory, holds no mutable
+state, and borrows payloads for the duration of the call.
+</description>
+<example>
+Ordered sequences produced by Compare:
+<c>'Axis1' &lt; 'Axis2' &lt; 'Axis10' &lt; 'Axis100'</c>
+<c>'Item0' &lt; 'Item00' &lt; 'Item1' &lt; 'Item01' &lt; 'Item2' &lt; 'Item10'</c>
+<c>'v1.2' &lt; 'v1.10' &lt; 'v2.0'</c>
+<c>'A2' &lt; 'a1'</c> (case-sensitive: <c>'A'</c> (65) precedes <c>'a'</c> (97))
+<c>'id999999999999999999999999' &lt; 'id1000000000000000000000000'</c> (no ULINT overflow)
+</example>
+*)
+
+{attribute 'no_explicit_call' := 'do not call this function block directly'}
+FUNCTION_BLOCK StringNaturalComparer EXTENDS TOF_Core.Object
+	IMPLEMENTS TOF_Core.IComparer, TOF_Core.IEqualityComparer
+VAR_STAT
+	// Class name shared by all instances of this function block.
+	{attribute 'hide'}
+	_ClassName : STRING := __POUNAME();
+END_VAR]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[]]></ST>
+    </Implementation>
+    <Method Name="AreEqual" Id="{dd9a0c90-943e-4612-8191-0d8fafe4562e}">
+      <Declaration><![CDATA[(*!
+<summary>Determines whether two descriptors are equal under natural STRING_8 ordering.</summary>
+<description>
+Because leading-zero differences are deterministically ordered by digit-run length, two STRING_8 values are
+equal if and only if their active byte sequences are identical. Delegates to GENERIC_VALUE.Equals when either
+operand is not STRING_8.
+</description>
+*)
+//!<param name="first">First descriptor; referenced storage is borrowed for the call.</param>
+//!<param name="second">Second descriptor; referenced storage is borrowed for the call.</param>
+METHOD FINAL AreEqual : BOOL
+VAR_INPUT
+	first : TOF_Core.GENERIC_VALUE;
+	second : TOF_Core.GENERIC_VALUE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[AreEqual := Compare(first := first, second := second) = TOF_Core.COMPARISON_RESULT.FIRST_EQUAL_TO_SECOND;]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="ClassName" Id="{a8afb5a5-ea9d-43c7-8908-49e47df8f450}">
+      <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
+PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{b80d25c2-69de-4879-846d-29e493ced5be}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[ClassName REF= _ClassName;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="Compare" Id="{ef1af8f7-cbdc-41c3-8fba-8ebb510eba0f}">
+      <Declaration><![CDATA[(*!
+<summary>Compares two STRING_8 descriptors using case-sensitive natural (alphanumeric) ordering.</summary>
+<description>
+Consecutive ASCII digits (<c>'0'..'9'</c>) are compared by significant-digit length, then significant
+digits, then total digit-run length to avoid overflow and keep leading-zero variants distinct (for example,
+<c>'Item1' &lt; 'Item01' &lt; 'Item2' &lt; 'Item10'</c>). Non-digit positions compare raw unsigned bytes.
+Stops at the first NUL byte or descriptor Size limit. Treats Address = 0 or Size = 0 as an empty string.
+Delegates to GENERIC_VALUE.CompareTo when either operand is not STRING_8.
+</description>
+*)
+//!<param name="first">First descriptor; referenced storage is borrowed for the call.</param>
+//!<param name="second">Second descriptor; referenced storage is borrowed for the call.</param>
+METHOD FINAL Compare : TOF_Core.COMPARISON_RESULT
+VAR_INPUT
+	first : TOF_Core.GENERIC_VALUE;
+	second : TOF_Core.GENERIC_VALUE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF first.TypeClass = TOF_Core.GENERIC_TYPE_CLASS.STRING_8
+	AND_THEN second.TypeClass = TOF_Core.GENERIC_TYPE_CLASS.STRING_8
+THEN
+	Compare := StringComparisonHelpers.CompareByteStringsNatural(
+		firstAddress := first.Address,
+		firstCapacity := first.Size,
+		secondAddress := second.Address,
+		secondCapacity := second.Size
+	);
+ELSE
+	Compare := first.CompareTo(otherValue := second, comparer := 0);
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="GetValueHashCode" Id="{1329b0a2-6b0d-4dc5-a91b-99efd01b1f92}">
+      <Declaration><![CDATA[(*!
+<summary>Computes a masked 64-bit FNV-1a hash folded to UDINT consistent with natural equality.</summary>
+<description>
+Because leading-zero differences remain unequal under Compare and AreEqual, the hash is computed directly
+over the active raw bytes (matching StringOrdinalComparer and GENERIC_VALUE.GetHashCode). Treats
+Address = 0 or Size = 0 as an empty string. Delegates to GENERIC_VALUE.GetHashCode when the operand is not
+STRING_8.
+</description>
+*)
+//!<param name="value">Descriptor to hash; referenced storage is borrowed for the call.</param>
+METHOD FINAL GetValueHashCode : UDINT
+VAR_INPUT
+	value : TOF_Core.GENERIC_VALUE;
+END_VAR
+VAR
+	valueLength : ULINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF value.TypeClass <> TOF_Core.GENERIC_TYPE_CLASS.STRING_8 THEN
+	GetValueHashCode := value.GetHashCode(comparer := 0);
+	RETURN;
+END_IF
+
+valueLength := StringComparisonHelpers.GetByteStringLength(
+	address := value.Address,
+	capacity := value.Size
+);
+GetValueHashCode := StringComparisonHelpers.HashByteSlice(
+	address := value.Address,
+	startIndex := 0,
+	endIndex := valueLength,
+	foldAsciiCase := FALSE
+);]]></ST>
+      </Implementation>
+    </Method>
+    <Property Name="NamespaceName" Id="{5f3de23f-6ad7-437f-a320-7ac217e0e220}">
+      <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
+PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{6089d918-e505-4ab7-8160-7f5b357de54b}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[NamespaceName REF= CurrentNamespace.Name;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="SelfSize" Id="{3100abe4-9173-43e2-9dc5-40b3de94adab}">
+      <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
+PROPERTY SelfSize : ULINT]]></Declaration>
+      <Get Name="Get" Id="{2a093289-7f15-42aa-9402-fe781388ade1}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[SelfSize := XSIZEOF(THIS^);]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+  </POU>
+</TcPlcObject>

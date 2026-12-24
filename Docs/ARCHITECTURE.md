@@ -17,8 +17,13 @@ boundaries between subsystems; detailed contracts live beside the declarations i
   `ISerializable` / `ISerializationReader` / `ISerializationWriter` /
   `IDeserializationContext`, base `Actions`/`Events` interfaces.
 - **`Comparison` (`TOF_Comparison`) & `Collections` (`TOF_Collections`)**:
-  - `Comparison` provides comparison and equality strategies for `GENERIC_VALUE`; `GENERIC_VALUE.CompareTo`
-    implements NaN-first ordering, exact mixed integer/real comparison and full string comparison.
+  - `Comparison` provides comparison and equality strategies for `GENERIC_VALUE`: `StandardComparers` exposes
+    native `IComparer` instances (including compatibility `StringComparer`/`WStringComparer` for `STRING(255)` /
+    `WSTRING(255)`), and `StringComparers` exposes 7 stateless, zero-allocation, capacity-bounded string
+    comparers (`Ordinal`, `AsciiCaseInsensitive`, `WStringOrdinal`, `WStringAsciiCaseInsensitive`, `Natural`,
+    `TrimmedOrdinal`, `TrimmedAsciiCaseInsensitive`) that each implement both `IComparer` and `IEqualityComparer`
+    for lengths beyond 255 characters. `GENERIC_VALUE.CompareTo` implements NaN-first ordering, exact mixed
+    integer/real comparison and full string comparison.
   - `Collections` (`List`, `ByteList`, `Dictionary`, `UniqueDataSet`, `Queue`, `Stack`) use `no_assign` (bitwise copy
     forbidden), a hash backend in `Dictionary`/`UniqueDataSet`, `HasAllocationFailed` checks in Try methods, an
     optional default `CompareTo` in `List.Sort`, and `IEnumerable.CreateEnumerator` cursors with explicit release.
