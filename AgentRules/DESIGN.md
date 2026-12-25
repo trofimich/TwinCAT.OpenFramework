@@ -13,9 +13,12 @@
   post-failure state, Try/lifecycle guarantees, and inheritance, callback, or cross-task constraints (do not paraphrase
   syntax). Distinguish documented guarantees from observed behavior and assumptions; never invent contracts from code.
 - Use richer DocGen markup where it helps callers: `<ol>` for ordered steps; `<table>` to compare cases/outcomes; `<c>`
-  for inline ST; `<example><code>...</code></example>` for short examples; `$Name` for related APIs (qualified outside
-  the current element); and inside `<description>`, `<seealso uri="...">` for guides/full examples and
-  `<note type="information">` for subtle ownership, lifetime, or timing rules.
+  for inline ST; `<example><code>...</code></example>` for single-line snippets (TE1030 collapses newlines inside
+  `<code>`; use `<ul>` or `<ol>` with `<li><c>...</c></li>` for multi-line examples); `$Name` for related APIs
+  (qualified outside the current element); and inside `<description>`, `<seealso uri="...">` for guides/full examples
+  and `<note type="information">` for subtle ownership, lifetime, or timing rules. Do not escape `&`, `<`, `>` as XML
+  entities (`&amp;`, `&lt;`, `&gt;`) — TE1030 renders them literally; write raw operators and verify tag-like text
+  (e.g. `<unspecified>`, `Type<N>`) in Preview (see `Docs/DocGen.md`).
 - Document meaning and usage for non-obvious constants; for bitmasks, state the target representation, isolated or
   cleared bits, and how the result is used.
 - Keep standard `FB_init` system parameter comments inline in `VAR_INPUT` with exact wording:

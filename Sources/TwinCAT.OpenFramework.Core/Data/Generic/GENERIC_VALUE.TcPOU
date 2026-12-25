@@ -322,11 +322,13 @@ VAR
 	secondLTime : LTIME;
 	firstLDateTime : LDATE_AND_TIME;
 	secondLDateTime : LDATE_AND_TIME;
-	firstStringData : UNIVERSAL_POINTER;
-	secondStringData : UNIVERSAL_POINTER;
+	bytePointer : POINTER TO BYTE;
+	wordPointer : POINTER TO WORD;
+	firstStringLength : ULINT;
+	secondStringLength : ULINT;
 	firstCharacter : WORD;
 	secondCharacter : WORD;
-	characterIndex : UDINT;
+	characterIndex : ULINT;
 	firstObject : POINTER TO Object;
 	secondObject : POINTER TO Object;
 	firstComparable : IComparable;
@@ -518,20 +520,40 @@ IF (TypeClass = GENERIC_TYPE_CLASS.STRING_8 OR_ELSE TypeClass = GENERIC_TYPE_CLA
 	AND_THEN (otherValue.TypeClass = GENERIC_TYPE_CLASS.STRING_8
 		OR_ELSE otherValue.TypeClass = GENERIC_TYPE_CLASS.STRING_16)
 THEN
-	firstStringData.AsByte := Address;
-	secondStringData.AsByte := otherValue.Address;
+	IF TypeClass = GENERIC_TYPE_CLASS.STRING_8 THEN
+		firstStringLength := Strings.GetBoundedLength(address := Address, capacity := Size);
+	ELSE
+		firstStringLength := WideStrings.GetBoundedLength(address := Address, capacityBytes := Size);
+	END_IF
 
-	WHILE TRUE DO
+	IF otherValue.TypeClass = GENERIC_TYPE_CLASS.STRING_8 THEN
+		secondStringLength := Strings.GetBoundedLength(address := otherValue.Address, capacity := otherValue.Size);
+	ELSE
+		secondStringLength := WideStrings.GetBoundedLength(
+			address := otherValue.Address,
+			capacityBytes := otherValue.Size
+		);
+	END_IF
+
+	characterIndex := 0;
+
+	WHILE characterIndex < firstStringLength
+		AND_THEN characterIndex < secondStringLength
+	DO
 		IF TypeClass = GENERIC_TYPE_CLASS.STRING_8 THEN
-			firstCharacter := TO_WORD(firstStringData.AsByte[characterIndex]);
+			bytePointer := Address + TO_LWORD(characterIndex);
+			firstCharacter := TO_WORD(bytePointer^);
 		ELSE
-			firstCharacter := firstStringData.AsWord[characterIndex];
+			wordPointer := Address + TO_LWORD(characterIndex * TO_ULINT(WideStrings.CHAR_SIZE));
+			firstCharacter := wordPointer^;
 		END_IF
 
 		IF otherValue.TypeClass = GENERIC_TYPE_CLASS.STRING_8 THEN
-			secondCharacter := TO_WORD(secondStringData.AsByte[characterIndex]);
+			bytePointer := otherValue.Address + TO_LWORD(characterIndex);
+			secondCharacter := TO_WORD(bytePointer^);
 		ELSE
-			secondCharacter := secondStringData.AsWord[characterIndex];
+			wordPointer := otherValue.Address + TO_LWORD(characterIndex * TO_ULINT(WideStrings.CHAR_SIZE));
+			secondCharacter := wordPointer^;
 		END_IF
 
 		IF firstCharacter < secondCharacter THEN
@@ -540,13 +562,20 @@ THEN
 		ELSIF firstCharacter > secondCharacter THEN
 			CompareTo := COMPARISON_RESULT.FIRST_GREATER_THAN_SECOND;
 			RETURN;
-		ELSIF firstCharacter = TO_WORD(UnsignedInt16.MIN_VALUE) THEN
-			CompareTo := COMPARISON_RESULT.FIRST_EQUAL_TO_SECOND;
-			RETURN;
 		END_IF
 
 		characterIndex := characterIndex + 1;
 	END_WHILE
+
+	IF firstStringLength < secondStringLength THEN
+		CompareTo := COMPARISON_RESULT.FIRST_LESS_THAN_SECOND;
+	ELSIF firstStringLength > secondStringLength THEN
+		CompareTo := COMPARISON_RESULT.FIRST_GREATER_THAN_SECOND;
+	ELSE
+		CompareTo := COMPARISON_RESULT.FIRST_EQUAL_TO_SECOND;
+	END_IF
+
+	RETURN;
 END_IF
 
 IF TypeClass = GENERIC_TYPE_CLASS.OBJECT AND_THEN otherValue.TypeClass = GENERIC_TYPE_CLASS.OBJECT THEN
@@ -649,8 +678,6 @@ VAR
 	firstObject : POINTER TO Object;
 	secondObject : POINTER TO Object;
 
-	stringPointer : POINTER TO STRING;
-	wideStringPointer : POINTER TO WSTRING;
 	referenceDataSize : ULINT;
 	valueToCompareDataSize : ULINT;
 	comparedSize : ULINT;
@@ -717,17 +744,18 @@ ELSE
 	END_IF
 
 	IF TypeClass = GENERIC_TYPE_CLASS.STRING_8 AND_THEN otherValue.TypeClass = GENERIC_TYPE_CLASS.STRING_8 THEN
-		stringPointer := Address;
-		referenceDataSize := Strings.GetActualSize(value := stringPointer^);
-		
-		stringPointer := otherValue.Address;		
-		valueToCompareDataSize := Strings.GetActualSize(value := stringPointer^);
+		referenceDataSize := Strings.GetBoundedLength(address := Address, capacity := Size);
+		valueToCompareDataSize := Strings.GetBoundedLength(
+			address := otherValue.Address,
+			capacity := otherValue.Size
+		);
 	ELSIF TypeClass = GENERIC_TYPE_CLASS.STRING_16 AND_THEN otherValue.TypeClass = GENERIC_TYPE_CLASS.STRING_16 THEN
-		wideStringPointer := Address;
-		referenceDataSize := WideStrings.GetActualSize(value := wideStringPointer^);
-		
-		wideStringPointer := otherValue.Address;		
-		valueToCompareDataSize := WideStrings.GetActualSize(value := wideStringPointer^);
+		referenceDataSize := WideStrings.GetBoundedLength(address := Address, capacityBytes := Size)
+			* TO_ULINT(WideStrings.CHAR_SIZE);
+		valueToCompareDataSize := WideStrings.GetBoundedLength(
+			address := otherValue.Address,
+			capacityBytes := otherValue.Size
+		) * TO_ULINT(WideStrings.CHAR_SIZE);
 	ELSE
 		referenceDataSize := Size;
 		valueToCompareDataSize := otherValue.Size;		
@@ -792,17 +820,19 @@ zero. Integers are widened to 64-bit integer representations so equal values acr
 alike; negative signed integers are never equal to unsigned values. BOOLEAN is normalized to zero or one. REAL
 values are widened to LREAL, both signed zeros are normalized, and all NaN encodings share one hash. Nonempty
 OBJECT delegates to the live object's GetHashCode and requires its Equals/hash pair to agree. Strings hash
-their actual terminated byte sequence, independent of storage capacity. Other categories hash all Size bytes,
-matching the representation equality rules; USER_DEFINED includes padding and pointer fields and carries no
-concrete type identity. The caller supplies live storage matching TypeClass and Size and keeps
-equality-relevant data stable while a hash index uses it. IsMemoryOwner does not participate. Descriptors and
-payload are borrowed without mutation, cloning, release or retained references. No instance fields, cached
-hashes or dynamic allocations are introduced by the built-in hashing algorithm; user callbacks may have their
-own costs and failures. The built-in byte hash uses FNV-1a with an explicitly masked 64-bit intermediate,
-without relying on arithmetic overflow. Collisions are allowed and must be resolved with Equals. Hashes are
-not persistent identifiers or portable serialization values. Runtime is proportional to the hashed byte count;
-object and comparer callbacks define their own cost. Descendants cannot override this descriptor operation;
-customize value equality through IEqualityComparer or the stored object equality contract.
+their content bytes up to the first NUL code unit or descriptor Size (excluding the terminating NUL),
+independent of storage capacity; STRING_16 uses endian-independent low/high byte order per WORD code unit.
+Other categories hash all Size bytes, matching the representation equality rules; USER_DEFINED includes
+padding and pointer fields and carries no concrete type identity. The caller supplies live storage matching
+TypeClass and Size and keeps equality-relevant data stable while a hash index uses it. IsMemoryOwner does not
+participate. Descriptors and payload are borrowed without mutation, cloning, release or retained references.
+No instance fields, cached hashes or dynamic allocations are introduced by the built-in hashing algorithm;
+user callbacks may have their own costs and failures. The built-in byte hash uses FNV-1a with an explicitly
+masked 64-bit intermediate, without relying on arithmetic overflow. Collisions are allowed and must be
+resolved with Equals. Hashes are not persistent identifiers or portable serialization values. Runtime is
+proportional to the hashed byte count; object and comparer callbacks define their own cost. Descendants cannot
+override this descriptor operation; customize value equality through IEqualityComparer or the stored object
+equality contract.
 </description>
 *)
 //!<param name="comparer">Optional borrowed equality and hashing strategy; zero selects the built-in rules.</param>
@@ -818,8 +848,11 @@ VAR
 	signedValue : LINT;
 	unsignedValue : ULINT;
 	objectPointer : POINTER TO Object;
-	stringPointer : POINTER TO STRING;
-	wideStringPointer : POINTER TO WSTRING;
+	wordPointer : POINTER TO WORD;
+	currentUnit : WORD;
+	lowByte : BYTE;
+	highByte : BYTE;
+	unitCount : ULINT;
 
 	dataPointer : POINTER TO BYTE;
 	bytePointer : POINTER TO BYTE;
@@ -869,12 +902,30 @@ CASE TypeClass OF
 		dataSize := XSIZEOF(unsignedValue);
 
 	GENERIC_TYPE_CLASS.STRING_8:
-		stringPointer := Address;
-		dataSize := Strings.GetActualSize(value := stringPointer^);
+		dataSize := Strings.GetBoundedLength(address := Address, capacity := Size);
 
 	GENERIC_TYPE_CLASS.STRING_16:
-		wideStringPointer := Address;
-		dataSize := WideStrings.GetActualSize(value := wideStringPointer^);
+		unitCount := WideStrings.GetBoundedLength(address := Address, capacityBytes := Size);
+		hashValue := HASH_OFFSET_BASIS;
+		index := 0;
+
+		WHILE index < unitCount DO
+			wordPointer := Address + TO_LWORD(index * TO_ULINT(WideStrings.CHAR_SIZE));
+			currentUnit := wordPointer^;
+			lowByte := TO_BYTE(currentUnit AND WORD#16#00FF);
+			highByte := TO_BYTE(SHR(currentUnit, 8));
+
+			hashProduct := TO_ULINT(hashValue XOR TO_UDINT(lowByte)) * HASH_PRIME;
+			hashValue := TO_UDINT(hashProduct AND TO_ULINT(UnsignedInt32.MAX_VALUE));
+
+			hashProduct := TO_ULINT(hashValue XOR TO_UDINT(highByte)) * HASH_PRIME;
+			hashValue := TO_UDINT(hashProduct AND TO_ULINT(UnsignedInt32.MAX_VALUE));
+
+			index := index + 1;
+		END_WHILE
+
+		GetHashCode := hashValue;
+		RETURN;
 
 	GENERIC_TYPE_CLASS.OBJECT:
 		objectPointer := Address;

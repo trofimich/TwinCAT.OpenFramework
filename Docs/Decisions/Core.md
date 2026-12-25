@@ -375,17 +375,24 @@ and size of the descriptor before reading it. The existing cursor ownership in t
   `WStringAsciiCaseInsensitive`, `Natural`, `TrimmedOrdinal`, and `TrimmedAsciiCaseInsensitive`. Existing
   `StandardComparers.StringComparer` and `StandardComparers.WStringComparer` remain unchanged for compatibility.
   [StringComparers](../../Sources/TwinCAT.OpenFramework.Comparison/Comparers/StringComparers.TcPOU)
-- **Contract.** Shared helpers (`Internal/StringComparisonHelpers`) bound reads by `Size` and the first NUL
-  code unit (supporting >255 chars; ignoring odd trailing byte for `STRING_16`), treat `Address = 0` or
-  `Size = 0` as empty strings consistently across `Compare`, `AreEqual`, and `GetValueHashCode`, delegate
-  mismatched `TypeClass` operands to `GENERIC_VALUE`, and compute masked 64-bit FNV-1a folded to `UDINT`
-  (matching `GENERIC_VALUE.GetHashCode`; endian-independent low/high byte feed for `WORD`).
+- **Contract.** Core (`TOF_Core.Strings` and `TOF_Core.WideStrings`) owns the reusable primitives
+  `GetBoundedLength`, `IsAsciiDigit`, `IsAsciiWhiteSpace` (`Strings`), `FoldAsciiByte` (`Strings`), and
+  `FoldAsciiWord` (`WideStrings`), bounding reads by descriptor `Size` and the first NUL code unit (supporting
+  >255 chars; ignoring odd trailing byte for `STRING_16`). `Internal/StringComparisonHelpers` keeps only
+  slice/natural/trim-bounds/hash routines and delegates character/length primitives to `Core`.
+  `StringComparers` delegates `IsNull` descriptors (`UNSPECIFIED`, `Address = 0`, or `Size = 0`) and mismatched
+  `TypeClass` operands to `GENERIC_VALUE` across `Compare`, `AreEqual`, and `GetValueHashCode` (so `null` stays
+  distinct from `''` and hashes to `0`), matching `GenericValueFactory.FromParts`. Non-null empty strings hash
+  to the empty FNV-1a offset basis (`2166136261`), and whitespace-only `STRING_8` text in `Trimmed*` trims to
+  `''` (still distinct from `IsNull`). Both `GENERIC_VALUE.GetHashCode` and `StringComparers`
+  hash content code units **excluding** the terminating NUL using masked 64-bit FNV-1a folded to `UDINT`, with
+  endian-independent low/high byte feed for `STRING_16`, so non-null `STRING_8` and `STRING_16` hashes match.
   `Natural` is case-sensitive, compares ASCII digit runs without `ULINT` overflow (significant-digit count,
   then significant digits), and breaks ties by total digit-run length (`"Item1" < "Item01" < "Item2" < "Item10"`),
   keeping `Compare = 0` equivalent to byte equality and matching raw-byte hashing.
-  `Trimmed*` strips the exact ASCII whitespace set used by `TOF_Core.Strings.IsNullOrWhiteSpace`
-  (`16#20`, `16#09`, `16#0A`, `16#0B`, `16#0C`, `16#0D`). Cross-encoding (`STRING_8` ↔ `STRING_16`) and full
-  Unicode case folding remain outside scope.
+  `Trimmed*` strips the exact ASCII whitespace set used by `TOF_Core.Strings.IsAsciiWhiteSpace` /
+  `IsNullOrWhiteSpace` (`16#20`, `16#09`, `16#0A`, `16#0B`, `16#0C`, `16#0D`). Cross-encoding
+  (`STRING_8` ↔ `STRING_16`) and full Unicode case folding remain outside scope.
 
 <a id="core-configuration-2026-11-23"></a>
 

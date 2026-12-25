@@ -42,8 +42,14 @@ END_VAR
 ```
 
 The license block is an ordinary comment; do not add it to the API summary.
-DocGen comments start with `(*!` or `//!`. Do not mix Markdown/rST with DocGen XML markup. In XML text escape
-`&`, `<`, `>`. When sections are needed, use markup supported by DocGen, for example `<h2>`, not Markdown headings.
+DocGen comments start with `(*!` or `//!`. Do not mix Markdown/rST with DocGen XML markup. Do not escape
+`&`, `<`, `>` as XML entities (`&amp;`, `&lt;`, `&gt;`): the owner confirmed in TE1030 preview (2026-12-25,
+`StringNaturalComparer`) that `&lt;` is emitted literally instead of decoded, while raw `<` renders correctly inside
+`<code>` and `<c>`. For tag-like text (for example `<unspecified>`, `Type<3>`), verify in Preview whether TE1030
+preserves it or requires `<literal>...</literal>`. When sections are needed, use markup supported by DocGen, for
+example `<h2>`, not Markdown headings. In the same `StringNaturalComparer` preview (2026-12-25), line breaks inside
+`<code>...</code>` collapsed onto one line while `<ul><li><c>...</c></li></ul>` rendered one item per line cleanly;
+use `<code>` for single-line snippets and `<ul>`/`<ol>` with `<li><c>...</c></li>` for multi-line examples.
 The language of the existing descriptions was not changed during this migration.
 
 The format is based on Beckhoff documentation:
