@@ -73,8 +73,8 @@
     action initiators).
   - Conversions: `To<Target>` from owner/single input (`ToString`, `ToError`); `As<Target>` to reinterpret stored data
     (`AsBool`); `Convert<Source>To<Target>` when naming source (never bare `<Source>To<Target>`); `From<Source>` only on
-    noun-named factory/helper programs (`GenericValueFactory.FromIntValue`). `That*`/`ToBe` chains belong only to
-    Testing assertions.
+    noun-named factory/helper programs (`GenericValueFactory.FromIntValue`). `That*` assertion chains (including
+    negated predicates like `IsNot*` and `DoesNotContain`) belong only to Testing assertions.
 - Properties, `VAR_OUTPUT` values, and state variables use nouns, adjectives, or state predicates (`State`, `Busy`,
   `HasError`; boolean options/policies like `UsePersistentMemory`, `AllowAll` are allowed), never actions. Keep boolean
   names affirmative (`IsReady`, `IsEnabled`, not `IsNotReady`, `NoError`), events past-tense (`StateChanged`), and

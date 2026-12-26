@@ -124,7 +124,7 @@
   - `REFERENCE TO` method parameters reject non-string literals and direct call results (`Method(ref := GetVal())` does
     not compile); pass an intermediate local variable.
   - Passing a `REFERENCE TO T` variable directly to `ANY` (`__SYSTEM.AnyType`) does not report `T`'s type class at
-    runtime (it passes an unsupported `TypeClass` to `GenericTypeClassConvertor`); keep a `POINTER TO T` and pass
+    runtime (it passes an unsupported `TypeClass` to `GenericTypeClasses`); keep a `POINTER TO T` and pass
     `ptr^` when a target variable must be forwarded dynamically to `ANY`.
 - For `VAR_INPUT` parameters of type `ANY` or `ANY_<type>` (including `actual` and `expected` in assertions), pass
   variables — never literals (even type-prefixed), constants, properties, or direct call results.

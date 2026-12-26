@@ -4,31 +4,38 @@ These instructions apply to the entire repository, including tests and samples. 
 instruction takes precedence. Target: TwinCAT 3.1 Build 4026. Platform behavior recorded in the specialized rules
 is owner-confirmed; do not override it based on documentation or assumptions.
 
-## Required context
+## Multi-agent roles and required context
 
-All paths below are relative to the repository root. Before planning, editing, or reviewing dependent work, read
-the relevant files in full; they are mandatory instructions, not optional background:
+All paths below are relative to the repository root. To prevent context bloat and drift across tools (Antigravity,
+Codex, OpenCode), multi-step changes and audits are split across isolated subagents with zero shared chat memory:
 
-| Work | Required rules |
+- **Primary / Coordinator session**: Follow `.agents/skills/deliver-change/SKILL.md`. Keep the main conversation lean by
+  delegating each phase (`planner` -> owner approval -> `implementer` -> `tester` -> `reviewer`) to a fresh subagent.
+- **Specialized subagent session**: Follow your assigned protocol in `AgentRules/Roles/{planner,implementer,tester,reviewer}.md`
+  and stay strictly within that role's boundaries.
+
+Before planning, editing, or reviewing dependent work, read the mandatory rule files for your active role/work in full:
+
+| Work / Active role | Required rules |
 | --- | --- |
-| Design, APIs, contracts, documentation | `AgentRules/DESIGN.md` |
-| ST code, names, formatting | `AgentRules/ST-STYLE.md` |
-| PLC code, memory, exceptions, lifecycle, XML/project files | `AgentRules/TWINCAT.md` |
-| Tests, samples, audits, verification planning | `AgentRules/TESTING-AND-AUDIT.md` |
+| Design, APIs, contracts, documentation (`planner`, `implementer`, `reviewer`) | `AgentRules/DESIGN.md` |
+| ST code, names, formatting (`implementer`, `tester`, `reviewer`) | `AgentRules/ST-STYLE.md` |
+| PLC code, memory, exceptions, lifecycle, XML/project files (`implementer`, `tester`, `reviewer`; `planner` when design depends on lifecycle/memory) | `AgentRules/TWINCAT.md` |
+| Tests, samples, audits, verification (`tester`, `reviewer`) | `AgentRules/TESTING-AND-AUDIT.md` |
 
-For comprehensive code audits, read all four. Read applicable nested instructions, report missing mandatory files, and
-direct subagents to read `AGENTS.md`. Missing files, local context, or clarifications block only dependent work;
-continue independent work.
+Read applicable nested instructions and report missing mandatory files. Missing files, local context, or clarifications
+block only dependent work; continue independent work.
 
 ## Repository layout and persistent knowledge
 
 | Path | Purpose and rules |
 | --- | --- |
-| `AGENTS.md`, `AgentRules/` | Version-controlled workflow and technical rules (keep detailed API contracts beside declarations and `AGENTS.md` short) |
+| `AGENTS.md`, `AgentRules/`, `AgentRules/Roles/` | Version-controlled workflow, technical invariants, and vendor-neutral role protocols (keep detailed API contracts beside declarations and `AGENTS.md` short) |
+| `.agents/`, `.codex/`, `.opencode/` | Cross-platform orchestration skill (`.agents/skills/deliver-change/`) and thin subagent permission wrappers pointing to `AgentRules/Roles/` |
 | `BACKLOG.md` | Single persistent backlog of tasks, unrelated findings, and long-deferred bench/hardware checks |
 | `Docs/ARCHITECTURE.md`, `Docs/Decisions/` | Architecture map (read before architectural work) and durable approved decisions, contracts, alternatives, and confirmed platform facts with date/scope/rationale (read before changing contracts; no unapproved proposals or transient build/test status) |
 | `Docs/Glossary.md`, `Docs/DocGen.md`, `Docs/TestsAndExamples.md` | Shared vocabulary, DocGen reference, and test/example split |
-| `Audit/` | Local, Git-ignored ephemeral buffer (overwrite-or-delete; templates in `Audit/README.md`, the only file left when idle) |
+| `Audit/` | Local, Git-ignored ephemeral handoff buffer (overwrite-or-delete; templates in `Audit/README.md`, the only file left when idle) |
 | `Tools/` | Developer utilities outside PLC rules (change only on explicit instruction; preserve `Tools/OpenFramework.TestCli` CLI contract and exit codes) |
 | `Sources/`, `Concepts/`, `Guides/`, `README.md`, `TECHNICAL_DESCRIPTION.md`, `Tags.txt`, `Icons/`, `Screenshots/`, `CompiledLibraries/` | PLC sources, concepts/guides, public/publication metadata, images, and Git-ignored build output |
 
@@ -36,9 +43,9 @@ Update designated files rather than creating competing TODO/backlog/status/plan 
 when needed and never invent missing decisions or results; when continuing work, cross-check `Audit/` and `BACKLOG.md`
 claims against the base revision and current files:
 - `Audit/PLAN.md`: any plan request authorizes writing `Audit/PLAN.md` as `Чернетка` (ask before overwriting an
-  unfinished plan; never keep plans only in chat or tool-private artifacts). Update it on disk in the same turn as each
-  micro-step per `Audit/README.md` (`[x]`/`[>]`/`[ ]`, base revision, status, chat decisions not in `git diff`), and
-  delete it once all steps finish and pending checks move to `Audit/VALIDATION.md`.
+  unfinished plan; never keep plans only in chat or tool-private artifacts). Update phase progress on disk per
+  `Audit/README.md` (`[x]`/`[>]`/`[ ]`, base revision, status, chat decisions not in `git diff`), and delete it once
+  all phases pass review and pending Build 4026 checks move to `Audit/VALIDATION.md`.
 - `Audit/VALIDATION.md` & `Audit/Reports/<topic>.md`: queue unexecuted Build 4026 owner checks for recent changes in
   `VALIDATION.md`, removing entries on owner `PASS` and deleting the file when empty; delete temporary `Reports/` files
   once findings are fixed or triaged to `BACKLOG.md`.
@@ -46,21 +53,21 @@ claims against the base revision and current files:
 ## Language, terms, and authorizations
 
 - Communicate with the owner in Ukrainian unless requested otherwise. Keep replies minimal: no intros, filler,
-  boilerplate checklists, or unrequested reports (for code steps, state only the step outcome, next micro-step, and any
-  real risk, unverified assumption, or critical review pointer; output detailed reports only for audits or explicit
-  requests). When clarification or conflict resolution is needed, ask at most 2 concrete one-sentence questions.
+  boilerplate checklists, or unrequested reports (on delivery, state only the verified outcome, queued Build 4026
+  checks, and any real risk, unverified assumption, or critical review pointer; output detailed reports only for audits
+  or explicit requests). When clarification or conflict resolution is needed, ask at most 2 concrete one-sentence
+  questions.
 - Write code, comments, identifiers, commit messages, and DocGen in English; keep local `Audit/` files in Ukrainian.
-- Owner: project author who authorizes plans/contracts and runs verifications.
+- Owner: project author who authorizes plans/contracts and runs Build 4026 verifications.
 - Agreed plan/contract: owner-approved in chat or recorded with approval evidence. An audit request authorizes
-  analysis/reporting only, and a contract alone does not authorize code/contract edits; once implementation is
-  authorized, approval remains valid across steps and chats (continue unfinished steps without re-asking approval or
-  replaying completed/reverted edits). Obtain owner decisions for unauthorized new behavior or public API changes,
-  stating contracts or tradeoffs briefly (deep analysis only when complex or requested).
+  analysis/reporting only, and a contract alone does not authorize code/contract edits. Once a plan is approved, execute
+  the full delivery pipeline (`implementer` -> `tester` -> `reviewer`, including up to 2 automatic review-repair cycles)
+  without intermediate pauses — pausing only if fixing an issue requires an unauthorized new behavior or public API
+  change. Approval remains valid across sessions (continue unfinished approved phases without re-asking approval or
+  replaying completed/reverted edits).
 
 ## Scope and design
 
-- Work in micro-steps: unless batch execution is explicitly requested, implement one small unit at a time (~15–30 lines
-  or one narrow edit, without creating many files at once) and pause for owner check before proceeding.
 - Write the simplest code satisfying the contract: do not add unrequested functions, members, patterns, abstractions, or
   handling beyond mandatory contract and TwinCAT safety rules. Do not rewrite existing code without direct need;
   preserve owner changes and separate refactoring, optimization, and behavior changes.
@@ -76,12 +83,15 @@ claims against the base revision and current files:
 
 ## Execution and verification
 
-- Without explicit owner authorization, do not run compilation/builds, test suites, PLC runtime, hardware activation,
-  XML validation, check scripts, or DocGen generation, and do not stage, commit/amend, push, reset, checkout, restore,
-  or stash in Git (reading, searching, and Git `status`, `diff`, `log`, `show` are permitted).
-- Cover new behavior and fixed defects with regression tests per `AgentRules/TESTING-AND-AUDIT.md` as a dedicated
-  micro-step (authorized by plan approval) and note checks left for the owner.
-- Before concluding any code change, silently verify compliance with `AgentRules/*`, bounded dynamic allocation and
-  execution time (PLC determinism), and rollback/review pointers, resolving confirmed in-scope failures before finishing.
+- Without explicit owner authorization, do not run TwinCAT compilation/builds, test suites, PLC runtime, hardware
+  activation, or DocGen generation, and do not stage, commit/amend, push, reset, checkout, restore, or stash in Git.
+  Reading, searching, Git `status`/`diff`/`log`/`show`, and running the read-only static file checker
+  `.agents/skills/deliver-change/scripts/Test-TwinCatFiles.ps1` are permitted.
+- Cover new behavior and fixed defects with contract-driven regression tests per `AgentRules/TESTING-AND-AUDIT.md` in
+  the dedicated `tester` phase (authorized by plan approval) and queue Build 4026 runtime/XAE checks in
+  `Audit/VALIDATION.md`.
+- Verify every delivery in a fresh read-only `reviewer` context against `AgentRules/*`, `Test-TwinCatFiles.ps1`, bounded
+  dynamic allocation and execution time (PLC determinism), and rollback/review pointers, resolving confirmed in-scope
+  failures before handing back to the owner.
 - Verification evidence applies only to its recorded revision. Distinguish reasoning, static review, compilation, and
   runtime evidence; never present unexecuted verification as passed or claim independent/owner review without evidence.

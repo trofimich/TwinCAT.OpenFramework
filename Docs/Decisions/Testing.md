@@ -152,7 +152,7 @@ unsafe diagnostic formatting in `AssertionContext`:
 - **No extra contexts for other arrays, `XINT`/`UXINT`/`XWORD`, or `INTERFACE`:** omitted to avoid inflating
   the public API and static memory embedded in every `TestCase` instance. On x64 Build 4026, the owner confirmed
   that `ANY` reports `TYPE_LINT`, `TYPE_ULINT`, and `TYPE_LWORD` for `XINT`, `UXINT`, and `XWORD` respectively,
-  so `TOF_Core.GenericTypeClassConvertor` already supports them without changes.
+  so `TOF_Core.GenericTypeClasses` already supports them without changes.
 - **`BytesAssertionContext` (`ThatByteArray`, `ThatBytes`):** borrows `(_ActualAddress : POINTER TO BYTE,
   _ActualSize : ULINT)` without copying or allocating. `ThatByteArray`, `ToBe`, and `NotToBe` accept
   `VAR_IN_OUT CONSTANT ARRAY [*] OF BYTE` with arbitrary index bounds (including empty generic arrays).
@@ -165,3 +165,33 @@ unsafe diagnostic formatting in `AssertionContext`:
   `AsWString255()` only when `IsConvertibleTo(STRING_16)`, formats `POINTER_TO` of `SIZEOF(PVOID)` width as an
   unsigned decimal address, and formats other categories as `TypeClass (N bytes)` (adding the first differing
   byte offset for equal-sized `USER_DEFINED` mismatches in `ToBe`).
+
+<a id="unified-assertion-context-predicate-names-2026-12-26"></a>
+
+## 2026-12-26. Unified assertion context predicate names
+
+The owner approved a breaking public API rename in `TwinCAT.OpenFramework.Testing/Assertions` to unify all fluent
+assertion methods after `Assert.That*(actual)` under one grammatical model (3rd-person singular predicates:
+`Is...` / `IsNot...` for states and comparisons; `<Verb>s` / `DoesNot<Verb>` for transitive verbs), replacing the
+mixed `Expect(x).to*` infinitive style:
+
+- `ToBe` -> `IsEqualTo`
+- `NotToBe` -> `IsNotEqualTo`
+- `ToContain` -> `Contains`
+- `NotToContain` -> `DoesNotContain`
+- `ToStartWith` -> `StartsWith`
+- `ToEndWith` -> `EndsWith`
+- `ToEqualBytes` -> `IsEqualToBytes`
+- `NotToEqualBytes` -> `IsNotEqualToBytes`
+- `ToBeFilledWith` -> `IsFilledWith`
+- `IsGreaterThanOrEquals` -> `IsGreaterThanOrEqualTo`
+- `IsLessThanOrEquals` -> `IsLessThanOrEqualTo`
+
+`Equals` cannot be used for equality assertions because all assertion contexts extend `TOF_Core.Object`, which
+already declares `METHOD Equals : BOOL`. Existing consistent methods (`IsTrue`, `IsFalse`, `IsNull`, `IsNotNull`,
+`IsEmpty`, `IsNotEmpty`, `IsGreaterThan`, `IsLessThan`) are unchanged. `DoesNotStartWith` and `DoesNotEndWith`
+are not added.
+
+XML `Id` attributes, folders, parameter names, behavior, and diagnostics are preserved. External callers and tests
+must migrate to the new names and rebuild. Historical entries above (2026-12-18) retain the names in effect at
+that date.

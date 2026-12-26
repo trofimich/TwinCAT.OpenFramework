@@ -396,14 +396,15 @@ restore automatic comparison. For a persisted custom comparer, use the
 
 ## Reading a declared variable
 
-`GetOwnedVariableElement` returns a writable reference to a variable by its name. Missing names and
-bound external PLC signals raise an error.
+`GetOwnedVariableValue` returns a writable borrowed `GENERIC_VALUE` for a variable by its
+`variableName`. Pass `initial := TRUE` to access the reset image instead of the current value
+(modifying it changes what future resets restore). Missing names and bound external PLC signals
+raise an error.
 
 To inspect all declared variables on a step or workflow, set `position := 0` and keep
 calling `ReadNextVariableDeclaration` until it returns `FALSE` (this skips bound external PLC
-signals). `variable` gives the stored generic type and byte size. Pass a matching destination
-variable, wrapped with `TOF_Core.SystemAnyTypes.CreateAnyTypeByAny(anyValue := destination)`, to
-`CopyInitialElement` to copy the reset value. Keep that variable live and writable through the copy.
+signals). `variable` gives the stored generic type and byte size. Call
+`GetOwnedVariableValue(variableName := name, initial := TRUE)` to read the reset value.
 Identical types share one canonical name when saved: a `BYTE` is written as `USINT`, and `WORD` as `UINT`.
 
 <a id="migrating-condition-variables"></a>

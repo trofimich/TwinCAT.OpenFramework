@@ -19,9 +19,9 @@
   failed condition in diagnostics.
 - Complete cleanup before reporting test completion (or use an independent cleanup driver), report cleanup failures
   without masking the primary failure, and verify contracted physical native release independently.
-- Per [AGENTS.md](../AGENTS.md#execution-and-verification), plan regression tests as a dedicated micro-step (stating any
-  test-framework coverage limitations in the plan), comment non-trivial fixture or coverage choices beside the test, and
-  queue unexecuted build/test or manual checks in `Audit/VALIDATION.md`.
+- Per [AGENTS.md](../AGENTS.md#execution-and-verification), plan regression tests as a dedicated `tester` phase (stating
+  any test-framework coverage limitations in the plan), comment non-trivial fixture or coverage choices beside the test,
+  and queue unexecuted build/test or manual checks in `Audit/VALIDATION.md`.
 - Never call `FB_init` or `FB_exit` explicitly in ST tests (`FB_init` re-runs compiler zero-initialization, and explicit
   `FB_exit` is unsupported); cover `FB_reinit()` and `Rebind`/`OnReinit*` paths in unit tests, and queue
   `bInCopyCode = TRUE` copy-relocation checks in `Audit/VALIDATION.md`.

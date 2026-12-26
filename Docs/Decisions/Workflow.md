@@ -1,5 +1,24 @@
 # Workflow: current status and implementation contracts
 
+<a id="workflow-create-local-variable-from-buffer-signature-2026-12-26"></a>
+
+## 2026-12-26. `CreateLocalVariableFromBuffer` typed parameters
+
+With owner approval, `IVariableScope.CreateLocalVariableFromBuffer` (and `WorkflowLifecycleObject` /
+`VariableStorage`) replaced `typeName : STRING` with `genericTypeClass : TOF_Core.GENERIC_TYPE_CLASS` and
+`size : UDINT`:
+
+- `VariableStorage.CreateLocalVariableFromBuffer` validates that the category is an elementary scalar or string and
+  that `size` matches it (`1`/`2`/`4`/`8` for fixed scalars, `>= 1` for `STRING_8`, even `>= 2` for `STRING_16`)
+  before calling `storeVariable`. This removes `VariableStorage`'s dependency on `WorkflowSerialization`.
+- `WorkflowSerialization.ParseIecTypeName` now delegates to `TOF_Core.SystemAnyTypes.TryParse` (preserving
+  `TYPE_BYTE`/`TYPE_USINT` and `TYPE_WORD`/`TYPE_UINT` for `JsonDatatypes`).
+- `WorkflowSerialization.readDeclarationValue` maps the already parsed `__SYSTEM.AnyType` through
+  `TOF_Core.GenericTypeClasses.GetGenericTypeClassBySystemAnyType`, avoiding double parsing.
+
+Compatibility (breaking change): external callers and custom `IVariableScope` implementations must update
+`CreateLocalVariableFromBuffer` to accept `(name, genericTypeClass, size, initialData)`.
+
 <a id="workflow-remove-error-copy-wrappers-2026-12-25"></a>
 
 ## 2026-12-25. Removal of `CopyFailError` and `CopyCaughtError`

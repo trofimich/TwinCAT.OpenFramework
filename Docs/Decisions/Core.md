@@ -16,6 +16,28 @@ owner.
 Updated **2026-11-19**. This is a summary of the current contracts of the `TwinCAT_OpenFramework_Core` library.
 Implementation details are described beside the declarations in the code.
 
+<a id="type-class-try-parse-and-rename-2026-12-26"></a>
+
+## 2026-12-26. `TryParse` and rename of `GenericTypeClassConvertor` to `GenericTypeClasses`
+
+With owner approval:
+
+- Added `SystemAnyTypes.TryParse(typeName : STRING) : BOOL` with outputs `typeClass : __SYSTEM.TYPE_CLASS` and
+  `size : UDINT`. Matches elementary IEC names case-insensitively (`STRING(n)`/`WSTRING(n)` include the terminator,
+  capacity capped at `1073741809` so the byte size fits in `DINT`). Does not throw or allocate; resets outputs to
+  `TYPE_NONE` / `0` on `FALSE`.
+- Added `GenericTypeClasses.TryParse(typeName : STRING) : BOOL` with outputs `genericTypeClass : GENERIC_TYPE_CLASS`
+  and `size : UDINT`. Matches `GENERIC_TYPE_CLASS` names case-insensitively (except `UNSPECIFIED`, `USER_DEFINED` and
+  `OBJECT`), including `POINTER_TO` (`SIZEOF(PVOID)`), bare `STRING_8` (`SIZEOF(STRING)`), bare `STRING_16`
+  (`SIZEOF(WSTRING)`), `STRING_8(n)` and `STRING_16(n)`; unrecognized names fall back to `SystemAnyTypes.TryParse` and
+  `TryGetGenericTypeClassBySystemTypeClass` for elementary IEC aliases (resets outputs to `UNSPECIFIED` / `0` on
+  `FALSE`).
+- Renamed `GenericTypeClassConvertor` to `GenericTypeClasses` (preserving object GUID
+  `{3926d7cc-d133-4c1c-820a-65e2a022d573}`).
+
+Compatibility (breaking change): external callers must rename `TOF_Core.GenericTypeClassConvertor` to
+`TOF_Core.GenericTypeClasses`.
+
 <a id="read-only-error-copy-to-2026-12-25"></a>
 
 ## 2026-12-25. `READ_ONLY_ERROR.CopyTo`
@@ -676,3 +698,53 @@ structured serialization role rather than setup/configuration:
   `JsonSerializationWriter` (matching JSON tests and `HowTo/JSON/JsonSerializationExample` renamed to match;
   `MockConfigurationWritable` -> `MockSerializable`).
 - Existing JSON v1 wire format and runtime error text (`"Cannot write configuration document"`) are unchanged.
+
+## 2026-12-26. Replace `SERIALIZATION_VALUE_TYPE` with `__SYSTEM.TYPE_CLASS`
+
+With owner approval, `SERIALIZATION_VALUE_TYPE` was removed in favor of the built-in `__SYSTEM.TYPE_CLASS` across
+`ISerializationReader.ReadValue`, `ISerializationWriter.WriteValue`, `SerializationValueTypes.IsValidSize`,
+`JsonDatatypes.ToDatatypeName`, `JsonSerializationReader`, `JsonSerializationWriter`, `TOF_Workflow`, `HowTo`, and
+tests:
+
+- `GENERIC_TYPE_CLASS` was not used because it merges distinct bit-string and unsigned types (`BYTE`/`USINT`,
+  `WORD`/`UINT`, `DWORD`/`UDINT`, `LWORD`/`ULINT`) needed by `FB_JsonReadWriteDatatype`.
+- The 4 shortened names mapped to TwinCAT names: `TYPE_TOD` -> `TYPE_TIMEOFDAY`, `TYPE_LTOD` -> `TYPE_LTIMEOFDAY`,
+  `TYPE_DT` -> `TYPE_DATEANDTIME`, `TYPE_LDT` -> `TYPE_LDATEANDTIME`.
+- `WorkflowSerialization.GetConfigurationValueType` was removed because all call sites already validate via
+  `ParseIecTypeName` or `FormatIecTypeName`.
+- `SerializationValueTypes` remains in place (now validating `__SYSTEM.TYPE_CLASS`) because it also owns the shared
+  `STRING_TYPE_PREFIX` / `WSTRING_TYPE_PREFIX` / `STRING_TYPE_NAME_SUFFIX` constants.
+- Compatibility (breaking change): external callers and custom `ISerializationReader`/`ISerializationWriter`
+  implementations must pass/accept `__SYSTEM.TYPE_CLASS` instead of `TOF_Core.SERIALIZATION_VALUE_TYPE`.
+  Unsupported `__SYSTEM.TYPE_CLASS` values continue to be rejected at runtime by `IsValidSize` / `ToDatatypeName`
+  (throwing `ArgumentValueNotSupportedException` with `argumentName := 'size'` as before).
+
+<a id="ipredicate-read-only-generic-value-2026-12-26"></a>
+
+## 2026-12-26. Migrate `IPredicate.Check` to `REFERENCE TO READ_ONLY_GENERIC_VALUE` (Variant A)
+
+With owner approval, `TOF_Core.IPredicate.Check` was migrated from `VAR_INPUT valueToCompare : __SYSTEM.AnyType` to
+`VAR_INPUT valueToCompare : REFERENCE TO READ_ONLY_GENERIC_VALUE` (`TOF_Core.READ_ONLY_GENERIC_VALUE` outside
+`TOF_Core`), keeping Variant A (`REFERENCE TO`, not `VAR_IN_OUT CONSTANT`):
+
+- **Invalid-reference policy:** Mandatory `REFERENCE TO` arguments are validated with
+  `IF NOT __ISVALIDREF(valueToCompare) THEN` throwing `ArgumentNotSpecifiedException`
+  (`argumentName := 'valueToCompare'`), matching `SystemAnyTypes.CreateAnyTypeByGenericValue` and
+  `CatchActivity.CaptureError`.
+- **`BytewiseEqualityPredicate.Check`:** Removes the `diSize < 0` check (`Size` is `ULINT`), copies
+  `valueToCompare.Size` into a local `querySize : ULINT` before passing it to `ThrowArgumentOutOfRange` (avoiding
+  passing a `REFERENCE TO` field directly to `ANY`) when `querySize > TO_ULINT(TOF_Core.UnsignedInt32.MAX_VALUE)`,
+  preserves empty-operand semantics (`Address = 0` or `Size = 0`), compares `TypeClass` directly with
+  `GENERIC_TYPE_CLASS.STRING_8` / `STRING_16` without `SystemTypeClassConvertor` or `AsAnyType`, and widens
+  `Strings.GetActualSize` / `WideStrings.GetActualSize` results to `ULINT` before comparing and calling
+  `Tc2_System.MEMCMP`. `SetReferenceValueByAny` and `SetReferenceValueByAnyType` are unchanged.
+- **`SameStoragePredicate.Check`:** Validates `__ISVALIDREF(valueToCompare)` and compares `Address`, `Size`, and
+  `TypeClass` directly without `TO_DINT` or `SystemTypeClassConvertor`. Type-conversion exceptions no longer occur,
+  and `OBJECT` and `USER_DEFINED` are no longer conflated into `TYPE_USERDEF`. `SetReferenceValueByAny` and
+  `SetReferenceValueByAnyType` are unchanged.
+- **Call sites:** `List.FindSingle`, `List.RemoveMatched`, and `VariableEqualsValueCondition.OnEvaluate` pass
+  their live `GENERIC_VALUE` directly without calling `AsAnyType()`. `IReadOnlyList.FindSingle` and
+  `List.FindSingle` DocGen now reflect preserved explicit `GENERIC_TYPE_CLASS` (including `OBJECT`).
+- **Compatibility (breaking change):** External `IPredicate` implementations and direct `Check(...)` callers must
+  update their parameter/argument type to `REFERENCE TO TOF_Core.READ_ONLY_GENERIC_VALUE` and reject invalid
+  references with `ArgumentNotSpecifiedException`.

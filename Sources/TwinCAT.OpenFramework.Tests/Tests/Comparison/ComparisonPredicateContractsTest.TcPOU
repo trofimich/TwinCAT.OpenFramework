@@ -33,27 +33,55 @@ END_VAR]]></Declaration>
     <Folder Name="Overriden methods" Id="{e6b38a52-e445-414b-8fd3-72a0ed678f41}" />
     <Method Name="ExecuteTest" Id="{eb6c5aeb-5c0e-4e8d-aafb-012686226155}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(*
-Checks matching text in disjoint storage and the result of mutating the borrowed source.
+Checks storage identity, snapshot ownership, replacement, category separation, and boundary guards.
 
-Replaces the snapshot through its own view, then checks that an enum descriptor with an unsupported
-byte size is rejected and leaves the snapshot readable.
+Uses non-owning descriptors created from live variables and synthetic metadata. Verifies invalid reference
+rejection on both predicates, rejection of oversized byte queries with intact ULINT diagnostics,
+OBJECT vs USER_DEFINED separation in SameStoragePredicate, and WSTRING matching across capacities.
 *)
 METHOD PROTECTED ExecuteTest
 VAR
 	matchingText : STRING(8) := 'sample';
-	sourceValue : __SYSTEM.AnyType;
-	query : __SYSTEM.AnyType;
+	wideReference : WSTRING(24) := "sample";
+	wideMatching : WSTRING(8) := "sample";
+	wideDifferent : WSTRING(8) := "other";
+	sourceAny : __SYSTEM.AnyType;
+	queryAny : __SYSTEM.AnyType;
+	sourceValue : TOF_Core.GENERIC_VALUE;
+	query : TOF_Core.GENERIC_VALUE;
+	wideMatchingQuery : TOF_Core.GENERIC_VALUE;
+	wideDifferentQuery : TOF_Core.GENERIC_VALUE;
 	view : __SYSTEM.AnyType;
 	invalidValue : __SYSTEM.AnyType;
+	userDefinedReference : __SYSTEM.AnyType;
+	objectDescriptor : TOF_Core.GENERIC_VALUE;
+	oversizedSize : ULINT;
+	oversizedQuery : TOF_Core.GENERIC_VALUE;
+	nullDescriptorPtr : POINTER TO TOF_Core.GENERIC_VALUE := 0;
 	exceptionCode : __SYSTEM.ExceptionCode;
 	caught : TOF_Core.IException;
 	notSupported : TOF_Core.INotSupportedException;
 	outOfRange : TOF_Core.IArgumentOutOfRangeException;
+	argumentNotSpecified : TOF_Core.IArgumentNotSpecifiedException;
+	diagnosticMessage : TOF_Core.ERROR_MESSAGE;
+	rejected : BOOL;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[_Source := matchingText;
-sourceValue := TOF_Core.SystemAnyTypes.CreateAnyTypeByAny(anyValue := _Source);
-query := TOF_Core.SystemAnyTypes.CreateAnyTypeByAny(anyValue := matchingText);
+sourceAny := TOF_Core.SystemAnyTypes.CreateAnyTypeByAny(anyValue := _Source);
+queryAny := TOF_Core.SystemAnyTypes.CreateAnyTypeByAny(anyValue := matchingText);
+sourceValue := TOF_Core.GenericValueFactory.FromAnyType(
+	value := sourceAny,
+	isObject := FALSE,
+	memoryManagementBehavior :=
+		TOF_Core.GENERIC_MEMORY_MANAGEMENT_BEHAVIOR.STORE_ORIGINAL_REFERENCE_AND_NOT_OWNS_MEMORY
+);
+query := TOF_Core.GenericValueFactory.FromAnyType(
+	value := queryAny,
+	isObject := FALSE,
+	memoryManagementBehavior :=
+		TOF_Core.GENERIC_MEMORY_MANAGEMENT_BEHAVIOR.STORE_ORIGINAL_REFERENCE_AND_NOT_OWNS_MEMORY
+);
 _Storage.SetReferenceValueByAny(referenceValue := _Source);
 _Snapshot.SetReferenceValueByAny(referenceValue := _Source);
 
@@ -93,7 +121,7 @@ Assert.ThatBool(
 
 // Three readable bytes cannot be mapped as an enum by the descriptor factory.
 invalidValue.TypeClass := __SYSTEM.TYPE_CLASS.TYPE_ENUM;
-invalidValue.pValue := sourceValue.pValue;
+invalidValue.pValue := sourceAny.pValue;
 invalidValue.diSize := 3;
 
 __TRY
@@ -108,7 +136,7 @@ __CATCH(exceptionCode)
 __ENDTRY
 
 Assert.ThatBool(
-	actual := __QUERYINTERFACE(caught, notSupported),
+	actual := caught <> 0 AND_THEN __QUERYINTERFACE(caught, notSupported),
 	message := "Unsupported enum metadata must fail during replacement"
 ).IsTrue();
 Assert.ThatBool(
@@ -116,13 +144,22 @@ Assert.ThatBool(
 	message := "Rejected replacement must leave the previous snapshot readable"
 ).IsTrue();
 
-invalidValue.TypeClass := __SYSTEM.TYPE_CLASS.TYPE_BYTE;
-invalidValue.pValue := sourceValue.pValue;
-invalidValue.diSize := -1;
+// Synthetic descriptor exercises the ULINT -> UDINT guard without allocating a >4 GiB buffer.
+oversizedSize := TO_ULINT(TOF_Core.UnsignedInt32.MAX_VALUE) + 1;
+oversizedQuery := TOF_Core.GenericValueFactory.FromParts(
+	genericTypeClass := TOF_Core.GENERIC_TYPE_CLASS.UINT_8,
+	address := sourceAny.pValue,
+	size := oversizedSize,
+	memoryManagementBehavior :=
+		TOF_Core.GENERIC_MEMORY_MANAGEMENT_BEHAVIOR.STORE_ORIGINAL_REFERENCE_AND_NOT_OWNS_MEMORY
+);
 caught := 0;
+outOfRange := 0;
+diagnosticMessage := "";
+rejected := FALSE;
 
 __TRY
-	_Snapshot.Check(valueToCompare := invalidValue);
+	_Snapshot.Check(valueToCompare := oversizedQuery);
 __CATCH(exceptionCode)
 	caught := TOF_Core.ExceptionManager.GetLastException(
 		exceptionCode := exceptionCode,
@@ -130,12 +167,124 @@ __CATCH(exceptionCode)
 		catchPointPOUName := __POUNAME(),
 		catchPointPosition := __POSITION()
 	);
+	rejected := caught <> 0 AND_THEN __QUERYINTERFACE(caught, outOfRange);
 __ENDTRY
 
 Assert.ThatBool(
-	actual := __QUERYINTERFACE(caught, outOfRange),
-	message := "Negative query diSize must raise ArgumentOutOfRangeException"
-).IsTrue();]]></ST>
+	actual := rejected,
+	message := "Query Size above UnsignedInt32.MAX_VALUE must raise ArgumentOutOfRangeException"
+).IsTrue();
+
+IF outOfRange <> 0 THEN
+	diagnosticMessage := outOfRange.GetMessage();
+END_IF
+
+Assert.ThatWideString(
+	actual := diagnosticMessage,
+	message := "Oversized query diagnostic must report the intact ULINT argument value"
+).Contains(substring := "'valueToCompare.Size' has invalid value '4294967296'");
+
+caught := 0;
+argumentNotSpecified := 0;
+diagnosticMessage := "";
+rejected := FALSE;
+
+__TRY
+	_Storage.Check(valueToCompare := nullDescriptorPtr^);
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejected := caught <> 0 AND_THEN __QUERYINTERFACE(caught, argumentNotSpecified);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := rejected,
+	message := "SameStoragePredicate.Check must reject an invalid reference with ArgumentNotSpecifiedException"
+).IsTrue();
+
+IF argumentNotSpecified <> 0 THEN
+	diagnosticMessage := argumentNotSpecified.GetMessage();
+END_IF
+
+Assert.ThatWideString(
+	actual := diagnosticMessage,
+	message := "SameStoragePredicate.Check invalid-reference diagnostic must name valueToCompare"
+).Contains(substring := "'valueToCompare'");
+
+caught := 0;
+argumentNotSpecified := 0;
+diagnosticMessage := "";
+rejected := FALSE;
+
+__TRY
+	_Snapshot.Check(valueToCompare := nullDescriptorPtr^);
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejected := caught <> 0 AND_THEN __QUERYINTERFACE(caught, argumentNotSpecified);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := rejected,
+	message := "BytewiseEqualityPredicate.Check must reject an invalid reference with ArgumentNotSpecifiedException"
+).IsTrue();
+
+IF argumentNotSpecified <> 0 THEN
+	diagnosticMessage := argumentNotSpecified.GetMessage();
+END_IF
+
+Assert.ThatWideString(
+	actual := diagnosticMessage,
+	message := "BytewiseEqualityPredicate.Check invalid-reference diagnostic must name valueToCompare"
+).Contains(substring := "'valueToCompare'");
+
+// SetReferenceValueByAnyType maps TYPE_USERDEF with isObject = FALSE to USER_DEFINED.
+// Check never dereferences payloads, so synthetic OBJECT metadata at the same address is safe.
+userDefinedReference.TypeClass := __SYSTEM.TYPE_CLASS.TYPE_USERDEF;
+userDefinedReference.pValue := sourceAny.pValue;
+userDefinedReference.diSize := 8;
+_Storage.SetReferenceValueByAnyType(referenceValue := userDefinedReference);
+objectDescriptor := TOF_Core.GenericValueFactory.FromParts(
+	genericTypeClass := TOF_Core.GENERIC_TYPE_CLASS.OBJECT,
+	address := sourceAny.pValue,
+	size := 4,
+	memoryManagementBehavior :=
+		TOF_Core.GENERIC_MEMORY_MANAGEMENT_BEHAVIOR.STORE_ORIGINAL_REFERENCE_AND_NOT_OWNS_MEMORY
+);
+Assert.ThatBool(
+	actual := _Storage.Check(valueToCompare := objectDescriptor),
+	message := "SameStoragePredicate must distinguish OBJECT from USER_DEFINED at the same address"
+).IsFalse();
+
+wideMatchingQuery := TOF_Core.GenericValueFactory.FromAny(
+	value := wideMatching,
+	isObject := FALSE,
+	memoryManagementBehavior :=
+		TOF_Core.GENERIC_MEMORY_MANAGEMENT_BEHAVIOR.STORE_ORIGINAL_REFERENCE_AND_NOT_OWNS_MEMORY
+);
+wideDifferentQuery := TOF_Core.GenericValueFactory.FromAny(
+	value := wideDifferent,
+	isObject := FALSE,
+	memoryManagementBehavior :=
+		TOF_Core.GENERIC_MEMORY_MANAGEMENT_BEHAVIOR.STORE_ORIGINAL_REFERENCE_AND_NOT_OWNS_MEMORY
+);
+_Snapshot.SetReferenceValueByAny(referenceValue := wideReference);
+Assert.ThatBool(
+	actual := _Snapshot.Check(valueToCompare := wideMatchingQuery),
+	message := "Equal terminated WSTRING text must match across different capacities"
+).IsTrue();
+Assert.ThatBool(
+	actual := _Snapshot.Check(valueToCompare := wideDifferentQuery),
+	message := "Unequal terminated WSTRING text must not match"
+).IsFalse();]]></ST>
       </Implementation>
     </Method>
     <Method Name="OnAfterTest" Id="{03f0e113-d77f-4be3-a724-03bc9a307220}" FolderPath="Overriden methods\">
