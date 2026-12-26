@@ -29,53 +29,56 @@
   - Variadic-style string concatenation helpers when passing sequential fragments (`Concat255`, `ConcatFit255`,
     `Append255`, `AppendFit255`).
 
+### Readability and Decomposition
+
+- Optimize methods for readability: keep one clear purpose, use guard clauses / early `RETURN` for shallow nesting, and
+  declare only needed locals. Omit single-use locals when inlining stays clear and valid in TwinCAT ST, but keep them
+  to clarify intent, avoid repetition, enforce evaluation order, or isolate `VAR_OUTPUT` buffers.
+- Extract `PRIVATE` helpers ([TWINCAT.md](TWINCAT.md#member-folders)) when mixed phases, deep branching, or
+  branch-specific locals obscure the main flow — not just for line count from multiline calls, and never fragmenting
+  linear steps or short checks. Preserve `__TRY`/`__CATCH` and stack-unwind safety, `__POUNAME()`/`__POSITION()`
+  diagnostics, and `estimated-stack-usage` budgets.
+
 ### Naming Conventions
 
-- Names must express role and behavior: distinguish configuration, current state, and observation, and name specific
-  actions or failure causes when generic words obscure meaning (e.g. `ThrowOnGetMessage`, not `FailMessage`). Use
-  `directory` for a file system directory.
-- Do not rename clear identifiers for stylistic uniformity, third-party APIs, or existing public APIs solely for style
-  without owner approval (remaining deviations are tracked in `BACKLOG.md`).
-- `UPPER_SNAKE_CASE`: type aliases, structs, unions, enum types/values, and data-record/descriptor FBs that neither
-  directly nor indirectly inherit from `Object` (e.g. `ERROR`, `READ_ONLY_ERROR`, `GENERIC_VALUE`).
-- `UPPER_SNAKE_CASE` for constants in `VAR CONSTANT`, `VAR_OUTPUT CONSTANT`, `VAR_GLOBAL CONSTANT`, and
-  `VAR_GENERIC CONSTANT` (including local, private, and test constants; omit leading underscores; tool-generated
-  `stLibVersion_*` in `Global_Version` GVLs are exempt). `VAR_INPUT CONSTANT` and `VAR_IN_OUT CONSTANT` declare
-  parameters (`camelCase`). Keep constants in the narrowest owning scope (see
-  [DESIGN.md](DESIGN.md#architecture--design) for schema fields).
-- `PascalCase`: all other FBs/classes without type prefixes (`List`, `AutomationRunner`); interfaces with a leading `I`
-  named for a client-facing role noun or `-able` capability without implementation details (`IAutomationComponent`);
-  public, protected, and internal methods and properties.
-- `_PascalCase` for private FB/class fields (`_AllocationFailed`); `camelCase` for private methods and properties
-  (`cleanupTaskMemory`, `currentState`), local variables, and parameters.
-- No Hungarian or type prefixes (`p`, `b`, `s`, `str`, `n`, `i`, `a`, etc.) on variables, parameters, or pointers; use
-  semantic names (`data`, `targetWords`, `currentLength`, `newMemory`). Single-letter names (`i`, `j`, `k`) are allowed
-  only for simple integer loop counters. Preserve TwinCAT lifecycle parameter names (`bInitRetains`, `bInCopyCode` in
-  `FB_init` and `FB_exit`).
-- Name executable members (methods, actions, functions, including private/test helpers `test*`, `check*`, `assert*`)
-  with a verb or verb phrase describing contracted behavior rather than internal mechanics (`GetConfigurationValueType`,
-  never a bare noun):
-  - `Get` returns an existing value or deterministic mapping (invalid/missing input may raise); `Find` searches (absence
-    is an expected return outcome); `Try<Verb>` obeys the Try contract (never raises).
-  - `Create` constructs/allocates; `Parse`/`Format` convert text <-> values; `Read`/`Write` handle stream/document/cursor
-    I/O; `Validate`/`Check` verify; `Request<Action>` asks for a refusable lifecycle transition.
-  - Side-effect-free `BOOL` predicates use `Is`, `Has`, `Can`, `Are`, `Should`, or third-person verbs (`Contains`,
-    `Equals`).
-  - Hooks and event handlers use `On<Event>`, `OnBefore<Phase>`, `OnAfter<Phase>` (never bare `Before*`/`After*`, and
-    never `On*` on action initiators).
-  - Conversions: `To<Target>` when the owner or single argument defines the source (`ToString`, `ToError`); `As<Target>`
-    to reinterpret a stored value (`AsBool`); `Convert<Source>To<Target>` when naming the source (never bare
-    `<Source>To<Target>`); `From<Source>` only on factory/helper programs whose name supplies the noun
-    (`GenericValueFactory.FromIntValue`). Fluent `That*` / `ToBe` chains belong only to Testing assertions.
-  - Follow helper prefixes (`Internal`, `safeCall`) directly with a verb (`InternalAppend`).
-- Name properties, `VAR_OUTPUT` values, and state variables with a noun, adjective, or state predicate (`State`,
-  `Busy`, `HasError`), not an action; boolean options and policy instances are allowed (`UsePersistentMemory`,
-  `AllowAll`).
-- Use affirmative names for boolean variables, parameters, properties, and predicates (`IsReady`, `IsEnabled`, not
-  `IsNotReady`, `NoError`) to avoid double negatives with `NOT`.
-- Name events (types, identifiers, enum values) as past-tense facts (`StateChanged`), event raisers with verbs
-  (`BroadcastEvent`), and state-machine transition conditions by the holding condition (`DoorClosed`,
-  `IsTimeoutElapsed`) rather than the action performed.
+- Use maximally clear, self-explanatory names across all identifiers (no vague words or ad-hoc abbreviations like
+  `cfg`/`cnt`/`msg`; domain acronyms like `ADS`, `POU`, `PDO`, `OOM` are fine). Express contracted role and behavior,
+  not internal mechanics: distinguish configuration, state, and observation, name specific actions or failure causes
+  (`ThrowOnGetMessage`, not `FailMessage`), and use `directory` for file system directories. Do not rename clear
+  identifiers, third-party APIs, or public APIs for style without owner approval (deviations live in `BACKLOG.md`).
+- `UPPER_SNAKE_CASE`: type aliases, structs, unions, enum types/values, data-record/descriptor FBs outside `Object`
+  inheritance (`ERROR`, `READ_ONLY_ERROR`, `GENERIC_VALUE`), and `VAR` / `VAR_OUTPUT` / `VAR_GLOBAL` / `VAR_GENERIC`
+  `CONSTANT` declarations (including local/private/test constants, without leading `_`; generated `stLibVersion_*` in
+  `Global_Version` are exempt, while `VAR_INPUT CONSTANT` / `VAR_IN_OUT CONSTANT` are `camelCase` parameters; see
+  [DESIGN.md](DESIGN.md#architecture--design) for owning scope).
+- `PascalCase` for all other FBs/classes (no type prefixes: `List`, `AutomationRunner`), interfaces (leading `I` +
+  client-facing role noun or `-able` capability: `IAutomationComponent`), and public/protected/internal methods and
+  properties; `_PascalCase` for private FB fields (`_AllocationFailed`); `camelCase` for private methods/properties
+  (`cleanupTaskMemory`, `currentState`), locals, and parameters.
+- No Hungarian/type prefixes (`p`, `b`, `s`, `str`, `n`, `i`, `a`, etc.) on variables, parameters, or pointers (`data`,
+  `targetWords`, `currentLength`, `newMemory`); single-letter `i`, `j`, `k` are only for simple integer loop counters,
+  and TwinCAT `bInitRetains` / `bInCopyCode` are preserved in `FB_init` / `FB_exit`.
+- Executable members (methods, actions, functions, including `test*`/`check*`/`assert*` and prefixed `InternalAppend`,
+  `safeCall*`) must start with a verb phrase (`GetConfigurationValueType`, never a bare noun):
+  - `Get` returns an existing/mapped value (invalid/missing input may raise); `Find` searches (absence expected);
+    `Try<Verb>` follows the Try contract ([TWINCAT.md](TWINCAT.md#try-methods-and-terminal-oom)).
+  - `Create` constructs/allocates; `Parse`/`Format` convert text <-> values; `Read`/`Write` perform stream/document/cursor
+    I/O; `Validate`/`Check` verify; `Request<Action>` requests a refusable lifecycle transition; event raisers use verbs
+    (`BroadcastEvent`).
+  - Side-effect-free `BOOL` predicates use `Is`, `Has`, `Can`, `Are`, `Should`, or 3rd-person verbs (`Contains`,
+    `Equals`). Use a property (`{attribute 'monitoring' := 'call'}`) instead of a method for parameterless, cheap,
+    side-effect-free, non-throwing predicates; keep a method when the predicate takes parameters (including
+    `VAR_OUTPUT`), computes or traverses non-trivially (e.g. loops), or may fail or dereference an optional target.
+  - Hooks/handlers use `On<Event>`, `OnBefore<Phase>`, `OnAfter<Phase>` (never bare `Before*`/`After*`, nor `On*` on
+    action initiators).
+  - Conversions: `To<Target>` from owner/single input (`ToString`, `ToError`); `As<Target>` to reinterpret stored data
+    (`AsBool`); `Convert<Source>To<Target>` when naming source (never bare `<Source>To<Target>`); `From<Source>` only on
+    noun-named factory/helper programs (`GenericValueFactory.FromIntValue`). `That*`/`ToBe` chains belong only to
+    Testing assertions.
+- Properties, `VAR_OUTPUT` values, and state variables use nouns, adjectives, or state predicates (`State`, `Busy`,
+  `HasError`; boolean options/policies like `UsePersistentMemory`, `AllowAll` are allowed), never actions. Keep boolean
+  names affirmative (`IsReady`, `IsEnabled`, not `IsNotReady`, `NoError`), events past-tense (`StateChanged`), and
+  transition conditions as holding facts (`DoorClosed`, `IsTimeoutElapsed`).
 - `INamed.Name` display names use `WSTRING` (80 chars) across the API, including constructor name inputs, backing
   storage, and per-test reporter name parameters (longer inputs truncate per IEC rules). Composed paths and diagnostic
   messages keep their separately documented capacities.

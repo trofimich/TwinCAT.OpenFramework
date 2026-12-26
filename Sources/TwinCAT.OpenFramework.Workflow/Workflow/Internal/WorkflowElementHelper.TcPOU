@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="WorkflowElementHelper" Id="{6b8d7a14-5c39-4e21-8f0a-92d14e6b7c35}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -8,10 +8,10 @@ License: https://opensource.org/license/mit
 *)
 
 (*
-Internal state transition table, graph topology validator and composite child resetting helper.
+Internal graph topology validator and composite child resetting helper.
 
-Encapsulates the canonical WORKFLOW_ELEMENT_STATE transition rules, parent-child attachment invariants, and single-step
-child activity resetting shared by composite activities and the Workflows facade.
+Encapsulates parent-child attachment invariants and single-step child activity resetting shared by composite
+activities and workflow elements.
 *)
 
 {attribute 'no_explicit_call' := 'do not call this function block directly'}
@@ -23,6 +23,7 @@ END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
     </Implementation>
+    <Folder Name="Service methods" Id="{cfb2298f-414b-4386-bc55-f9a2dfcc41ec}" />
     <Property Name="ClassName" Id="{27a481e9-6f3b-4c52-91d0-83b5c4e2a1f6}">
       <Declaration><![CDATA[(* Returns the program name for diagnostic reporting. *)
 {attribute 'monitoring' := 'call'}
@@ -34,52 +35,6 @@ PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
         </Implementation>
       </Get>
     </Property>
-    <Method Name="FormatAllowedTargetStateNames" Id="{f34a62d8-1e9b-47c0-9a51-68d2e4b0c7f3}">
-      <Declaration><![CDATA[(*
-Returns a comma-separated list of target states permitted from the given state.
-
-Lists targets accepted by IsTransitionAllowed in diagnostic display order.
-
-currentState — Current state of the workflow element.
-*)
-METHOD FormatAllowedTargetStateNames : STRING(255)
-VAR_INPUT
-	currentState : WORKFLOW_ELEMENT_STATE;
-END_VAR
-VAR CONSTANT
-	// All candidate destinations in the established diagnostic display order.
-	DISPLAY_ORDER : ARRAY [0..10] OF WORKFLOW_ELEMENT_STATE := [
-		WORKFLOW_ELEMENT_STATE.PASSIVE_READY,
-		WORKFLOW_ELEMENT_STATE.PASSIVE_SUSPENDED,
-		WORKFLOW_ELEMENT_STATE.PASSIVE_CANCELLED,
-		WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED,
-		WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING,
-		WORKFLOW_ELEMENT_STATE.ACTIVE_SUSPENDING,
-		WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING,
-		WORKFLOW_ELEMENT_STATE.PASSIVE_HALTED,
-		WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED,
-		WORKFLOW_ELEMENT_STATE.ACTIVE_RESETTING,
-		WORKFLOW_ELEMENT_STATE.ACTIVE_FAILING
-	];
-END_VAR
-VAR
-	i : DINT;
-	targetName : STRING;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[FOR i := LOWER_BOUND(DISPLAY_ORDER, 1) TO UPPER_BOUND(DISPLAY_ORDER, 1) DO
-	IF IsTransitionAllowed(currentState := currentState, newState := DISPLAY_ORDER[i]) THEN
-		targetName := TO_STRING(DISPLAY_ORDER[i]);
-
-		IF FormatAllowedTargetStateNames = '' THEN
-			FormatAllowedTargetStateNames := targetName;
-		ELSE
-			FormatAllowedTargetStateNames := TOF_Core.Strings.Concat255(FormatAllowedTargetStateNames, ',', targetName);
-		END_IF
-	END_IF
-END_FOR]]></ST>
-      </Implementation>
-    </Method>
     <Property Name="NamespaceName" Id="{4d9b82c1-3a6e-4f70-81c5-72e0b4a9d6f8}">
       <Declaration><![CDATA[(* Returns the library namespace name for diagnostic reporting. *)
 {attribute 'monitoring' := 'call'}
@@ -91,18 +46,6 @@ PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
         </Implementation>
       </Get>
     </Property>
-    <Method Name="IsStoppingState" Id="{0cd3aeea-74bf-41a2-aa1c-6127961257c5}">
-      <Declaration><![CDATA[(* Reports whether Execute advances an existing stoppage or failure cleanup. *)
-METHOD IsStoppingState : BOOL
-VAR_INPUT
-	state : WORKFLOW_ELEMENT_STATE;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[IsStoppingState := state = WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING
-	OR_ELSE state = WORKFLOW_ELEMENT_STATE.ACTIVE_SUSPENDING
-	OR_ELSE state = WORKFLOW_ELEMENT_STATE.ACTIVE_FAILING;]]></ST>
-      </Implementation>
-    </Method>
     <Method Name="ResetChildActivity" Id="{a2d84e61-5c9b-43f0-87a1-39e2b4c6d8f0}">
       <Declaration><![CDATA[(*
 Advances child shutdown and reset toward PASSIVE_READY.
@@ -214,9 +157,8 @@ ValidateElementAttachment(parent := parent, child := childActivity);]]></ST>
 Validates a borrowed parent-child link before any graph mutation.
 
 Rejects nulls, self or ancestor cycles, a different existing parent, non-ready activity ancestors or children,
-and a non-ready owning workflow. A child with a known workflow requires a parent with that same known owner;
-an unassociated subtree may inherit its owner after attachment. This prevents hiding associated descendants
-inside an unassociated subtree. Configure may reuse a link to this parent; append APIs separately reject any
+and a non-ready owning workflow. Both parent and child must be associated with the same non-zero workflow.
+Configure may reuse a link to this parent; append APIs separately reject any
 occupied child slot. Does not detach, transfer ownership or mutate either operand. Caller callbacks and
 metadata must obey their single-task, no-reentry and lifetime contracts.
 
@@ -229,8 +171,6 @@ VAR_INPUT
 	child : IWorkflowElement;
 END_VAR
 VAR
-	ancestor : IWorkflowElement;
-	ancestorActivity : IActivity;
 	childActivity : IActivity;
 	childParent : IWorkflowElement;
 	parentWorkflow : IWorkflow;
@@ -258,34 +198,7 @@ IF child = 0 THEN
 	);
 END_IF
 
-ancestor := parent;
-
-WHILE ancestor <> 0 DO
-
-	IF ancestor.SelfAddress = child.SelfAddress THEN
-		WorkflowExceptions.ThrowWorkflowAttachment(
-			sourceNamespaceName := NamespaceName,
-			sourceClassName := ClassName,
-			sourcePOUName := __POUNAME(),
-			sourcePosition := __POSITION(),
-			message := "Cannot attach an element to itself or its descendant"
-		);
-	END_IF
-
-	IF __QUERYINTERFACE(ancestor, ancestorActivity)
-		AND_THEN ancestorActivity.State <> WORKFLOW_ELEMENT_STATE.PASSIVE_READY
-	THEN
-		WorkflowExceptions.ThrowWorkflowConfiguration(
-			sourceNamespaceName := NamespaceName,
-			sourceClassName := ClassName,
-			sourcePOUName := __POUNAME(),
-			sourcePosition := __POSITION(),
-			message := "Cannot change a workflow tree outside PASSIVE_READY"
-		);
-	END_IF
-
-	ancestor := ancestor.Parent;
-END_WHILE
+validateAncestorChain(parent := parent, child := child, sourcePOUName := __POUNAME());
 
 childParent := child.Parent;
 
@@ -324,103 +237,74 @@ IF parentWorkflow <> 0 AND_THEN parentWorkflow.State <> WORKFLOW_ELEMENT_STATE.P
 	);
 END_IF
 
-IF childWorkflow <> 0 THEN
+IF parentWorkflow = 0
+	OR_ELSE childWorkflow = 0
+	OR_ELSE childWorkflow.SelfAddress <> parentWorkflow.SelfAddress
+THEN
+	WorkflowExceptions.ThrowWorkflowAttachment(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "Parent and child must belong to the same non-zero workflow"
+	);
+END_IF
 
-	IF parentWorkflow = 0 OR_ELSE childWorkflow.SelfAddress <> parentWorkflow.SelfAddress THEN
-		WorkflowExceptions.ThrowWorkflowAttachment(
-			sourceNamespaceName := NamespaceName,
-			sourceClassName := ClassName,
-			sourcePOUName := __POUNAME(),
-			sourcePosition := __POSITION(),
-			message := "An associated child requires a parent from the same workflow"
-		);
-	END_IF
+childRootActivity := childWorkflow.RootActivity;
 
-	childRootActivity := childWorkflow.RootActivity;
-
-	IF childRootActivity <> 0
-		AND_THEN childRootActivity.SelfAddress = child.SelfAddress
-	THEN
-		WorkflowExceptions.ThrowWorkflowAttachment(
-			sourceNamespaceName := NamespaceName,
-			sourceClassName := ClassName,
-			sourcePOUName := __POUNAME(),
-			sourcePosition := __POSITION(),
-			message := "A workflow root cannot be attached as a child"
-		);
-	END_IF
-
+IF childRootActivity <> 0
+	AND_THEN childRootActivity.SelfAddress = child.SelfAddress
+THEN
+	WorkflowExceptions.ThrowWorkflowAttachment(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "A workflow root cannot be attached as a child"
+	);
 END_IF]]></ST>
       </Implementation>
     </Method>
-    <Method Name="IsTransitionAllowed" Id="{e8f14c29-6b3d-45a8-91c7-20d4b6e8a3f5}">
-      <Declaration><![CDATA[(*
-Reports whether transitioning from currentState to newState is permitted.
-
-Does not mutate state or raise exceptions. Callers use this predicate before changing state or validating
-external requests.
-
-currentState — Current state of the workflow element.
-newState — Requested target state.
-*)
-METHOD IsTransitionAllowed : BOOL
+    <Method Name="validateAncestorChain" Id="{1463d388-fd72-41f8-b04d-e700185f6fcf}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Checks parent ancestors for cycles and requires every activity ancestor to be PASSIVE_READY. *)
+METHOD PRIVATE validateAncestorChain
 VAR_INPUT
-	currentState : WORKFLOW_ELEMENT_STATE;
-	newState : WORKFLOW_ELEMENT_STATE;
+	parent : IWorkflowElement;
+	child : IWorkflowElement;
+	sourcePOUName : STRING(128);
+END_VAR
+VAR
+	ancestor : IWorkflowElement;
+	ancestorActivity : IActivity;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[CASE currentState OF
-	WORKFLOW_ELEMENT_STATE.PASSIVE_READY: // can be changed to ACTIVE_RUNNING (with RequestStart)
-		IsTransitionAllowed := newState = WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING;
+        <ST><![CDATA[ancestor := parent;
 
-	WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED, // can be changed to ACTIVE_RESETTING (with RequestReset)
-	WORKFLOW_ELEMENT_STATE.PASSIVE_HALTED, // can be changed to ACTIVE_RESETTING (with RequestReset)
-	WORKFLOW_ELEMENT_STATE.PASSIVE_CANCELLED, // can be changed to ACTIVE_RESETTING (with RequestReset)
-	WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED: // can be changed to ACTIVE_RESETTING (with RequestReset)
-		IsTransitionAllowed := newState = WORKFLOW_ELEMENT_STATE.ACTIVE_RESETTING;
+WHILE ancestor <> 0 DO
+	IF ancestor.SelfAddress = child.SelfAddress THEN
+		WorkflowExceptions.ThrowWorkflowAttachment(
+			sourceNamespaceName := NamespaceName,
+			sourceClassName := ClassName,
+			sourcePOUName := sourcePOUName,
+			sourcePosition := __POSITION(),
+			message := "Cannot attach an element to itself or its descendant"
+		);
+	END_IF
 
-	// Can be changed to ACTIVE_RUNNING (with RequestStart) or ACTIVE_CANCELLING (with RequestCancel)
-	WORKFLOW_ELEMENT_STATE.PASSIVE_SUSPENDED:
-		IsTransitionAllowed := newState = WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING
-			OR_ELSE newState = WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING;
+	IF __QUERYINTERFACE(ancestor, ancestorActivity)
+		AND_THEN ancestorActivity.State <> WORKFLOW_ELEMENT_STATE.PASSIVE_READY
+	THEN
+		WorkflowExceptions.ThrowWorkflowConfiguration(
+			sourceNamespaceName := NamespaceName,
+			sourceClassName := ClassName,
+			sourcePOUName := sourcePOUName,
+			sourcePosition := __POSITION(),
+			message := "Cannot change a workflow tree outside PASSIVE_READY"
+		);
+	END_IF
 
-	// Can be changed to PASSIVE_COMPLETED (internally) or ACTIVE_SUSPENDING (RequestSuspend)
-	// or ACTIVE_CANCELLING (RequestCancel) or PASSIVE_HALTED (internally) or ACTIVE_FAILING/PASSIVE_FAILED (internally)
-	WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING:
-		IsTransitionAllowed := newState = WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED
-			OR_ELSE newState = WORKFLOW_ELEMENT_STATE.ACTIVE_SUSPENDING
-			OR_ELSE newState = WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING
-			OR_ELSE newState = WORKFLOW_ELEMENT_STATE.PASSIVE_HALTED
-			OR_ELSE newState = WORKFLOW_ELEMENT_STATE.ACTIVE_FAILING
-			OR_ELSE newState = WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED;
-
-	// Can be changed to PASSIVE_CANCELLED (internally) or PASSIVE_COMPLETED (internally)
-	// or PASSIVE_HALTED (internally) or ACTIVE_FAILING/PASSIVE_FAILED (internally)
-	WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING:
-		IsTransitionAllowed := newState = WORKFLOW_ELEMENT_STATE.PASSIVE_CANCELLED
-			OR_ELSE newState = WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED
-			OR_ELSE newState = WORKFLOW_ELEMENT_STATE.PASSIVE_HALTED
-			OR_ELSE newState = WORKFLOW_ELEMENT_STATE.ACTIVE_FAILING
-			OR_ELSE newState = WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED;
-
-	// Can be changed to PASSIVE_SUSPENDED (internally) or PASSIVE_COMPLETED (internally)
-	// or PASSIVE_HALTED (internally) or ACTIVE_FAILING/PASSIVE_FAILED (internally)
-	WORKFLOW_ELEMENT_STATE.ACTIVE_SUSPENDING:
-		IsTransitionAllowed := newState = WORKFLOW_ELEMENT_STATE.PASSIVE_SUSPENDED
-			OR_ELSE newState = WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED
-			OR_ELSE newState = WORKFLOW_ELEMENT_STATE.PASSIVE_HALTED
-			OR_ELSE newState = WORKFLOW_ELEMENT_STATE.ACTIVE_FAILING
-			OR_ELSE newState = WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED;
-
-	// Can be changed to PASSIVE_READY (internally) or ACTIVE_FAILING/PASSIVE_FAILED (internally)
-	WORKFLOW_ELEMENT_STATE.ACTIVE_RESETTING:
-		IsTransitionAllowed := newState = WORKFLOW_ELEMENT_STATE.PASSIVE_READY
-			OR_ELSE newState = WORKFLOW_ELEMENT_STATE.ACTIVE_FAILING
-			OR_ELSE newState = WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED;
-
-	WORKFLOW_ELEMENT_STATE.ACTIVE_FAILING: // can be changed to PASSIVE_FAILED (internally)
-		IsTransitionAllowed := newState = WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED;
-END_CASE]]></ST>
+	ancestor := ancestor.Parent;
+END_WHILE]]></ST>
       </Implementation>
     </Method>
   </POU>

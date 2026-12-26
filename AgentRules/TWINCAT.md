@@ -4,12 +4,11 @@
 
 ### Exception Usage
 
-- Use return values or state for expected outcomes (allowable absence, pending work, Try failure) and exceptions for
-  failures outside them, regardless of frequency. Validate arguments, preconditions, and terminal OOM; do not relax
-  checks or bulk-replace agreed exceptions with error codes
-  ([Rational Exception Handling](../Concepts/Exceptions/ExceptionsConcept.md#when-to-use-exceptions)).
-- Justify new `Throw` or `TRY/CATCH` usage (propagation, handling, or no-throw guarantee); never throw an expected
-  outcome just to catch and convert it to a status code.
+- Use return values or state for expected outcomes (allowable absence, pending work, Try failure — never throw just to
+  catch and convert to a status code) and exceptions for failures outside them, regardless of frequency. Validate
+  arguments, preconditions, and terminal OOM; do not relax checks or bulk-replace agreed exceptions with error codes,
+  and justify new `Throw` or `TRY/CATCH` usage (propagation, handling, or no-throw guarantee; see
+  [Rational Exception Handling](../Concepts/Exceptions/ExceptionsConcept.md#when-to-use-exceptions)).
 - Every `CATCH` must recover, clean up, convert to a result/diagnostic, or rethrow with context, and define
   post-exception state if execution continues (catching alone does not restore invariants).
 - `__TRY ... __FINALLY ... __ENDTRY` requires `__CATCH` to compile, and `__FINALLY` is skipped if `__CATCH` raises a
@@ -91,10 +90,12 @@
 
 - Mark every new FB and `PROGRAM` (never `FUNCTION`) with
   `{attribute 'no_explicit_call' := 'do not call this function block directly'}`.
-- Provide `ClassName` and `NamespaceName` properties on every new `PROGRAM`.
+- Provide `ClassName` and `NamespaceName` properties on every new `PROGRAM` (except library
+  `PROGRAM INTERNAL CurrentNamespace`, which exposes only `Name` to retrieve the library namespace and has no
+  `_ClassName`, `ClassName`, or `NamespaceName`).
 - Declare `_ClassName : STRING := __POUNAME();` in `VAR_STAT` for FBs (never instance `VAR`), and in `VAR` for
-  `PROGRAM` (where `VAR_STAT` is invalid); `FUNCTION` declarations do not use `_ClassName`. Check reused templates
-  against all metadata and inheritance rules.
+  `PROGRAM` (where `VAR_STAT` is invalid; exempt `CurrentNamespace` above); `FUNCTION` declarations do not use
+  `_ClassName`. Check reused templates against all metadata and inheritance rules.
 - Extend `IObject` (or `__SYSTEM.IQueryInterface` when `IObject` is intentionally outside the contract) on every new
   root `INTERFACE` so `__QUERYINTERFACE` works, mark internal-only interfaces with `{attribute 'hide'}`, and keep
   interface property `<Get>`/`<Set>` nodes bodyless (empty `<Declaration>` only).
@@ -150,19 +151,14 @@
 
 ### Member Folders
 
-Use these folders for `PROTECTED` and `INTERNAL` methods and properties in the TwinCAT object tree.
-For a `PROGRAM`, use the service group.
-
-| Member role | Methods only | Includes properties |
-| --- | --- | --- |
-| Override of a hook inherited from a base FB | `Overriden methods` | `Overriden members` |
-| Hook introduced by this FB for descendants to override, with or without a default implementation | `Methods to override` | `Members to override` |
-| Other service members | `Service methods` | `Service members` |
-
-- Choose the name separately for each group. Use the `members` name when that group contains at least one property.
-- Use the folder names exactly as shown, including the spelling `Overriden`.
-- In `.TcPOU` files, use a `<Folder Name="...">` entry and set each grouped member's `FolderPath` to
-  the matching folder path with a trailing backslash. Preserve useful subfolders within each group.
+Group non-public (`PRIVATE`, `PROTECTED`, `INTERNAL`) methods/properties per role, choosing `... methods` vs
+`... members` (when the group includes at least one property) independently per group, using exact names (including
+`Overriden`):
+- Inherited hook overrides: `Overriden methods` / `Overriden members`
+- Hooks introduced for descendants (with or without default body): `Methods to override` / `Members to override`
+- Other service members (and all non-public `PROGRAM` members): `Service methods` / `Service members`
+- In `.TcPOU`, declare `<Folder Name="...">`, set each member's `FolderPath` with a trailing `\`, and preserve useful
+  subfolders within each group.
 
 ### Source Files and Projects
 

@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="TryCatchActivity" Id="{a1c6778a-1c1f-42dd-a420-c513f7979378}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -58,10 +58,13 @@ VAR_STAT
 	_ClassName : STRING := __POUNAME();
 END_VAR
 VAR
+	{attribute 'hide'}
 	_TryActivity : IActivity;
 
+	{attribute 'hide'}
 	_CatchActivity : ICatchActivity;
 
+	{attribute 'hide'}
 	_CurrentActivity : IActivity;
 
 	{attribute 'hide'}
@@ -80,6 +83,23 @@ END_VAR]]></Declaration>
     </Implementation>
     <Folder Name="Overriden methods" Id="{5198ec74-8b1a-4d40-bf51-2490efda6192}" />
     <Folder Name="Service methods" Id="{de83fc3d-061e-4c16-b244-620b74e1f801}" />
+    <Method Name="advanceAbortingTry" Id="{d50a4109-70ac-49b8-b25a-3e72d06471ff}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Advances TryActivity stopping and enters CatchActivity once TryActivity reaches a passive stopped state. *)
+METHOD PRIVATE advanceAbortingTry : ACTIVITY_RUNNING_STATE
+VAR_INPUT
+	allowExecute : BOOL;
+END_VAR
+VAR_OUTPUT
+	haltReason : WSTRING(255);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF stepAbortingTry(allowExecute := allowExecute) THEN
+	advanceAbortingTry := startCatchBranch(haltReason => haltReason);
+ELSE
+	advanceAbortingTry := ACTIVITY_RUNNING_STATE.WORK_IN_PROGRESS;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
     <Method Name="capturePendingError" Id="{b14d28b6-1c1c-4a34-8d19-28b929d9a4c1}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
 Snapshots the last caught exception into _PendingError so no transient reference outlives task cleanup.
@@ -147,14 +167,14 @@ PROPERTY FINAL CatchActivity : ICatchActivity]]></Declaration>
         </Implementation>
       </Get>
     </Property>
-    <Method Name="checkAbortingTryState" Id="{d92f907a-63d1-4a2b-8284-30f4c09ad4c2}" FolderPath="Service methods\">
+    <Method Name="isTryStoppedOrThrow" Id="{d92f907a-63d1-4a2b-8284-30f4c09ad4c2}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
 Checks whether TryActivity has stopped cleanly or become stuck in an unexpected passive non-cancellable state.
 *)
-METHOD PRIVATE checkAbortingTryState : BOOL]]></Declaration>
+METHOD PRIVATE isTryStoppedOrThrow : BOOL]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF isTryBranchStopped() THEN
-	checkAbortingTryState := TRUE;
+	isTryStoppedOrThrow := TRUE;
 	RETURN;
 END_IF
 
@@ -481,7 +501,6 @@ VAR_OUTPUT
 END_VAR
 VAR
 	exceptionCode : __SYSTEM.ExceptionCode;
-	tryStopped : BOOL;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF _TryActivity = 0 THEN
@@ -528,23 +547,11 @@ CASE _Phase OF
 			_TryCancelRequested := FALSE;
 			_CurrentActivity := _TryActivity;
 
-			tryStopped := stepAbortingTry(allowExecute := FALSE);
-
-			IF tryStopped THEN
-				OnRunning := startCatchBranch(haltReason => haltReason);
-			ELSE
-				OnRunning := ACTIVITY_RUNNING_STATE.WORK_IN_PROGRESS;
-			END_IF
+			OnRunning := advanceAbortingTry(allowExecute := FALSE, haltReason => haltReason);
 		__ENDTRY
 
 	TRY_CATCH_PHASE.ABORTING_TRY:
-		tryStopped := stepAbortingTry(allowExecute := TRUE);
-
-		IF tryStopped THEN
-			OnRunning := startCatchBranch(haltReason => haltReason);
-		ELSE
-			OnRunning := ACTIVITY_RUNNING_STATE.WORK_IN_PROGRESS;
-		END_IF
+		OnRunning := advanceAbortingTry(allowExecute := TRUE, haltReason => haltReason);
 
 	TRY_CATCH_PHASE.RUNNING_CATCH:
 		OnRunning := runActiveBranch(
@@ -575,9 +582,6 @@ VAR_INPUT
 END_VAR
 VAR_OUTPUT
 	haltReason : WSTRING(255);
-END_VAR
-VAR
-	tryStopped : BOOL;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF _CurrentActivity = 0 THEN
@@ -587,9 +591,7 @@ END_VAR]]></Declaration>
 END_IF
 
 IF _Phase = TRY_CATCH_PHASE.ABORTING_TRY THEN
-	tryStopped := stepAbortingTry(allowExecute := TRUE);
-
-	IF NOT tryStopped THEN
+	IF NOT stepAbortingTry(allowExecute := TRUE) THEN
 		OnStopping := ACTIVITY_STOPPING_STATE.WORK_IN_PROGRESS;
 		RETURN;
 	END_IF
@@ -605,7 +607,8 @@ IF _Phase = TRY_CATCH_PHASE.ABORTING_TRY THEN
 	RETURN;
 END_IF
 
-OnStopping := stopActiveBranch(
+OnStopping := AdvanceChildStopping(
+	childActivity := _CurrentActivity,
 	startCancelling := startCancelling,
 	startSuspending := startSuspending,
 	haltReason => haltReason
@@ -758,7 +761,7 @@ END_VAR]]></Declaration>
         <ST><![CDATA[previousState := _TryActivity.State;
 
 __TRY
-	IF checkAbortingTryState() THEN
+	IF isTryStoppedOrThrow() THEN
 		stepAbortingTry := TRUE;
 		RETURN;
 	END_IF
@@ -786,9 +789,9 @@ __TRY
 		_TryActivity.Execute();
 	END_IF
 
-	stepAbortingTry := checkAbortingTryState();
+	stepAbortingTry := isTryStoppedOrThrow();
 __CATCH(stopExceptionCode)
-	throwTryStopFailure(
+	enterFailedStopAndThrow(
 		stopExceptionCode := stopExceptionCode,
 		catchPointPOUName := __POUNAME(),
 		catchPointPosition := __POSITION()
@@ -796,59 +799,7 @@ __CATCH(stopExceptionCode)
 __ENDTRY]]></ST>
       </Implementation>
     </Method>
-    <Method Name="stopActiveBranch" Id="{d7a645a9-9439-4c88-8b2f-b653c3d8a0d2}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(*
-Stops _CurrentActivity during RUNNING_TRY or RUNNING_CATCH and maps the resulting child state.
-
-startCancelling — TRUE on the initial cancel call.
-startSuspending — TRUE on the initial suspend call.
-haltReason — Receives _CurrentActivity.HaltReason if the branch halts while stopping.
-*)
-METHOD PRIVATE stopActiveBranch : ACTIVITY_STOPPING_STATE
-VAR_INPUT
-	startCancelling : BOOL;
-	startSuspending : BOOL;
-END_VAR
-VAR_OUTPUT
-	haltReason : WSTRING(255);
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[IF NOT _CurrentActivity.Busy THEN
-	IF startCancelling AND_THEN _CurrentActivity.State = WORKFLOW_ELEMENT_STATE.PASSIVE_SUSPENDED THEN
-		IF _CurrentActivity.RequestCancel(reason := _CancelReason) AND_THEN _CurrentActivity.Busy THEN
-			_CurrentActivity.Execute();
-		END_IF
-	END_IF
-
-	stopActiveBranch := MapChildStoppingState(childState := _CurrentActivity.State);
-
-	IF stopActiveBranch = ACTIVITY_STOPPING_STATE.WORK_HALTED THEN
-		haltReason := _CurrentActivity.HaltReason;
-	END_IF
-
-	RETURN;
-END_IF
-
-IF startCancelling THEN
-	IF _CurrentActivity.RequestCancel(reason := _CancelReason) AND_THEN _CurrentActivity.Busy THEN
-		_CurrentActivity.Execute();
-	END_IF
-ELSIF startSuspending THEN
-	IF _CurrentActivity.RequestSuspend() AND_THEN _CurrentActivity.Busy THEN
-		_CurrentActivity.Execute();
-	END_IF
-ELSE
-	_CurrentActivity.Execute();
-END_IF
-
-stopActiveBranch := MapChildStoppingState(childState := _CurrentActivity.State);
-
-IF stopActiveBranch = ACTIVITY_STOPPING_STATE.WORK_HALTED THEN
-	haltReason := _CurrentActivity.HaltReason;
-END_IF]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="throwTryStopFailure" Id="{4d12a7e8-73fb-4425-a9e0-9f469a4a12b1}" FolderPath="Service methods\">
+    <Method Name="enterFailedStopAndThrow" Id="{4d12a7e8-73fb-4425-a9e0-9f469a4a12b1}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
 Retains the Try child for the failing lifecycle and throws the first combined stop diagnostic.
 
@@ -856,7 +807,7 @@ stopExceptionCode — System exception code raised while stopping TryActivity.
 catchPointPOUName — POU name where the stop failure was caught.
 catchPointPosition — Source position where the stop failure was caught.
 *)
-METHOD PRIVATE throwTryStopFailure
+METHOD PRIVATE enterFailedStopAndThrow
 VAR_INPUT
 	stopExceptionCode : __SYSTEM.ExceptionCode;
 	catchPointPOUName : STRING(128);

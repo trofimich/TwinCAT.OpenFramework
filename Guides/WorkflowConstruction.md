@@ -3,8 +3,7 @@
 ## Build and run a fixed procedure
 
 `StaticWorkflowScenario` owns the `Workflow`, the sequence, the delay, and the assignment
-as FB fields. The sequence is declared with `workflow := _Workflow`. The two steps
-use `workflow := 0` and inherit that association when attached. Build once from the
+as FB fields. Each step is declared with `workflow := _Workflow`. Build once from the
 owning PLC task during application initialization, outside the TwinCAT lifecycle methods.
 
 ```iecst
@@ -158,7 +157,7 @@ If the body fails while resetting for the next iteration, the workflow
 stays busy while the affected child runs its failure cleanup. The loop
 fails with the original reset diagnostic after cleanup finishes.
 
-Both leaves are available through `Workflows.CreateElement` and can be
+Both leaves are available through `WorkflowElementFactory.CreateElement` and can be
 saved and loaded through the standard Workflow configuration APIs.
 
 ## Migrating command callers
@@ -213,10 +212,10 @@ advancing the other branches. A branch that remains suspended also keeps the fai
 Parallel reaches `PASSIVE_FAILED` after the held branches have stopped. This applies to
 `WAIT_ANY` when cancellation fails after a winner completes.
 
-To keep diagnostic data across a reset or graph disposal, call `CopyFailError` on your
-`IWorkflow` or `IActivity` with a caller-owned `TOF_Core.ERROR`.
+To keep diagnostic data across a reset or graph disposal, call `FailError.CopyTo` (or `ERROR.CopyFrom`)
+on your `IWorkflow` or `IActivity` with a caller-owned `TOF_Core.ERROR`.
 Read `ICatchActivity.CaughtError` for the current diagnostic passed to a Catch branch, or call
-`ICatchActivity.CopyCaughtError` to keep an independent copy.
+`CaughtError.CopyTo` (or `ERROR.CopyFrom`) to keep an independent copy.
 
 ## Implementing a custom activity
 
@@ -284,8 +283,8 @@ activities and Workflow at their current values. Workflow restores its own value
 after the root successfully completes an accepted workflow reset. The owner's
 current values remain in place when its reset is refused, pending or fails.
 
-Use `BindPlcVariable` through `IVariableScope` to share an existing PLC
-signal from a workflow or activity. The application owns the referenced
+Use `CreatePlcBoundVariable` through `IVariableScope` to create a named borrowed binding for an existing PLC
+signal from a workflow or activity while `VariableCreationAllowed` is `TRUE`. The application owns the referenced
 memory and keeps it alive for the binding's lifetime. Reset leaves this memory
 intact. An activity or workflow uses a shared namespace for declarations and
 bindings, and duplicate local names raise an error. Scalar declarations support
@@ -301,7 +300,7 @@ Lookup stops at the first matching name. Names are ASCII case-insensitive (`A`â€
 so `Limit` and `limit` refer to the same variable and cannot coexist in the same scope;
 the originally declared casing is preserved when saving recipes and in diagnostics.
 Non-ASCII UTF-8 bytes are compared byte-for-byte. Each scope contains only the names
-explicitly declared or bound there. Bind a PLC field or global with `BindPlcVariable`
+explicitly declared or bound there. Bind a PLC field or global with `CreatePlcBoundVariable`
 before referring to it by name.
 
 | Where the lookup starts | Search order for standard elements |
@@ -345,7 +344,7 @@ Use `ReadAdsVariableActivity` to fill a named workflow variable, `WriteAdsVariab
 a named workflow variable, and `ReadWriteAdsVariableActivity` to send one variable and receive the reply into another
 in a single ADS request. The activity finds its workflow variables through the usual workflow scope.
 Use a fixed-size scalar, `STRING` or `WSTRING` declared on a workflow or activity with `CreateLocalVariable` or
-`BindPlcVariable`, with a buffer size up to 4096 bytes. Fixed-size scalars require the same byte representation and
+`CreatePlcBoundVariable`, with a buffer size up to 4096 bytes. Fixed-size scalars require the same byte representation and
 element type on both endpoints.
 
 For `STRING` and `WSTRING`, writes send only the null-terminated string payload (text plus terminator), so shorter text
@@ -403,7 +402,7 @@ bound external PLC signals raise an error.
 To inspect all declared variables on a step or workflow, set `position := 0` and keep
 calling `ReadNextVariableDeclaration` until it returns `FALSE` (this skips bound external PLC
 signals). `variable` gives the stored generic type and byte size. Pass a matching destination
-variable, wrapped with `Workflows.GetBorrowedValueDescriptor(value := destination)`, to
+variable, wrapped with `TOF_Core.SystemAnyTypes.CreateAnyTypeByAny(anyValue := destination)`, to
 `CopyInitialElement` to copy the reset value. Keep that variable live and writable through the copy.
 Identical types share one canonical name when saved: a `BYTE` is written as `USINT`, and `WORD` as `UINT`.
 
@@ -424,7 +423,7 @@ _Wait.Configure(condition := _Check);
 
 A name on an activity is visible to its conditions and descendants. Check which
 operands resolve the name after moving a declaration. For a borrowed PLC signal, call
-`BindPlcVariable` on the activity or workflow that owns the lookup. Conditions keep
+`CreatePlcBoundVariable` on the activity or workflow that owns the lookup. Conditions keep
 configured operands and private fields for condition-specific settings.
 
 JSON recipes omit the `variables` field on a condition. The loader rejects any
@@ -445,7 +444,7 @@ dynamically created blocks. You follow the same steps whether you create blocks 
 or load them from a recipe.
 
 When building the graph in ST from qualified PLC type names, call
-`Workflows.CreateElement`. Pass your `Workflow` and an optional
+`WorkflowElementFactory.CreateElement`. Pass your `Workflow` and an optional
 `IWorkflowElementFactory` (for your own custom step or condition types). It creates the
 object, registers it in the workflow automatically, and returns an interface you can cast,
 configure, and attach to a parent step (`SequenceActivity`, etc.). The code below shows
@@ -514,7 +513,7 @@ method and invoke it before publishing the workflow for use. If the subclass use
 `OnInitializeVariables` or the execution hooks, it may still use those overrides.
 
 Use `Workflows.IsTransitionAllowed` to query the workflow state table and
-`Workflows.FormatAllowedTargetStateNames` to include the permitted targets in diagnostics.
+`Workflows.GetAllowedTargetStateNames` to include the permitted targets in diagnostics.
 
 ## Loading and Saving Workflow Configurations (JSON)
 
@@ -536,7 +535,7 @@ Pass the optional arguments when the recipe needs application support.
 
 | Argument | When to pass it |
 | --- | --- |
-| `factory` (`IWorkflowElementFactory`) | The recipe names an application-specific activity or condition. The same factory can create nodes through `Workflows.CreateElement` when assembling the graph from ST. |
+| `factory` (`IWorkflowElementFactory`) | The recipe names an application-specific activity or condition. The same factory can create nodes through `WorkflowElementFactory.CreateElement` when assembling the graph from ST. |
 | `dependencyFactory` (`IWorkflowObjectFactory`) | The recipe names a custom root workflow or an embedded task or comparer. The factory supplies a fresh instance. |
 | `resolver` (`IWorkflowDependencyResolver`) | A task or comparer is stored by key. The resolver returns an existing instance that the application keeps alive. |
 | `binder` (`IWorkflowLoadVariableBinder`) | The recipe needs live PLC variables. The binder runs after the graph is built, before required variable names are checked. |
@@ -549,13 +548,13 @@ Older recipes without that field load with the budget disabled. Custom node seri
 `WorkflowSerialization.ReadNodeHeader` and `WriteNodeHeader` get the same behavior.
 
 A task supplied directly through `InvokeTaskActivity.Configure` is available for execution. To save that
-step in a recipe, use `Workflows.BindExternalTask` for an application-owned task resolved by key, or
-`Workflows.BindEmbeddedTask` for a fresh dynamic task the workflow owns. Embedded tasks implement
+step in a recipe, use `IInvokeTaskActivity.BindExternalTask` for an application-owned task resolved by key, or
+`IInvokeTaskActivity.BindEmbeddedTask` for a fresh dynamic task the workflow owns. Embedded tasks implement
 `ISerializable` and need a dependency factory when the recipe is loaded. A custom task
 activity that supports these recipe bindings implements `IInvokeTaskActivity`.
 
-For a comparer used in a saved recipe, use `Workflows.BindExternalComparer` with a stable key
-for an application-owned instance, or `Workflows.BindEmbeddedComparer` for a fresh dynamic
+For a comparer used in a saved recipe, use `ICompareVariableCondition.BindExternalComparer` with a stable key
+for an application-owned instance, or `ICompareVariableCondition.BindEmbeddedComparer` for a fresh dynamic
 serializable instance that the workflow takes ownership of. A custom comparison condition
 that supports these bindings implements `ICompareVariableCondition`.
 
@@ -575,7 +574,7 @@ to write and read node headers, nested elements, literals and dependency binding
 are local constants of their element classes. Use `WriteNodeHeader` and `ReadNodeHeader` for the common
 fields. `ReadOwnedLiteral` hands the
 caller a buffer to release after use. This buffer has its own lifetime, while a descriptor from
-`Workflows.GetBorrowedValueDescriptor` refers to an existing PLC variable.
+`TOF_Core.SystemAnyTypes.CreateAnyTypeByAny` refers to an existing PLC variable.
 
 In custom deserializers that need graph services, query `IWorkflowDeserializationContext` from the
 `context` passed to `Deserialize` with `__QUERYINTERFACE` and reject a missing or incompatible context.

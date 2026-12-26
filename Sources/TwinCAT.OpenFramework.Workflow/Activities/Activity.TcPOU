@@ -29,7 +29,7 @@ Leaf descendants can use
 <c>PublishLoopControl</c> during their running step.
 On successful completion, a loop-control command is delivered to the active exclusive parent.
 Static interconnected Activity/Condition graphs do not support online-change memory relocation
-without reinitialization; construct dynamic nodes via Workflows.CreateElement and RegisterDynamicElement when
+without reinitialization; construct dynamic nodes via WorkflowElementFactory.CreateElement and RegisterDynamicElement when
 online-change survival is required.
 </description>
 *)
@@ -41,14 +41,16 @@ VAR
 	{attribute 'no_copy'}
 	_Workflow : IWorkflow;
 
+	{attribute 'hide'}
 	_ParentActivity : IActivity;
 
+	{attribute 'hide'}
 	_State : WORKFLOW_ELEMENT_STATE;
 
 	// An accepted phase change is visible before this flag is consumed by Execute.
-	_InitialStepPending : BOOL;
+	_PhaseEntryPending : BOOL;
 	// Remains set across a suspension before the first work step.
-	_FreshRunPending : BOOL;
+	_FirstRunStepPending : BOOL;
 
 	{attribute 'hide'}
 	_ExecutionTimeout : TIME;
@@ -56,14 +58,15 @@ VAR
 	_ExecutionTimer : Tc2_Standard.TON;
 	_RemainingExecutionTime : TIME;
 
+	{attribute 'hide'}
 	_CancelReason : WSTRING(255);
+	{attribute 'hide'}
 	_HaltReason : WSTRING(255);
 END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
     </Implementation>
     <Folder Name="Methods to override" Id="{e7dec774-a925-4c60-82fb-0de6b314c0cf}" />
-    <Folder Name="Overriden members" Id="{62d4e78a-f501-447a-9a03-7cb7d189b2ce}" />
     <Folder Name="Service methods" Id="{d209e4cb-f636-4994-9756-8ec05d532d51}" />
     <Property Name="Busy" Id="{4a27e4a6-049e-423b-bd5e-9b17f40d26c7}">
       <Declaration><![CDATA[(*!
@@ -177,104 +180,32 @@ OnFailing forces PASSIVE_FAILED and propagates.
 METHOD FINAL Execute
 VAR
 	initialStep : BOOL;
-	startRunning : BOOL;
-	runningState : ACTIVITY_RUNNING_STATE;
-	stoppingState : ACTIVITY_STOPPING_STATE;
-	resettingState : ACTIVITY_RESETTING_STATE;
-	failingState : ACTIVITY_FAILING_STATE;
-	loopControl : ACTIVITY_COMPLETION_REASON;
-	parentExclusiveComposite : IExclusiveCompositeActivity;
-
-	haltReason : WSTRING(255);
-
 	exceptionCode : __SYSTEM.ExceptionCode;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[initialStep := _InitialStepPending;
-_InitialStepPending := FALSE;
+        <ST><![CDATA[initialStep := _PhaseEntryPending;
+_PhaseEntryPending := FALSE;
 
 __TRY
 	CASE _State OF
 		WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING:
-			startRunning := initialStep AND_THEN _FreshRunPending;
-			_FreshRunPending := FALSE;
-
-			IF _ExecutionTimeout <> TOF_Core.Times.MIN_VALUE THEN
-				checkExecutionTimeout(startRunning := startRunning);
-			END_IF
-
-			runningState := OnRunning(
-				startRunning := startRunning,
-				startResuming := initialStep AND_THEN NOT startRunning,
-				haltReason => haltReason
-			);
-
-			// A staged command belongs to the running step that produced it.
-			loopControl := exchangeLoopControlReason(reason := ACTIVITY_COMPLETION_REASON.NORMAL);
-
-			CASE runningState OF
-				ACTIVITY_RUNNING_STATE.WORK_COMPLETED:
-					IF loopControl <> ACTIVITY_COMPLETION_REASON.NORMAL THEN
-						TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
-
-						IF NOT __QUERYINTERFACE(_ParentActivity, parentExclusiveComposite) THEN
-							throwInvalidLoopControlPath(
-								ancestor := _ParentActivity,
-								detail := "Expected an exclusive composite parent"
-							);
-							RETURN;
-						END_IF
-
-						parentExclusiveComposite.ReceiveChildLoopControl(childActivity := THIS^, reason := loopControl);
-						TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
-					END_IF
-
-					transitionToState(newState := WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED);
-
-				ACTIVITY_RUNNING_STATE.WORK_HALTED:
-					_HaltReason := haltReason;
-					transitionToState(newState := WORKFLOW_ELEMENT_STATE.PASSIVE_HALTED);
-			END_CASE
+			executeRunning(initialStep := initialStep);
 
 		WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING, WORKFLOW_ELEMENT_STATE.ACTIVE_SUSPENDING:
-			stoppingState := OnStopping(
-				startCancelling := initialStep AND_THEN _State = WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING,
-				startSuspending := initialStep AND_THEN _State = WORKFLOW_ELEMENT_STATE.ACTIVE_SUSPENDING,
-				haltReason => haltReason
-			);
-
-			CASE stoppingState OF
-				ACTIVITY_STOPPING_STATE.WORK_STOPPED:
-					IF _State = WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING THEN
-						transitionToState(newState := WORKFLOW_ELEMENT_STATE.PASSIVE_CANCELLED);
-					ELSE
-						transitionToState(newState := WORKFLOW_ELEMENT_STATE.PASSIVE_SUSPENDED);
-					END_IF
-
-				ACTIVITY_STOPPING_STATE.WORK_COMPLETED:
-					transitionToState(newState := WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED);
-
-				ACTIVITY_STOPPING_STATE.WORK_HALTED:
-					_HaltReason := haltReason;
-					transitionToState(newState := WORKFLOW_ELEMENT_STATE.PASSIVE_HALTED);
-			END_CASE
+			executeStopping(initialStep := initialStep);
 
 		WORKFLOW_ELEMENT_STATE.ACTIVE_RESETTING:
-			resettingState := OnResetting(startResetting := initialStep);
-
-			IF resettingState = ACTIVITY_RESETTING_STATE.WORK_RESET THEN
+			IF OnResetting(startResetting := initialStep) = ACTIVITY_RESETTING_STATE.WORK_RESET THEN
 				_FailError.Clear();
 				_CancelReason := "";
 				_HaltReason := "";
-				_FreshRunPending := FALSE;
+				_FirstRunStepPending := FALSE;
 				_VariableStorage.Restore();
 				transitionToState(newState := WORKFLOW_ELEMENT_STATE.PASSIVE_READY);
 			END_IF
 
 		WORKFLOW_ELEMENT_STATE.ACTIVE_FAILING:
-			failingState := OnFailing(startFailing := FALSE);
-
-			IF failingState = ACTIVITY_FAILING_STATE.WORK_FAILED THEN
+			IF OnFailing(startFailing := FALSE) = ACTIVITY_FAILING_STATE.WORK_FAILED THEN
 				transitionToState(newState := WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED);
 			END_IF
 	END_CASE
@@ -282,6 +213,95 @@ __CATCH(exceptionCode)
 	exchangeLoopControlReason(reason := ACTIVITY_COMPLETION_REASON.NORMAL);
 	handleExecutionException(exceptionCode := exceptionCode, catchPointPOUName := __POUNAME(), catchPointPosition := __POSITION());
 __ENDTRY]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="executeRunning" Id="{093ff55a-5ca2-4ccf-9a34-551439148307}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Executes one ACTIVE_RUNNING step, delivers pending loop control and transitions on completion or halt. *)
+METHOD PRIVATE executeRunning
+VAR_INPUT
+	initialStep : BOOL;
+END_VAR
+VAR
+	startRunning : BOOL;
+	runningState : ACTIVITY_RUNNING_STATE;
+	loopControl : ACTIVITY_COMPLETION_REASON;
+	parentExclusiveComposite : IExclusiveCompositeActivity;
+	haltReason : WSTRING(255);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[startRunning := initialStep AND_THEN _FirstRunStepPending;
+_FirstRunStepPending := FALSE;
+
+IF _ExecutionTimeout <> TOF_Core.Times.MIN_VALUE THEN
+	checkExecutionTimeout(startRunning := startRunning);
+END_IF
+
+runningState := OnRunning(
+	startRunning := startRunning,
+	startResuming := initialStep AND_THEN NOT startRunning,
+	haltReason => haltReason
+);
+
+// A staged command belongs to the running step that produced it.
+loopControl := exchangeLoopControlReason(reason := ACTIVITY_COMPLETION_REASON.NORMAL);
+
+CASE runningState OF
+	ACTIVITY_RUNNING_STATE.WORK_COMPLETED:
+		IF loopControl <> ACTIVITY_COMPLETION_REASON.NORMAL THEN
+			TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
+			IF NOT __QUERYINTERFACE(_ParentActivity, parentExclusiveComposite) THEN
+				throwInvalidLoopControlPath(
+					ancestor := _ParentActivity,
+					detail := "Expected an exclusive composite parent"
+				);
+				RETURN;
+			END_IF
+
+			parentExclusiveComposite.ReceiveChildLoopControl(childActivity := THIS^, reason := loopControl);
+			TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+		END_IF
+
+		transitionToState(newState := WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED);
+
+	ACTIVITY_RUNNING_STATE.WORK_HALTED:
+		_HaltReason := haltReason;
+		transitionToState(newState := WORKFLOW_ELEMENT_STATE.PASSIVE_HALTED);
+END_CASE]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="executeStopping" Id="{939e2dcc-acce-4690-bfa5-8e92473d826e}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Executes one ACTIVE_CANCELLING or ACTIVE_SUSPENDING step and transitions when stopping finishes. *)
+METHOD PRIVATE executeStopping
+VAR_INPUT
+	initialStep : BOOL;
+END_VAR
+VAR
+	stoppingState : ACTIVITY_STOPPING_STATE;
+	haltReason : WSTRING(255);
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[stoppingState := OnStopping(
+	startCancelling := initialStep AND_THEN _State = WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING,
+	startSuspending := initialStep AND_THEN _State = WORKFLOW_ELEMENT_STATE.ACTIVE_SUSPENDING,
+	haltReason => haltReason
+);
+
+CASE stoppingState OF
+	ACTIVITY_STOPPING_STATE.WORK_STOPPED:
+		IF _State = WORKFLOW_ELEMENT_STATE.ACTIVE_CANCELLING THEN
+			transitionToState(newState := WORKFLOW_ELEMENT_STATE.PASSIVE_CANCELLED);
+		ELSE
+			transitionToState(newState := WORKFLOW_ELEMENT_STATE.PASSIVE_SUSPENDED);
+		END_IF
+
+	ACTIVITY_STOPPING_STATE.WORK_COMPLETED:
+		transitionToState(newState := WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED);
+
+	ACTIVITY_STOPPING_STATE.WORK_HALTED:
+		_HaltReason := haltReason;
+		transitionToState(newState := WORKFLOW_ELEMENT_STATE.PASSIVE_HALTED);
+END_CASE]]></ST>
       </Implementation>
     </Method>
     <Property Name="ExecutionTimeout" Id="{f886b311-6b53-4d76-b8f5-aab7dd065966}">
@@ -335,8 +355,8 @@ lifecycle methods, if the workflow is to own this dynamic instance. _Workflow is
 instances retain the relocated association supplied during online-change initialization, while
 Workflow.FB_reinit updates direct workflow links for registered dynamic children after copy code completes.
 </description>
-<param name="workflow">Workflow that hosts this activity. A root requires an explicit association;
-0 is allowed for a child that inherits its association from its parent.</param>
+<param name="workflow">Workflow that hosts this activity. Must be non-zero for activities attached to a
+workflow graph.</param>
 *)
 METHOD FB_init : BOOL
 VAR_INPUT
@@ -443,20 +463,24 @@ END_IF
 TOF_Core.ExceptionManager.Throw(exception := exception);]]></ST>
       </Implementation>
     </Method>
-    <Method Name="IsVariableScopeBusy" Id="{91e4b308-5d27-4a69-8f13-2c70d48e6b54}" FolderPath="Overriden members\">
+    <Property Name="VariableCreationAllowed" Id="{91e4b308-5d27-4a69-8f13-2c70d48e6b54}">
       <Declaration><![CDATA[(*!
-<summary>Reports whether variable registration or declaration is blocked by activity or workflow execution.</summary>
+<summary>Reports whether new local variables or PLC variable bindings can be created on this activity.</summary>
+<description>
+TRUE when neither this activity nor its owning workflow is busy. Checked first in $CreateLocalVariable,
+$CreateLocalVariableFromBuffer and $CreatePlcBoundVariable before name, type, memory or terminal allocation
+checks. Does not restrict $TryRebindPlcVariable, lookup or enumeration.
+</description>
 *)
-METHOD PROTECTED FINAL IsVariableScopeBusy : BOOL
-VAR
-	ownerWorkflow : IWorkflow;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[ownerWorkflow := Workflow;
-
-IsVariableScopeBusy := Busy OR_ELSE (ownerWorkflow <> 0 AND_THEN ownerWorkflow.Busy);]]></ST>
-      </Implementation>
-    </Method>
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL VariableCreationAllowed : BOOL]]></Declaration>
+      <Get Name="Get" Id="{a0e409dc-9633-4e62-98c6-32f9b9d3232f}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[VariableCreationAllowed := NOT Busy AND_THEN (_Workflow = 0 OR_ELSE NOT _Workflow.Busy);]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
     <Method Name="logLifecycleRequest" Id="{6be8ccbe-17af-4e51-9b9e-6afe06bbe226}" FolderPath="Service methods\">
       <Declaration><![CDATA[(* Logs a lifecycle request before checking whether the transition is allowed. *)
 METHOD PRIVATE logLifecycleRequest
@@ -466,12 +490,9 @@ VAR_INPUT
 END_VAR
 VAR
 	formattedLogMessage : TOF_Core.ERROR_MESSAGE;
-	ownerWorkflow : IWorkflow;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[ownerWorkflow := Workflow;
-
-IF ownerWorkflow <> 0 AND_THEN NOT ownerWorkflow.LogLifecycleRequestsAndTransitions THEN
+        <ST><![CDATA[IF _Workflow <> 0 AND_THEN NOT _Workflow.LogLifecycleRequestsAndTransitions THEN
 	RETURN;
 END_IF
 
@@ -731,10 +752,9 @@ throwInvalidLoopControlPath(ancestor := 0, detail := "No enclosing loop");]]></S
     </Method>
     <Method Name="RebindWorkflow" Id="{a2f50225-31db-4861-be48-92a4478222be}">
       <Declaration><![CDATA[(*!
-<summary>Updates a direct workflow association after the owning workflow relocated during online change.</summary>
+<summary>Updates the direct workflow association after the owning workflow relocated during online change.</summary>
 <description>
-Updates _Workflow only when a direct association was previously assigned; parent-inherited zero associations
-remain unchanged.
+Updates _Workflow when a direct association was previously assigned; a zero association remains unchanged.
 </description>
 *)
 METHOD FINAL RebindWorkflow
@@ -772,7 +792,7 @@ IF NOT Workflows.IsTransitionAllowed(currentState := _State, newState := TARGET_
 END_IF
 
 _CancelReason := reason;
-_InitialStepPending := TRUE;
+_PhaseEntryPending := TRUE;
 transitionToState(newState := TARGET_STATE);
 RequestCancel := TRUE;]]></ST>
       </Implementation>
@@ -798,7 +818,7 @@ IF NOT Workflows.IsTransitionAllowed(currentState := _State, newState := TARGET_
 	RETURN;
 END_IF
 
-_InitialStepPending := TRUE;
+_PhaseEntryPending := TRUE;
 transitionToState(newState := TARGET_STATE);
 RequestReset := TRUE;]]></ST>
       </Implementation>
@@ -824,11 +844,11 @@ IF NOT Workflows.IsTransitionAllowed(currentState := _State, newState := TARGET_
 	RETURN;
 END_IF
 
-_FreshRunPending := _FreshRunPending OR_ELSE _State = WORKFLOW_ELEMENT_STATE.PASSIVE_READY;
+_FirstRunStepPending := _FirstRunStepPending OR_ELSE _State = WORKFLOW_ELEMENT_STATE.PASSIVE_READY;
 _FailError.Clear();
 _CancelReason := "";
 _HaltReason := "";
-_InitialStepPending := TRUE;
+_PhaseEntryPending := TRUE;
 transitionToState(newState := TARGET_STATE);
 RequestStart := TRUE;]]></ST>
       </Implementation>
@@ -853,7 +873,7 @@ IF NOT Workflows.IsTransitionAllowed(currentState := _State, newState := TARGET_
 	RETURN;
 END_IF
 
-_InitialStepPending := TRUE;
+_PhaseEntryPending := TRUE;
 transitionToState(newState := TARGET_STATE);
 RequestSuspend := TRUE;]]></ST>
       </Implementation>
@@ -874,57 +894,6 @@ PROPERTY FINAL ResettingAllowed : BOOL]]></Declaration>
         </Implementation>
       </Get>
     </Property>
-    <Method Name="transitionToState" Id="{7af2da96-4196-4a37-93e6-687784f94a02}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(* Publishes and logs a state change after the caller has prepared the transition. *)
-METHOD PRIVATE transitionToState
-VAR_INPUT
-	newState : WORKFLOW_ELEMENT_STATE;
-END_VAR
-VAR
-	formattedLogMessage : TOF_Core.ERROR_MESSAGE;
-	ownerWorkflow : IWorkflow;
-	previousState : WORKFLOW_ELEMENT_STATE;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[IF _State = newState THEN
-	RETURN;
-END_IF
-
-previousState := _State;
-
-IF previousState = WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING AND_THEN _ExecutionTimer.IN THEN
-	IF newState = WORKFLOW_ELEMENT_STATE.ACTIVE_SUSPENDING THEN
-		// Observe the remainder at accepted suspension, before the next stopping step.
-		_ExecutionTimer(IN := TRUE, PT := _RemainingExecutionTime);
-		_RemainingExecutionTime := _RemainingExecutionTime - MIN(_ExecutionTimer.ET, _RemainingExecutionTime);
-	END_IF
-
-	_ExecutionTimer(IN := FALSE);
-END_IF
-
-_State := newState;
-ownerWorkflow := Workflow;
-
-IF ownerWorkflow = 0 OR_ELSE ownerWorkflow.LogLifecycleRequestsAndTransitions THEN
-	formattedLogMessage := TOF_Core.WideStrings.Concat255(
-		"Activity '",
-		Name,
-		"' state changed from '",
-		TO_WSTRING(previousState),
-		"' to '",
-		TO_WSTRING(newState),
-		"'"
-	);
-
-	TOF_Core.LogManager.TryLogMessage(
-		message := formattedLogMessage,
-		category := TOF_Core.LOG_CATEGORY.INFORMATION,
-		topic1 := "Activity",
-		topic2 := "ActivitySetNewState"
-	);
-END_IF]]></ST>
-      </Implementation>
-    </Method>
     <Method Name="StageChildLoopControl" Id="{804c84a9-137f-4a82-8eb5-4e458d8229ab}" FolderPath="Service methods\">
       <Declaration><![CDATA[(* Stages the selected child's validated command for completion of this OnRunning step. *)
 METHOD INTERNAL FINAL StageChildLoopControl
@@ -1021,6 +990,55 @@ WorkflowExceptions.ThrowWorkflowConfiguration(
 );]]></ST>
       </Implementation>
     </Method>
+    <Method Name="transitionToState" Id="{7af2da96-4196-4a37-93e6-687784f94a02}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Publishes and logs a state change after the caller has prepared the transition. *)
+METHOD PRIVATE transitionToState
+VAR_INPUT
+	newState : WORKFLOW_ELEMENT_STATE;
+END_VAR
+VAR
+	formattedLogMessage : TOF_Core.ERROR_MESSAGE;
+	previousState : WORKFLOW_ELEMENT_STATE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _State = newState THEN
+	RETURN;
+END_IF
+
+previousState := _State;
+
+IF previousState = WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING AND_THEN _ExecutionTimer.IN THEN
+	IF newState = WORKFLOW_ELEMENT_STATE.ACTIVE_SUSPENDING THEN
+		// Observe the remainder at accepted suspension, before the next stopping step.
+		_ExecutionTimer(IN := TRUE, PT := _RemainingExecutionTime);
+		_RemainingExecutionTime := _RemainingExecutionTime - MIN(_ExecutionTimer.ET, _RemainingExecutionTime);
+	END_IF
+
+	_ExecutionTimer(IN := FALSE);
+END_IF
+
+_State := newState;
+
+IF _Workflow = 0 OR_ELSE _Workflow.LogLifecycleRequestsAndTransitions THEN
+	formattedLogMessage := TOF_Core.WideStrings.Concat255(
+		"Activity '",
+		Name,
+		"' state changed from '",
+		TO_WSTRING(previousState),
+		"' to '",
+		TO_WSTRING(newState),
+		"'"
+	);
+
+	TOF_Core.LogManager.TryLogMessage(
+		message := formattedLogMessage,
+		category := TOF_Core.LOG_CATEGORY.INFORMATION,
+		topic1 := "Activity",
+		topic2 := "ActivitySetNewState"
+	);
+END_IF]]></ST>
+      </Implementation>
+    </Method>
     <Method Name="TryGetVariable" Id="{7404742e-521b-4644-b536-622820cce67b}">
       <Declaration><![CDATA[(*!
 <summary>Attempts to resolve a named variable from this activity, its ancestor activities or the workflow.</summary>
@@ -1065,33 +1083,16 @@ IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
 END_IF]]></ST>
       </Implementation>
     </Method>
-    <Property Name="VariableScopeOwnerKind" Id="{7d28f419-3e65-4b82-9a14-6c50d27e8f31}" FolderPath="Overriden members\">
-      <Declaration><![CDATA[(*!
-<summary>Returns the diagnostic owner kind label ('activity') for variable registration errors.</summary>
-*)
-{attribute 'monitoring' := 'call'}
-PROPERTY PROTECTED FINAL VariableScopeOwnerKind : STRING]]></Declaration>
-      <Get Name="Get" Id="{44acb371-94a3-4315-b387-6f94ba3c7ae1}">
-        <Declaration><![CDATA[]]></Declaration>
-        <Implementation>
-          <ST><![CDATA[VariableScopeOwnerKind := 'activity';]]></ST>
-        </Implementation>
-      </Get>
-    </Property>
     <Property Name="Workflow" Id="{5b9f0838-cfd8-4e68-96b0-62c7d023998f}">
       <Declaration><![CDATA[(*!
-<summary>Returns the workflow associated with this activity or inherited from its parent activity.</summary>
+<summary>Returns the workflow directly associated with this activity, or 0 when unassociated.</summary>
 *)
 {attribute 'monitoring' := 'call'}
 PROPERTY FINAL Workflow : IWorkflow]]></Declaration>
       <Get Name="Get" Id="{82ce28f2-8424-4b0f-9ba1-3ba80b3f14e7}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[IF _Workflow <> 0 THEN
-	Workflow := _Workflow;
-ELSIF _ParentActivity <> 0 THEN
-	Workflow := _ParentActivity.Workflow;
-END_IF]]></ST>
+          <ST><![CDATA[Workflow := _Workflow;]]></ST>
         </Implementation>
       </Get>
     </Property>

@@ -16,9 +16,9 @@ License: https://opensource.org/license/mit
 and call <c>RegisterDynamicElement</c> before configuring or attaching the node. Registration uses its address and
 transfers ownership to the workflow until disposal. <c>Activity</c> and <c>Condition</c> do not register in
 <c>FB_init</c>. Attach configured nodes to their parents and assign the root with <c>SetRootActivity</c>.</li>
-<li>For static or mixed graphs, the application owner declares static elements as fields and
-configures and attaches them during explicit setup. The root must already be associated with this
-workflow. Unassociated descendants can inherit their workflow through a parent. Assign the root with
+<li>For static or mixed graphs, the application owner declares static elements as fields with
+<c>workflow := _Workflow</c> and configures and attaches them during explicit setup. The root and all
+descendants must be associated with this workflow. Assign the root with
 <c>SetRootActivity</c> after building the graph. Static elements must outlive their links. Use
 <c>RequestReset</c> to repeat a completed run. Static interconnected Activity/Condition graphs require
 reinitialization after online-change memory relocation.</li>
@@ -51,8 +51,9 @@ VAR
 	_VariablesInitialized : BOOL;
 
 	{attribute 'hide'}
-	_LogStateChanges : BOOL := TRUE;
+	_LogLifecycleRequestsAndTransitions : BOOL := TRUE;
 
+	{attribute 'hide'}
 	_RootActivity : IActivity;
 
 	_DynamicChildren : TOF_Collections.List<0>(valueValidator := 0);
@@ -61,7 +62,6 @@ END_VAR]]></Declaration>
       <ST><![CDATA[]]></ST>
     </Implementation>
     <Folder Name="Methods to override" Id="{0a85699b-0877-4f46-87b6-cd53ff5cc628}" />
-    <Folder Name="Overriden members" Id="{7102e9a5-813c-42ef-9cb4-8a48ef0392fa}" />
     <Folder Name="Service methods" Id="{14e98053-9778-4954-b8e0-c53fc3ef1896}" />
     <Method Name="appendDynamicChildIfAbsent" Id="{274c8acc-a07a-4739-8c3c-09c3acde1930}" FolderPath="Service methods\">
       <Declaration><![CDATA[(* Transfers ownership on insertion. Returns FALSE for an address already in the registry. *)
@@ -107,7 +107,6 @@ VAR
 	serializable : TOF_Core.ISerializable;
 	task : TOF_Tasks.ITask;
 	comparer : TOF_Core.IComparer;
-	address : PVOID;
 	ownerWorkflow : IWorkflow;
 	nodeWorkflow : IWorkflow;
 END_VAR]]></Declaration>
@@ -152,9 +151,7 @@ THEN
 	);
 END_IF
 
-address := dependency.SelfAddress;
-
-IF NOT appendDynamicChildIfAbsent(childObject := dependency, address := address) THEN
+IF NOT appendDynamicChildIfAbsent(childObject := dependency, address := dependency.SelfAddress) THEN
 	WorkflowExceptions.ThrowWorkflowConfiguration(
 		sourceNamespaceName := NamespaceName,
 		sourceClassName := ClassName,
@@ -577,7 +574,7 @@ VAR
 	formattedLogMessage : TOF_Core.ERROR_MESSAGE;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF NOT _LogStateChanges THEN
+        <ST><![CDATA[IF NOT _LogLifecycleRequestsAndTransitions THEN
 	RETURN;
 END_IF
 
@@ -605,13 +602,13 @@ PROPERTY FINAL LogLifecycleRequestsAndTransitions : BOOL]]></Declaration>
       <Get Name="Get" Id="{8f15e631-2c70-4d5a-9e69-1b54c720af86}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[LogLifecycleRequestsAndTransitions := _LogStateChanges;]]></ST>
+          <ST><![CDATA[LogLifecycleRequestsAndTransitions := _LogLifecycleRequestsAndTransitions;]]></ST>
         </Implementation>
       </Get>
       <Set Name="Set" Id="{9026f742-3d81-4e6b-af7a-2c65d831b097}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[_LogStateChanges := LogLifecycleRequestsAndTransitions;]]></ST>
+          <ST><![CDATA[_LogLifecycleRequestsAndTransitions := LogLifecycleRequestsAndTransitions;]]></ST>
         </Implementation>
       </Set>
     </Property>
@@ -638,7 +635,7 @@ METHOD PROTECTED OnBeforeRootActivityExecute]]></Declaration>
 <summary>Hook for subclasses to register their initial workflow variables.</summary>
 <description>
 Invoked once during the first SetRootActivity before root activity execution.
-Derived classes override this method to register variables via BindPlcVariable. If the hook raises, only
+Derived classes override this method to register variables via CreatePlcBoundVariable. If the hook raises, only
 its appended bindings are removed; preexisting bindings remain available and the next assignment retries.
 Do not reenter SetRootActivity, dispose this workflow or retain aliases to keys added by a failed attempt.
 Other subclass side effects are not transactional and must support retry.
@@ -1160,10 +1157,6 @@ VAR_INPUT
 END_VAR
 VAR
 	formattedExceptionMessage : TOF_Core.ERROR_MESSAGE;
-	initialVariableCount : DINT;
-	rootParentActivity : IActivity;
-	rootWorkflow : IWorkflow;
-	exceptionCode : __SYSTEM.ExceptionCode;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF _RootActivity = rootActivity THEN
@@ -1187,65 +1180,94 @@ IF Busy OR_ELSE State = WORKFLOW_ELEMENT_STATE.PASSIVE_SUSPENDED THEN
 END_IF
 
 IF rootActivity <> 0 THEN
-	rootParentActivity := rootActivity.ParentActivity;
-
-	IF rootParentActivity <> 0 THEN
-		formattedExceptionMessage := TOF_Core.WideStrings.Concat255(
-			"Unable to set root activity for workflow '",
-			Name,
-			"': activity is already attached to a parent activity"
-		);
-
-		WorkflowExceptions.ThrowWorkflowAttachment(
-			sourceNamespaceName := NamespaceName,
-			sourceClassName := ClassName,
-			sourcePOUName := __POUNAME(),
-			sourcePosition := __POSITION(),
-			message := formattedExceptionMessage
-		);
-	END_IF
-
-	rootWorkflow := rootActivity.Workflow;
-
-	IF rootWorkflow = 0 OR_ELSE rootWorkflow.SelfAddress <> SelfAddress THEN
-		formattedExceptionMessage := TOF_Core.WideStrings.Concat255(
-			"Unable to set root activity for workflow '",
-			Name,
-			"': root activity must already belong to this workflow"
-		);
-
-		WorkflowExceptions.ThrowWorkflowAttachment(
-			sourceNamespaceName := NamespaceName,
-			sourceClassName := ClassName,
-			sourcePOUName := __POUNAME(),
-			sourcePosition := __POSITION(),
-			message := formattedExceptionMessage
-		);
-	END_IF
+	validateRootActivityCandidate(rootActivity := rootActivity, sourcePOUName := __POUNAME());
 END_IF
 
 IF NOT _VariablesInitialized THEN
-	initialVariableCount := _VariableStorage.Length;
-
-	// Registration appends unique bindings; remove only this attempt's additions on failure.
-
-	__TRY
-		OnInitializeVariables();
-	__CATCH(exceptionCode)
-		_VariableStorage.RollbackToLength(initialLength := initialVariableCount);
-
-		TOF_Core.ExceptionManager.ReThrowLastException(
-			exceptionCode := exceptionCode,
-			catchPointNamespaceName := NamespaceName,
-			catchPointPOUName := __POUNAME(),
-			catchPointPosition := __POSITION()
-		);
-	__ENDTRY
-
-	_VariablesInitialized := TRUE;
+	initializeVariables(sourcePOUName := __POUNAME());
 END_IF
 
 _RootActivity := rootActivity;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="initializeVariables" Id="{aaa141a9-491d-4b4b-863e-6e6e6bf82609}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Runs OnInitializeVariables once and removes only additions appended during a failed attempt. *)
+METHOD PRIVATE initializeVariables
+VAR_INPUT
+	sourcePOUName : STRING(128);
+END_VAR
+VAR
+	initialVariableCount : DINT;
+	exceptionCode : __SYSTEM.ExceptionCode;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[initialVariableCount := _VariableStorage.Length;
+
+// Registration appends unique bindings; remove only this attempt's additions on failure.
+__TRY
+	OnInitializeVariables();
+__CATCH(exceptionCode)
+	_VariableStorage.RollbackToLength(initialLength := initialVariableCount);
+
+	TOF_Core.ExceptionManager.ReThrowLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := sourcePOUName,
+		catchPointPosition := __POSITION()
+	);
+__ENDTRY
+
+_VariablesInitialized := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="validateRootActivityCandidate" Id="{4f95e6fa-5b71-4014-a305-f7074c1eca6f}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Validates that a non-null root activity has no parent and belongs to this workflow. *)
+METHOD PRIVATE validateRootActivityCandidate
+VAR_INPUT
+	rootActivity : IActivity;
+	sourcePOUName : STRING(128);
+END_VAR
+VAR
+	formattedExceptionMessage : TOF_Core.ERROR_MESSAGE;
+	rootParentActivity : IActivity;
+	rootWorkflow : IWorkflow;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[rootParentActivity := rootActivity.ParentActivity;
+
+IF rootParentActivity <> 0 THEN
+	formattedExceptionMessage := TOF_Core.WideStrings.Concat255(
+		"Unable to set root activity for workflow '",
+		Name,
+		"': activity is already attached to a parent activity"
+	);
+
+	WorkflowExceptions.ThrowWorkflowAttachment(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := sourcePOUName,
+		sourcePosition := __POSITION(),
+		message := formattedExceptionMessage
+	);
+END_IF
+
+rootWorkflow := rootActivity.Workflow;
+
+IF rootWorkflow = 0 OR_ELSE rootWorkflow.SelfAddress <> SelfAddress THEN
+	formattedExceptionMessage := TOF_Core.WideStrings.Concat255(
+		"Unable to set root activity for workflow '",
+		Name,
+		"': root activity must already belong to this workflow"
+	);
+
+	WorkflowExceptions.ThrowWorkflowAttachment(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := sourcePOUName,
+		sourcePosition := __POSITION(),
+		message := formattedExceptionMessage
+	);
+END_IF]]></ST>
       </Implementation>
     </Method>
     <Property Name="StartingAllowed" Id="{95daf790-beb6-482f-b496-9fe693beae09}">
@@ -1332,18 +1354,5 @@ END_VAR]]></Declaration>
         <ST><![CDATA[TryGetVariable := _VariableStorage.TryGetLocalVariable(name := name, variable => variable);]]></ST>
       </Implementation>
     </Method>
-    <Property Name="VariableScopeOwnerKind" Id="{8f37c219-4d28-4e93-a615-3b70f18c9d42}" FolderPath="Overriden members\">
-      <Declaration><![CDATA[(*!
-<summary>Returns the diagnostic owner kind label ('workflow') for variable registration errors.</summary>
-*)
-{attribute 'monitoring' := 'call'}
-PROPERTY PROTECTED FINAL VariableScopeOwnerKind : STRING]]></Declaration>
-      <Get Name="Get" Id="{17827fe4-9f53-428a-965a-4ad4c96bece7}">
-        <Declaration><![CDATA[]]></Declaration>
-        <Implementation>
-          <ST><![CDATA[VariableScopeOwnerKind := 'workflow';]]></ST>
-        </Implementation>
-      </Get>
-    </Property>
   </POU>
 </TcPlcObject>

@@ -100,8 +100,8 @@ boundaries between subsystems; detailed contracts live beside the declarations i
   - `IActivity.ExecutionTimeout` limits the active execution of each run; the remaining budget is retained across
     Suspend, and expiry follows the regular failure path.
     [Decision](Decisions/Workflow.md#workflow-execution-timeout-2026-12-05)
-  - `Workflows` provides assembly operations from ST, task and comparator bindings for recipes, and access to the
-    transition table. `WorkflowSerialization` reads and writes shared node fields, nested configurations and
+  - `Workflows` provides assembly operations from ST and access to the transition table.
+    `WorkflowSerialization` reads and writes shared node fields, nested configurations and
     bindings, and interprets the IEC types and operators of the stored scenario.
     [API split decision](Decisions/Workflow.md#workflow-program-api-2026-12-04)
 - **`Testing` (`TOF_Testing`), `Tests`, `Samples`, `HowTo`**:

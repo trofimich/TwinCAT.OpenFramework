@@ -16,6 +16,17 @@ owner.
 Updated **2026-11-19**. This is a summary of the current contracts of the `TwinCAT_OpenFramework_Core` library.
 Implementation details are described beside the declarations in the code.
 
+<a id="read-only-error-copy-to-2026-12-25"></a>
+
+## 2026-12-25. `READ_ONLY_ERROR.CopyTo`
+
+With owner approval, `METHOD FINAL CopyTo(VAR_IN_OUT destination : ERROR)` was added on `READ_ONLY_ERROR` (so it is
+available both on borrowed `REFERENCE TO READ_ONLY_ERROR` views such as `FailError`/`CaughtError` and on `ERROR`).
+It validates `__ISVALIDREF(destination)` (raising `ArgumentNotSpecifiedException` with `sourceClassName := 'READ_ONLY_ERROR'`
+if invalid) and delegates to `destination.CopyFrom(source := THIS^)` via a typed local reference, preserving atomic
+all-field copy, no dynamic allocation, and self-copy support. Callers holding an optional `REFERENCE TO READ_ONLY_ERROR`
+must check `__ISVALIDREF` before calling `CopyTo` (or call `destination.CopyFrom` instead).
+
 <a id="string-budget-fit-2026-12-10"></a>
 
 ## 2026-12-10. Explicit string budget fitting (FitTo / TryFitTo)

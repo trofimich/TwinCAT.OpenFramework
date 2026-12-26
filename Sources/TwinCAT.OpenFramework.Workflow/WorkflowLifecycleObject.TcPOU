@@ -26,51 +26,48 @@ VAR
 	{attribute 'hide'}
 	_Name : WSTRING;
 
+	{attribute 'hide'}
 	_FailError : TOF_Core.ERROR;
 	_VariableStorage : VariableStorage;
 END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
     </Implementation>
-    <Folder Name="Members to override" Id="{d119c4d9-b3a1-42e1-87a4-39958cfb5e1a}" />
     <Folder Name="Service methods" Id="{91b8a514-bf72-46a2-a39c-720e5d0a68d4}" />
-    <Method Name="BindPlcVariable" Id="{2b59c418-8e37-4d92-a615-7f40d28e9b36}">
+    <Method Name="CreatePlcBoundVariable" Id="{2b59c418-8e37-4d92-a615-7f40d28e9b36}">
       <Declaration><![CDATA[(*!
-<summary>Binds a named PLC variable reference in this object's local scope.</summary>
+<summary>Creates a named borrowed PLC variable binding in this object's local scope.</summary>
 <description>
 Stores a borrowed reference to the supplied PLC variable in the local variable dictionary under a unique name.
-Fails if this object is busy, the name is empty, the name already exists in this scope, or the variable resides
-in stack memory. Type mapping precedes allocation of the owned name key. Failure before dictionary acceptance
-releases that key and propagates the exception; successful binding transfers key ownership to the dictionary.
+Original casing is preserved for enumeration and diagnostics. No value copy is made, reset does not restore
+the target, and online-change relocation updates the binding through $TryRebindPlcVariable.
+Requires $VariableCreationAllowed to be TRUE, checked first before name, memory and duplicate checks.
+Fails if the name is empty, the name already exists in this scope, or the variable resides in stack memory.
+Type mapping precedes allocation of the owned name key. Failure before dictionary acceptance releases that key
+and propagates the exception; successful binding transfers key ownership to the dictionary.
 The variable storage remains borrowed and must outlive its binding.
 </description>
 <param name="name">Unique non-empty variable name.</param>
 <param name="plcVariable">PLC variable to bind (instance field or global variable).</param>
 <param name="plcVariableIsObject">TRUE if the variable is an FB instance implementing IObject.</param>
 *)
-METHOD FINAL BindPlcVariable : BOOL
+METHOD FINAL CreatePlcBoundVariable : BOOL
 VAR_INPUT
 	name : STRING;
 	plcVariable : ANY;
 	plcVariableIsObject : BOOL := FALSE;
-END_VAR
-VAR
-	busyOwnerKind : STRING;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF Busy THEN
-	busyOwnerKind := VariableScopeOwnerKind;
-ELSE
-	busyOwnerKind := 'workflow';
-END_IF
+        <ST><![CDATA[ensureVariableCreationAllowed(
+	name := name,
+	sourcePOUName := __POUNAME(),
+	sourcePosition := __POSITION()
+);
 
-BindPlcVariable := _VariableStorage.BindPlcVariable(
+CreatePlcBoundVariable := _VariableStorage.CreatePlcBoundVariable(
 	name := name,
 	plcVariable := plcVariable,
 	plcVariableIsObject := plcVariableIsObject,
-	busy := IsVariableScopeBusy(),
-	ownerKind := VariableScopeOwnerKind,
-	busyOwnerKind := busyOwnerKind,
 	ownerName := THIS^.Name,
 	sourceClassName := ClassName,
 	sourcePOUName := __POUNAME()
@@ -224,36 +221,6 @@ END_IF
 CaptureExecutionExceptionInto := exception;]]></ST>
       </Implementation>
     </Method>
-    <Method Name="CopyFailError" Id="{bcc41495-7a97-4e0a-aab9-989d1d68ed61}">
-      <Declaration><![CDATA[(*!
-<summary>Copies the currently reported failure snapshot.</summary>
-<description>Call in the owning task. The copy has independent storage and remains valid after reset or
-disposal of the source. An empty snapshot overwrites the destination when there is no recorded failure.
-Raises ArgumentNotSpecifiedException when error is invalid.</description>
-<param name="error">Caller-owned destination for the diagnostic snapshot.</param>
-*)
-METHOD FINAL CopyFailError
-VAR_IN_OUT
-	error : TOF_Core.ERROR;
-END_VAR
-VAR
-	sourceError : REFERENCE TO TOF_Core.READ_ONLY_ERROR;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[IF NOT __ISVALIDREF(error) THEN
-	TOF_Core.Exceptions.ThrowArgumentNotSpecified(
-		sourceNamespaceName := NamespaceName,
-		sourceClassName := ClassName,
-		sourcePOUName := __POUNAME(),
-		sourcePosition := __POSITION(),
-		argumentName := 'error'
-	);
-END_IF
-
-sourceError REF= FailError;
-error.CopyFrom(source := sourceError);]]></ST>
-      </Implementation>
-    </Method>
     <Method Name="CopyInitialElement" Id="{5b19d842-7c36-4a91-b280-4e63f10a9d25}">
       <Declaration><![CDATA[(*!
 <summary>Copies one initial element into caller-owned storage.</summary>
@@ -263,7 +230,7 @@ IEC type and storage size of the variable. Invalid names and incompatible destin
 </description>
 <param name="name">Local variable name.</param>
 <param name="destination">Descriptor of writable storage with the declared IEC type and capacity.
-Pass GetBorrowedValueDescriptor for a PLC variable.</param>
+Pass TOF_Core.SystemAnyTypes.CreateAnyTypeByAny for a PLC variable.</param>
 *)
 METHOD FINAL CopyInitialElement
 VAR_INPUT
@@ -280,7 +247,8 @@ END_VAR]]></Declaration>
     <Method Name="CreateLocalVariable" Id="{1a84b629-3d71-4e58-9c42-7f10a38e6d54}">
       <Declaration><![CDATA[(*!
 <summary>Creates a writable local scalar and copies its initial value into this scope.</summary>
-<description>Use during idle configuration in one owning task. The name must be nonempty and unique among local
+<description>Use while $VariableCreationAllowed is TRUE in one owning task. $VariableCreationAllowed is checked
+first, before name, type and terminal allocation failure checks. The name must be nonempty and unique among local
 bindings and declarations. Accepts elementary numeric, bit, date/time and string variables. Both copies retain
 the supplied storage size. Lookup borrows the current value until scope disposal. Successful owner reset
 restores it in place. Invalid declarations raise without replacing a binding. Terminal allocation failure propagates.
@@ -294,8 +262,13 @@ VAR_INPUT
 	initialValue : ANY;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[_VariableStorage.CreateLocalVariable(
-	busy := IsVariableScopeBusy(),
+        <ST><![CDATA[ensureVariableCreationAllowed(
+	name := name,
+	sourcePOUName := __POUNAME(),
+	sourcePosition := __POSITION()
+);
+
+_VariableStorage.CreateLocalVariable(
 	name := name,
 	initialValue := initialValue
 );]]></ST>
@@ -304,9 +277,10 @@ END_VAR]]></Declaration>
     <Method Name="CreateLocalVariableFromBuffer" Id="{2e93a714-6b52-4c89-a130-8d47f29e5c13}">
       <Declaration><![CDATA[(*!
 <summary>Creates a local scalar from already decoded data during deserialization.</summary>
-<description>Use during idle configuration in the owning task. The buffer must stay readable for the call and contain
-the full storage width of the element, including string capacity. The node copies the data into its current value
-and its initial value for reset. An empty or duplicate name, busy scope, unsupported type or null buffer raises.
+<description>Use while $VariableCreationAllowed is TRUE in the owning task. $VariableCreationAllowed is checked
+first, before name, type, null buffer and terminal allocation failure checks. The buffer must stay readable for the
+call and contain the full storage width of the element, including string capacity. The node copies the data into its
+current value and its initial value for reset. An empty or duplicate name, unsupported type or null buffer raises.
 Terminal allocation failure propagates.</description>
 <param name="name">Nonempty, unique local binding name.</param>
 <param name="typeName">Elementary IEC type name, including capacity for STRING and WSTRING.</param>
@@ -319,11 +293,51 @@ VAR_INPUT
 	initialData : PVOID;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[_VariableStorage.CreateLocalVariableFromBuffer(
-	busy := IsVariableScopeBusy(),
+        <ST><![CDATA[ensureVariableCreationAllowed(
+	name := name,
+	sourcePOUName := __POUNAME(),
+	sourcePosition := __POSITION()
+);
+
+_VariableStorage.CreateLocalVariableFromBuffer(
 	name := name,
 	typeName := typeName,
 	initialData := initialData
+);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="ensureVariableCreationAllowed" Id="{b0ace45d-2b28-45e8-b648-c4b3955d38f9}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Raises a configuration exception if variable creation is not currently allowed. *)
+METHOD PRIVATE ensureVariableCreationAllowed
+VAR_INPUT
+	name : STRING;
+	sourcePOUName : STRING(128);
+	sourcePosition : STRING(255);
+END_VAR
+VAR
+	formattedExceptionMessage : TOF_Core.ERROR_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF VariableCreationAllowed THEN
+	RETURN;
+END_IF
+
+formattedExceptionMessage := TOF_Core.WideStrings.Concat255(
+	"Unable to create variable '",
+	TO_WSTRING(name),
+	"' in ",
+	TO_WSTRING(ClassName),
+	" '",
+	THIS^.Name,
+	"': variable creation is not allowed while busy"
+);
+
+WorkflowExceptions.ThrowWorkflowConfiguration(
+	sourceNamespaceName := NamespaceName,
+	sourceClassName := ClassName,
+	sourcePOUName := sourcePOUName,
+	sourcePosition := sourcePosition,
+	message := formattedExceptionMessage
 );]]></ST>
       </Implementation>
     </Method>
@@ -412,15 +426,24 @@ PROPERTY ABSTRACT HaltReason : REFERENCE TO WSTRING(255)]]></Declaration>
         </Implementation>
       </Get>
     </Property>
-    <Method Name="IsVariableScopeBusy" Id="{3c61e829-4a57-4d93-b725-1f80e39d6c47}" FolderPath="Members to override\">
+    <Property Name="VariableCreationAllowed" Id="{3c61e829-4a57-4d93-b725-1f80e39d6c47}">
       <Declaration><![CDATA[(*!
-<summary>Reports whether variable registration and declaration are currently blocked by active execution.</summary>
+<summary>Reports whether new local variables or PLC variable bindings can be created in this scope.</summary>
+<description>
+TRUE when this object is not busy. Checked first in $CreateLocalVariable, $CreateLocalVariableFromBuffer
+and $CreatePlcBoundVariable before name, type, memory or terminal allocation checks. Does not restrict
+$TryRebindPlcVariable, lookup or enumeration.
+</description>
 *)
-METHOD PROTECTED IsVariableScopeBusy : BOOL]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[IsVariableScopeBusy := Busy;]]></ST>
-      </Implementation>
-    </Method>
+{attribute 'monitoring' := 'call'}
+PROPERTY VariableCreationAllowed : BOOL]]></Declaration>
+      <Get Name="Get" Id="{6c02084a-f0fa-4225-abb9-b943c8cdaddd}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[VariableCreationAllowed := NOT Busy;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
     <Property Name="Name" Id="{1e94b728-6c35-4d81-a529-9f30c48e7b61}">
       <Declaration><![CDATA[(*!
 <summary>Returns a reference to the diagnostic name of this workflow object.</summary>
@@ -533,19 +556,6 @@ END_VAR]]></Declaration>
 );]]></ST>
       </Implementation>
     </Method>
-    <Property Name="VariableScopeOwnerKind" Id="{5a29c718-3e46-4d81-b925-8f10e37c6d42}" FolderPath="Members to override\">
-      <Declaration><![CDATA[(*!
-<summary>Returns the diagnostic owner kind label ('activity' or 'workflow') for variable registration errors.</summary>
-*)
-{attribute 'monitoring' := 'call'}
-PROPERTY PROTECTED ABSTRACT VariableScopeOwnerKind : STRING]]></Declaration>
-      <Get Name="Get" Id="{883237fb-26d2-4d4a-a9d2-8c5e25e82ccd}">
-        <Declaration><![CDATA[]]></Declaration>
-        <Implementation>
-          <ST><![CDATA[]]></ST>
-        </Implementation>
-      </Get>
-    </Property>
     <Property Name="CancellingAllowed" Id="{41928fde-f63e-440e-9095-9d8613f4307b}">
       <Declaration><![CDATA[(*!
 <summary>Indicates whether RequestCancel is permitted in the current lifecycle state.</summary>

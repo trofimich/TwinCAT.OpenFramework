@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="WhileActivity" Id="{a1dc987f-676e-48f4-8437-6b262709e26c}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -30,19 +30,23 @@ VAR_STAT
 	_ClassName : STRING := __POUNAME();
 END_VAR
 VAR
+	{attribute 'hide'}
 	_Condition : ICondition;
 
+	{attribute 'hide'}
 	_Body : IActivity;
 
+	{attribute 'hide'}
 	_CurrentActivity : IActivity;
 
 	// The configured body remains the reset target even when no running child is selected.
-	_ResettingBody : BOOL;
+	_IsResettingBody : BOOL;
 END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
     </Implementation>
     <Folder Name="Overriden methods" Id="{3a846102-1275-47f2-95f8-2c49e0a298d1}" />
+    <Folder Name="Service methods" Id="{37dda0c6-48eb-4be3-ba11-7833020a114a}" />
     <Property Name="Body" Id="{fa7258ea-4392-4132-adce-c58b4750d291}">
       <Declaration><![CDATA[(*!
 <summary>Returns the body activity executed by this loop, or 0 when no body is configured.</summary>
@@ -216,7 +220,7 @@ VAR_INPUT
 	startFailing : BOOL;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF NOT _ResettingBody THEN
+        <ST><![CDATA[IF NOT _IsResettingBody THEN
 	OnFailing := SUPER^.OnFailing(startFailing := startFailing);
 	RETURN;
 END_IF
@@ -224,7 +228,7 @@ END_IF
 OnFailing := AdvanceChildFailure(activeChild := _Body, startFailing := startFailing, resetInProgress := TRUE);
 
 IF OnFailing = ACTIVITY_FAILING_STATE.WORK_FAILED THEN
-	_ResettingBody := FALSE;
+	_IsResettingBody := FALSE;
 END_IF]]></ST>
       </Implementation>
     </Method>
@@ -238,18 +242,12 @@ VAR_INPUT
 	startResetting : BOOL;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF _Body <> 0 THEN
-	_ResettingBody := TRUE;
-
-	IF _Body.State <> WORKFLOW_ELEMENT_STATE.PASSIVE_READY
-		AND_THEN ResetChildActivity(childActivity := _Body) = ACTIVITY_RESETTING_STATE.WORK_IN_PROGRESS
-	THEN
-		OnResetting := ACTIVITY_RESETTING_STATE.WORK_IN_PROGRESS;
-		RETURN;
-	END_IF
+        <ST><![CDATA[IF _Body <> 0 AND_THEN NOT advanceBodyReset() THEN
+	OnResetting := ACTIVITY_RESETTING_STATE.WORK_IN_PROGRESS;
+	RETURN;
 END_IF
 
-_ResettingBody := FALSE;
+_IsResettingBody := FALSE;
 _CurrentActivity := 0;
 
 OnResetting := ACTIVITY_RESETTING_STATE.WORK_RESET;]]></ST>
@@ -288,17 +286,13 @@ END_VAR]]></Declaration>
 END_IF
 
 IF startRunning THEN
-	_ResettingBody := FALSE;
+	_IsResettingBody := FALSE;
 	_CurrentActivity := 0;
 END_IF
 
-IF _ResettingBody THEN
-	IF _Body <> 0 AND_THEN ResetChildActivity(childActivity := _Body) = ACTIVITY_RESETTING_STATE.WORK_IN_PROGRESS THEN
-		OnRunning := ACTIVITY_RUNNING_STATE.WORK_IN_PROGRESS;
-		RETURN;
-	END_IF
-
-	_ResettingBody := FALSE;
+IF _IsResettingBody AND_THEN NOT advanceBodyReset() THEN
+	OnRunning := ACTIVITY_RUNNING_STATE.WORK_IN_PROGRESS;
+	RETURN;
 END_IF
 
 IF startRunning OR_ELSE _CurrentActivity = 0 THEN
@@ -313,16 +307,10 @@ IF startRunning OR_ELSE _CurrentActivity = 0 THEN
 		RETURN;
 	END_IF
 
-	_ResettingBody := TRUE;
-
-	IF _Body.State <> WORKFLOW_ELEMENT_STATE.PASSIVE_READY
-		AND_THEN ResetChildActivity(childActivity := _Body) = ACTIVITY_RESETTING_STATE.WORK_IN_PROGRESS
-	THEN
+	IF NOT advanceBodyReset() THEN
 		OnRunning := ACTIVITY_RUNNING_STATE.WORK_IN_PROGRESS;
 		RETURN;
 	END_IF
-
-	_ResettingBody := FALSE;
 
 	_CurrentActivity := _Body;
 	startBody := TRUE;
@@ -362,13 +350,9 @@ VAR_OUTPUT
 	haltReason : WSTRING(255);
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF _ResettingBody THEN
-	IF _Body <> 0 AND_THEN ResetChildActivity(childActivity := _Body) = ACTIVITY_RESETTING_STATE.WORK_IN_PROGRESS THEN
-		OnStopping := ACTIVITY_STOPPING_STATE.WORK_IN_PROGRESS;
-		RETURN;
-	END_IF
-
-	_ResettingBody := FALSE;
+        <ST><![CDATA[IF _IsResettingBody AND_THEN NOT advanceBodyReset() THEN
+	OnStopping := ACTIVITY_STOPPING_STATE.WORK_IN_PROGRESS;
+	RETURN;
 END_IF
 
 IF _CurrentActivity = 0 THEN
@@ -376,39 +360,12 @@ IF _CurrentActivity = 0 THEN
 	RETURN;
 END_IF
 
-IF NOT _CurrentActivity.Busy THEN
-	IF startCancelling AND_THEN _CurrentActivity.State = WORKFLOW_ELEMENT_STATE.PASSIVE_SUSPENDED THEN
-		IF _CurrentActivity.RequestCancel(reason := _CancelReason) AND_THEN _CurrentActivity.Busy THEN
-			_CurrentActivity.Execute();
-		END_IF
-	END_IF
-
-	OnStopping := MapChildStoppingState(childState := _CurrentActivity.State);
-
-	IF OnStopping = ACTIVITY_STOPPING_STATE.WORK_HALTED THEN
-		haltReason := _CurrentActivity.HaltReason;
-	END_IF
-
-	RETURN;
-END_IF
-
-IF startCancelling THEN
-	IF _CurrentActivity.RequestCancel(reason := _CancelReason) AND_THEN _CurrentActivity.Busy THEN
-		_CurrentActivity.Execute();
-	END_IF
-ELSIF startSuspending THEN
-	IF _CurrentActivity.RequestSuspend() AND_THEN _CurrentActivity.Busy THEN
-		_CurrentActivity.Execute();
-	END_IF
-ELSE
-	_CurrentActivity.Execute();
-END_IF
-
-OnStopping := MapChildStoppingState(childState := _CurrentActivity.State);
-
-IF OnStopping = ACTIVITY_STOPPING_STATE.WORK_HALTED THEN
-	haltReason := _CurrentActivity.HaltReason;
-END_IF]]></ST>
+OnStopping := AdvanceChildStopping(
+	childActivity := _CurrentActivity,
+	startCancelling := startCancelling,
+	startSuspending := startSuspending,
+	haltReason => haltReason
+);]]></ST>
       </Implementation>
     </Method>
     <Property Name="SelfSize" Id="{2c9eb82d-325f-4688-b541-736efe376418}">
@@ -449,6 +406,20 @@ WorkflowSerialization.WriteNestedObject(
 IF _Body <> 0 THEN
 	WorkflowSerialization.WriteNestedObject(writer := writer, name := WorkflowSerialization.FIELD_BODY, source := _Body);
 END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="advanceBodyReset" Id="{8e4f5202-f250-4d6d-a735-f9f51c7492d8}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Keeps the reset target identifiable if resetting raises before it reaches READY. *)
+METHOD PRIVATE advanceBodyReset : BOOL]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_IsResettingBody := TRUE;
+
+IF ResetChildActivity(childActivity := _Body) = ACTIVITY_RESETTING_STATE.WORK_IN_PROGRESS THEN
+	RETURN;
+END_IF
+
+_IsResettingBody := FALSE;
+advanceBodyReset := TRUE;]]></ST>
       </Implementation>
     </Method>
   </POU>

@@ -1,5 +1,46 @@
 # Workflow: current status and implementation contracts
 
+<a id="workflow-remove-error-copy-wrappers-2026-12-25"></a>
+
+## 2026-12-25. Removal of `CopyFailError` and `CopyCaughtError`
+
+With owner approval, `IWorkflowLifecycle.CopyFailError` (`WorkflowLifecycleObject.CopyFailError`) and
+`ICatchActivity.CopyCaughtError` (`CatchActivity.CopyCaughtError`) were removed directly without `Deprecated` stubs.
+Both were thin wrappers around `ERROR.CopyFrom`. Callers now use `TOF_Core.READ_ONLY_ERROR.CopyTo` on `FailError` /
+`CaughtError` (or `TOF_Core.ERROR.CopyFrom`).
+
+Compatibility (breaking change): external callers must replace `CopyFailError(error := dst)` with
+`FailError.CopyTo(destination := dst)` (or `dst.CopyFrom(source := ...FailError)`) and `CopyCaughtError(error := dst)`
+with `CaughtError.CopyTo(destination := dst)` (or `dst.CopyFrom(source := ...CaughtError)`); custom implementations of
+`IWorkflowLifecycle` and `ICatchActivity` must remove these methods.
+
+<a id="workflow-variable-creation-allowed-2026-12-25"></a>
+
+## 2026-12-25. `VariableCreationAllowed` and `CreatePlcBoundVariable`
+
+The owner approved replacing the protected `IsVariableScopeBusy` property with the public `IVariableScope` property
+`VariableCreationAllowed : BOOL` (`{attribute 'monitoring' := 'call'}`), renaming `BindPlcVariable` to
+`CreatePlcBoundVariable`, and moving the busy guard out of `VariableStorage` into `WorkflowLifecycleObject`.
+
+Contract and behavior:
+
+- `VariableCreationAllowed` is `NOT Busy` on `WorkflowLifecycleObject` and `NOT Busy AND_THEN (_Workflow = 0 OR_ELSE
+  NOT _Workflow.Busy)` on `Activity` (`FINAL`). It mirrors the existing `*Allowed` lifecycle properties.
+- All three scope creation methods share the `Create*` prefix: `CreateLocalVariable`, `CreateLocalVariableFromBuffer`
+  and `CreatePlcBoundVariable`. `CreatePlcBoundVariable` keeps borrowed-reference semantics (no value copy, no restore
+  on reset, updated via `TryRebindPlcVariable`).
+- `WorkflowLifecycleObject` checks `VariableCreationAllowed` first in all three methods, intentionally prioritizing
+  the busy configuration error over empty-name, type, null-buffer, memory and terminal allocation checks.
+- The `busyOwnerKind` distinction (`"<ClassName> is busy"` vs `"workflow is busy"`) is removed in favor of a single
+  configuration error message via `WorkflowExceptions.ThrowWorkflowConfiguration`.
+- `VariableStorage` no longer accepts `busy` or `busyOwnerKind` and keeps only its storage invariants
+  (`RaiseIfAllocationFailed()`, empty/duplicate name, stack memory, type and size checks).
+- `TryRebindPlcVariable`, lookup and enumeration methods are not restricted by `VariableCreationAllowed`.
+
+Compatibility (breaking change): external callers must rename `BindPlcVariable` to `CreatePlcBoundVariable`; external
+`IVariableScope` implementations must implement `VariableCreationAllowed` and `CreatePlcBoundVariable`; callers
+relying on the old `busyOwnerKind` text or on empty-name/OOM precedence over busy rejection must update expectations.
+
 <a id="workflow-ads-strings-and-simplification-2026-12-08"></a>
 
 ## 2026-12-08. Strings (`STRING` and `WSTRING`) and internal simplification in ADS activities
@@ -862,19 +903,19 @@ This overview keeps the type list of the previous implementation. The current ty
 in the [decision of 2026-12-04](#workflow-type-simplification-2026-12-04).
 
 - **Lifecycle and exceptions**: `FailError : REFERENCE TO TOF_Core.ERROR` (`_FailError`) in `IActivity`/`Activity`; at the `Workflow` boundary (`Execute`, `RequestStart`, `RequestSuspend`, `RequestCancel`, `RequestReset`) work exceptions are caught, copied into `_FailError` and logged through `LogManager.TryLogException` without crashing the outer `AutomationController` (terminal OOM `RaiseIfAllocationFailed` is always propagated).
-- **States and transitions**: 11 `WORKFLOW_ELEMENT_STATE` states including `ACTIVE_RESETTING` and `ACTIVE_FAILING` (`ACTIVITY_RESETTING_STATE` and `ACTIVITY_FAILING_STATE`); a transition from the `PASSIVE_SUSPENDED` pause is possible via `Resume` or `Cancel`, from completed states — `Reset`. `Workflows.FormatAllowedTargetStateNames` builds diagnostics from the `IsTransitionAllowed` table.
+- **States and transitions**: 11 `WORKFLOW_ELEMENT_STATE` states including `ACTIVE_RESETTING` and `ACTIVE_FAILING` (`ACTIVITY_RESETTING_STATE` and `ACTIVITY_FAILING_STATE`); a transition from the `PASSIVE_SUSPENDED` pause is possible via `Resume` or `Cancel`, from completed states — `Reset`. `Workflows.GetAllowedTargetStateNames` builds diagnostics from the `IsTransitionAllowed` table.
 - **Activities and conditions**:
   - `SequenceActivity` (tracks `_CurrentActivityStartPending`, passes `HaltReason`), `WhileActivity` (1 step per cycle, single `Body`), `IfElseActivity`, `WaitAndPickActivity` (two matched collections `_BranchConditions`/`_BranchActivities` with rollback on a failed `AddBranch`), `ParallelActivity` (`WAIT_ANY` cancels active branches and waits for them to leave `Busy`; `OnFailing` drains the branches before `PASSIVE_FAILED`), `TryCatchActivity` + concrete `CatchActivity` (`CaptureError(VAR_IN_OUT CONSTANT error : TOF_Core.ERROR)` and `_Error : TOF_Core.ERROR`, `Catch` starts only after `TryActivity` fully stops in a passive non-busy state without a stop timeout), `DelayActivity` (counts only active time and keeps the remainder on pause), `WaitConditionActivity`, `WaitVariableValueActivity`, `AssignVariableActivity`, `InvokeTaskActivity`.
   - Conditions (`Condition`, `CompositeCondition`, `NotCondition`, `TrueCondition`, `VariableHasValueCondition`, `CompareVariableCondition`): conditions declare no variables, and `Evaluate` takes no activity. Named operands resolve through `EnclosingActivity.TryGetVariable` (activity, nearest parents, workflow) or through the associated workflow when detached; `CompareVariableCondition` uses `GENERIC_VALUE.CompareTo` for numeric/text pairs.
 - **Dynamic assembly, variables and dependencies**:
-  - `Workflows.CreateElement` registers dynamic elements in `Workflow` immediately after the allocation check and before returning the borrowed interface ([Guides/WorkflowConstruction.md](../../Guides/WorkflowConstruction.md)).
-  - `CreateLocalVariable` (scalars of simple types, retention of initial values and reset on a successful owner `Reset`) and `BindPlcVariable` (a borrowed PLC signal) on an `Activity` or `Workflow`; the shared local namespace rejects duplicates. Conditions have no local variable scope.
+  - `WorkflowElementFactory.CreateElement` registers dynamic elements in `Workflow` immediately after the allocation check and before returning the borrowed interface ([Guides/WorkflowConstruction.md](../../Guides/WorkflowConstruction.md)).
+  - `CreateLocalVariable` (scalars of simple types, retention of initial values and reset on a successful owner `Reset`) and `CreatePlcBoundVariable` (a borrowed PLC signal) on an `Activity` or `Workflow`; the shared local namespace rejects duplicates. Conditions have no local variable scope.
   - Dependencies of `InvokeTaskActivity` and `CompareVariableCondition` are explicitly split into embedded (Workflow takes ownership, checks `SelfAddress` uniqueness, stores the type and configuration) and external (the recipe keeps a stable key, ownership stays with the application). See binding assembly for [comparers](#compare-variable-configuration-api-2026-12-05) and [tasks](#invoke-task-binding-api-2026-12-05).
 
 ## Architectural assessment and open boundaries
 
 - The `Activity → Composite/Leaf → Workflow` composition suits nested multi-cycle recipes; `Condition.TryGetVariable` performs one lookup through `EnclosingActivity` or through the associated workflow when detached (WCET estimation on deep trees — on the target PLC).
-- Assembling a scenario from code without JSON (`DemoWorkflowController.addMoveFromToActivity`) requires consistent creation, registration, configuration and attachment; to simplify this, `Workflows.CreateElement` and an example in `Guides/WorkflowConstruction.md` are provided.
+- Assembling a scenario from code without JSON (`DemoWorkflowController.addMoveFromToActivity`) requires consistent creation, registration, configuration and attachment; to simplify this, `WorkflowElementFactory.CreateElement` and an example in `Guides/WorkflowConstruction.md` are provided.
 
 <a id="workflow-schema-field-constants-2026-12-15"></a>
 
@@ -937,3 +978,72 @@ keys unchanged:
   `ParseComparisonOperator` and `ParseLogicalOperator`. `FormatIecTypeName` continues writing canonical uppercase.
 - **Unchanged**: qualified element/dependency type names (`TOF_Workflow.*`), JSON member names, and external
   dependency resolver keys.
+
+## 2026-12-25. Moving recipe binding methods from `Workflows` onto target interfaces
+
+The owner decided to move `BindEmbeddedTask` / `BindExternalTask` and `BindEmbeddedComparer` /
+`BindExternalComparer` from `Workflows` directly onto `IInvokeTaskActivity` / `InvokeTaskActivity` and
+`ICompareVariableCondition` / `CompareVariableCondition`, replacing the low-level `BindTask(task, kind, key)` and
+`BindComparer(comparer, kind, key)` methods:
+
+- **`IInvokeTaskActivity` / `InvokeTaskActivity`**: exposes `BindEmbeddedTask(task)` and
+  `BindExternalTask(task, key)` backed by the private helper `bindTask` (with the existing validation and
+  `DEPENDENCY_BINDING_KIND` state updates unchanged).
+- **`ICompareVariableCondition` / `CompareVariableCondition`**: exposes `BindEmbeddedComparer(comparer)` and
+  `BindExternalComparer(comparer, key)` backed by the private helper `bindComparer`.
+- **`Workflows`**: removed the 4 wrapper methods, the 2 private `bindPersisted*` helpers, and the unused
+  `Service methods` folder.
+- **`WorkflowLoader`**: dispatches `EMBEDDED` vs `EXTERNAL_KEY` in `attachDependencyToTarget` to the new methods.
+- **Compatibility**: breaking for ST callers of `Workflows.Bind*Task` / `Workflows.Bind*Comparer` and custom
+  implementations of `IInvokeTaskActivity` / `ICompareVariableCondition`. JSON v1 format, ownership transfer,
+  borrowing rules, and `Configure` / `SetComparer` execution-only contracts are unchanged.
+
+## 2026-12-25. Promoting `WorkflowElementFactory` and removing `Workflows.CreateElement`
+
+The owner decided to remove the pass-through `Workflows.CreateElement` wrapper and expose
+`PROGRAM WorkflowElementFactory` directly from `Configuration/` (keeping the name without renaming for now):
+
+- **`WorkflowElementFactory`**: moved from `Configuration/Internal/` to `Configuration/`, dropped `INTERNAL`, and
+  converted declaration and public member comments to DocGen. It remains a `PROGRAM` coordinator that checks
+  built-in types, falls back to an optional `IWorkflowElementFactory`, validates the result, and registers it with
+  the owning `Workflow`; it does not implement `IWorkflowElementFactory`.
+- **`Workflows`**: removed `CreateElement` and updated `<description>` to point to `$WorkflowElementFactory`.
+- **Callers and docs**: updated `WorkflowLoader`, `DemoWorkflowController`, `WorkflowContractTestFixture`,
+  `WorkflowOnlineChangeLifecycleTest`, DocGen comments, and `Guides/WorkflowConstruction.md`.
+- **Compatibility**: breaking for ST callers of `Workflows.CreateElement` (use `WorkflowElementFactory.CreateElement`).
+  Runtime behavior, ownership rules, and JSON v1 format are unchanged.
+
+<a id="workflow-state-helpers-and-target-names-2026-12-25"></a>
+
+## 2026-12-25. `Workflows.IsStoppingState`, `IsTransitionAllowed` and `GetAllowedTargetStateNames`
+
+The owner moved the state-classification and transition-table helpers directly into `PROGRAM Workflows` (removing
+them from `WorkflowElementHelper`) and renamed `FormatAllowedTargetStateNames` to `GetAllowedTargetStateNames`:
+
+- **`Workflows.IsStoppingState(state)`**: promoted from `WorkflowElementHelper.IsStoppingState` with the same
+  body (`ACTIVE_CANCELLING`, `ACTIVE_SUSPENDING`, `ACTIVE_FAILING`) and no side effects.
+- **`Workflows.IsTransitionAllowed(currentState, newState)`**: moved into `Workflows` directly (replacing the
+  delegating wrapper to `WorkflowElementHelper`).
+- **`Workflows.GetAllowedTargetStateNames(currentState)`**: replaces `FormatAllowedTargetStateNames` and iterates
+  `WORKFLOW_ELEMENT_STATE.PASSIVE_READY TO WORKFLOW_ELEMENT_STATE.ACTIVE_FAILING` in enum declaration order instead
+  of the former `DISPLAY_ORDER` constant array.
+- **Compatibility**: breaking for ST callers of `Workflows.FormatAllowedTargetStateNames` (use
+  `Workflows.GetAllowedTargetStateNames`) and any caller expecting the previous `DISPLAY_ORDER` string order.
+
+<a id="workflow-explicit-non-zero-owner-2026-12-25"></a>
+
+## 2026-12-25. Explicit non-zero workflow association (removing `workflow := 0` inheritance)
+
+The owner removed parent-inherited workflow resolution from `IWorkflowElement` / `Activity` / `Condition` and
+required an explicit shared non-zero workflow on both parent and child:
+
+- **`Activity.Workflow` and `Condition.Workflow`**: now return `_Workflow` directly in `O(1)` instead of walking
+  `_ParentActivity` / `_ParentCondition`.
+- **`WorkflowElementHelper.ValidateElementAttachment`**: rejects attachment whenever `parentWorkflow = 0`,
+  `childWorkflow = 0`, or `childWorkflow.SelfAddress <> parentWorkflow.SelfAddress` (replacing the previous rule
+  that allowed an unassociated child subtree to inherit a parent's workflow).
+- **`Activity` and `Condition` internal lookups**: read `_Workflow` directly (removing local `ownerWorkflow` lookups);
+  `RebindWorkflow` continues leaving a zero association unchanged.
+- **Compatibility**: breaking for callers that passed `workflow := 0` to child activities or conditions attached to
+  a workflow graph; pass the owning `workflow` explicitly. `Guides/WorkflowConstruction.md` and the `IWorkflowElement`,
+  `IActivity` and `ICondition` DocGen contracts are updated.

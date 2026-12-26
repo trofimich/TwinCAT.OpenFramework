@@ -3,7 +3,7 @@
 ## Documentation and Contracts
 
 - Follow [Choosing APIs](../Guides/ChoosingAPIs.md) for application code and examples, updating it when supported tasks
-  or recommended APIs change; keep signatures and detailed contracts beside declarations.
+  or recommended APIs change; keep signatures beside contracts at declarations.
 - Use DocGen (`(*! ... *)` or `//!` with XML tags `<summary>`, `<description>`, `<param>`; no Markdown/rST or empty
   sections) only beside new or modified public library APIs, protected members available to descendants, and enclosing
   types whose contract changes. Use standard ST comments for private/internal declarations, implementation variables and
@@ -30,9 +30,9 @@
 
 ## Architecture & Design
 
-- Use the simplest testable design satisfying the agreed contract. Give each component one responsibility, encapsulate
-  state, pass dependencies explicitly without forcing callers to traverse nested objects, and add abstractions, helpers,
-  flags, or fallbacks only for a concrete need (stating their cost and compatibility impact).
+- Keep designs testable: give each component one responsibility, encapsulate state, pass dependencies explicitly without
+  forcing callers to traverse nested objects, and state the cost and compatibility impact of any needed abstraction,
+  flag, or fallback.
 - Handle missing dependencies by agreed role: missing mandatory operand -> configuration error; missing optional action
   -> no-op; missing optional local handler -> delegate failure to the outer handler (neither success nor indefinite
   waiting); an empty composition is not equivalent to a null element inside it. Keep `Configure` and setters consistent
@@ -44,10 +44,13 @@
   `IActivity`).
 - Expose externally needed values (including for ADS clients) through the public API: use properties when an FB
   implements any interface (even if used only with `__QUERYINTERFACE`), and `VAR_OUTPUT` only on FBs without interfaces.
-- Use a property only for a parameterless, cheap, side-effect-free read (attribute, state, metadata), and a method if an
-  operation takes parameters, computes or allocates non-trivially, mutates state, or may fail. Mark state getters
-  (including on `INTERFACE` properties) with `{attribute 'monitoring' := 'call'}` and FB backing fields with
-  `{attribute 'hide'}`.
+- Use a property only for a parameterless, cheap, side-effect-free, non-throwing read (attribute, state, metadata, or
+  simple predicate) — always marked `{attribute 'monitoring' := 'call'}`, including on `INTERFACE` declarations — and
+  a method if an operation takes parameters, computes/allocates non-trivially, mutates state, or may fail (including
+  dereferencing an optional target). Add `{attribute 'hide'}` only to FB backing fields whose full value is exposed by a
+  property (directly for scalars/enums/interfaces/strings, or via `POINTER TO` / `REFERENCE TO` for composites) — never
+  to partially exposed composites (sub-fields, counts, delegation) or to `Tc3_EventLogger.FB_TcSourceInfo`, where it
+  breaks default symbol path generation ([Core.md](../Docs/Decisions/Core.md)).
 - Treat objects as single-task unless cross-task guarantees are documented beside the API (call-local storage alone does
   not establish concurrency safety); for shared cross-task state, document synchronized vs externally synchronized
   operations.
