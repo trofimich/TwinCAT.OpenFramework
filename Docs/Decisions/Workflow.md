@@ -1,5 +1,41 @@
 # Workflow: current status and implementation contracts
 
+<a id="workflow-ltime-migration-2026-12-27"></a>
+
+## 2026-12-27. Migrating `ExecutionTimeout` and `DelayActivity.Interval` to `LTIME`
+
+With owner approval, `IActivity.ExecutionTimeout`, `Activity` (`_ExecutionTimeout`, `_RemainingExecutionTime`,
+`_ExecutionTimer : Tc2_Standard.LTON`), `IDelayActivity.Interval`, `DelayActivity` (`_Interval`,
+`_ElapsedBeforeSegment`, `_Timer : Tc2_Standard.LTON`, `TYPE_LTIME`), and `WorkflowSerialization`
+(`ReadNodeHeader` / `WriteNodeHeader`: `TYPE_LTIME`, `LongTimes.MIN_VALUE`) were migrated from `TIME` to `LTIME`
+for consistency with `TOF_Timers` and `TOF_Automation`. `WorkflowSerialization.FORMAT_VERSION` remains `1`
+(breaking JSON v1 recipes that store `TIME` literals in `executionTimeout` or `interval`; target verification on
+Build 4026 `Tc3_JsonXml.SetSymbolFromJson` is queued in `Audit/VALIDATION.md`). `adsTimeout : TIME` in
+`Activities/ADS/*` intentionally remains `TIME` because Beckhoff `ADSREADEX`, `ADSWRITEEX`, `ADSRDWRTEX`, and
+`PLC_ReadSymInfoByName` require `TMOUT : TIME`.
+
+<a id="workflow-check-start-permission-2026-12-26"></a>
+
+## 2026-12-26. Replacing `ITaskRunAdmission` with `ITask.CheckStartPermission`
+
+With owner approval, the optional `TOF_Tasks.ITaskRunAdmission` interface (`CanStartRun`) was removed and replaced by
+`ITask.CheckStartPermission(VAR_OUTPUT refuseReason : TOF_Core.ERROR_MESSAGE) : BOOL` with a non-`FINAL` default
+implementation on `TOF_Tasks.Task` returning `TRUE`. No `CanStart`, `CanCancel`, or `CanReset` properties were added.
+
+- `Task.Start()` checks `CheckStartPermission` in `READY` before `OnBeforeStart()`.
+- `Task.Reset()` keeps `READY` as a no-op (`TRUE`) and checks `CheckStartPermission` in `STOPPED` before `OnReset()`
+  and clearing run state, preserving `StopReason`, `HasError`, and `Error` on denial.
+- Both `Start()` and `Reset()` call `CheckStartPermission` through a private safe-call helper so exceptions or empty
+  denial reasons produce fixed refusal text (`"Task start permission denied"`).
+- `InvokeTaskActivity.acquireBorrowedTaskControl()` calls `_Task.CheckStartPermission(refuseReason => refuseReason)`
+  directly without `__QUERYINTERFACE`.
+- For `EMBEDDED` tasks, `InvokeTaskActivity.OnResetting` stays in `ACTIVE_RESETTING` when `Reset()` is refused until
+  the owner permits recovery.
+
+Compatibility (breaking change): remove `ITaskRunAdmission` references and implement `CheckStartPermission` on direct
+`ITask` implementations; `Task` descendants override `CheckStartPermission` instead of implementing the removed
+interface. See [Tasks decision](Tasks.md#task-check-start-permission-2026-12-26).
+
 <a id="workflow-create-local-variable-from-buffer-signature-2026-12-26"></a>
 
 ## 2026-12-26. `CreateLocalVariableFromBuffer` typed parameters

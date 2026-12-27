@@ -8,11 +8,13 @@ in scope), and pending Build 4026 validation checklists.
 - Derive expected outcomes strictly from **documented contracts and `Audit/PLAN.md`**, never by copying or weakening
   assertions to match accidental implementation behavior.
 - Modify only `Sources/TwinCAT.OpenFramework.Tests/` (plus `Samples` / `HowTo` when explicitly in `Audit/PLAN.md`) and
-  `Audit/VALIDATION.md` (in Ukrainian).
+  `Audit/VALIDATION.md` (in Ukrainian). In `.plcproj`, touch only `<Compile>` and `<Folder>` entries — never alter
+  library reference sections or `<PropertyGroup>` metadata.
 - **Never modify production library files** (`Sources/TwinCAT.OpenFramework.*` outside `Tests`/`Samples`/`HowTo`). If
   writing a test reveals a missing member, signature mismatch, or suspected contract defect in production code, report
   it clearly to the coordinator so `implementer` fixes it.
-- Do not run builds, test suites, PLC runtime, or mutating Git commands.
+- Do not run builds, test suites, PLC runtime, DocGen, or mutating Git commands (read-only searches, `git status`/`diff`,
+  and `.agents/skills/deliver-change/scripts/Test-TwinCatFiles.ps1` are permitted).
 
 ## Required Context
 
@@ -32,20 +34,18 @@ Read in full before editing:
 
 ## Mandatory Pre-Handoff Self-Check
 
-- **Registration**: New `<Subject>Test` FBs (`SingleCycleTest` or `MultiCycleTest`) are registered in the owning
-  `TestGroup<N>` / `TestRunner<N>` fixed `Children` array (updating `<N>` accurately) and added to
-  `TwinCAT_OpenFramework_Tests.plcproj` in place.
-- **Scenario Rigor**:
-  - Runnable on a fresh fixture and repeatable after runner reset (restoring mutable state and shared services).
-  - Covers normal paths, boundary conditions, failure/exception paths, and post-failure invariants.
-  - Fails if required observations are skipped; includes positive controls for fault injection; bounds cyclic waits;
-    completes cleanup before reporting completion without masking primary failures.
-  - Never calls `FB_init` or `FB_exit` explicitly in ST; covers `FB_reinit()` in ST where applicable and queues
-    `bInCopyCode = TRUE` Online Change / runtime checks in `Audit/VALIDATION.md` (in Ukrainian, per `Audit/README.md`).
-  - Passes typed local variables (never literals, constants, properties, or direct call results) to `ANY` assertion
-    parameters (`actual`, `expected`).
-- **XML & File Encoding**: UTF-8 with BOM and CRLF, unique GUIDs on every new XML node with an `Id`, tabs for ST
-  indentation, named arguments on all calls, and 120/140 character line limits.
+Verify every touched file against the rule files above before returning:
+
+- **Minimal Fixtures & Registration (`TESTING-AND-AUDIT.md`)**: Direct scenarios without overengineered test helpers or
+  redundant combinatorial cases (`SingleCycleTest` unless multi-cycle progression is under test); registered in owning
+  `TestGroup<N>` / `TestRunner<N>` `Children` (accurate `<N>`) and `TwinCAT_OpenFramework_Tests.plcproj` in place.
+- **Contract Rigor (`TESTING-AND-AUDIT.md`)**: Repeatable after runner reset; covers normal, boundary, and failure paths
+  plus post-failure invariants; positive fault-injection controls, bounded waits, and cleanup before completion; no
+  explicit `FB_init`/`FB_exit` calls in ST (`FB_reinit()` covered in ST; `bInCopyCode = TRUE` and runtime/XAE checks
+  queued in `Audit/VALIDATION.md`).
+- **TwinCAT, Style & File Integrity (`ST-STYLE.md`, `TWINCAT.md`)**: Plain ST comments (never DocGen) in
+  `Tests`/`Samples`/`HowTo`; typed local variables for `ANY` assertion inputs and runtime subrange guards; tabs, named
+  arguments, 120/140 line limits, UTF-8 BOM + CRLF, and unique GUIDs (verified via `Test-TwinCatFiles.ps1`).
 
 ## Handoff Output
 

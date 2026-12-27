@@ -7,6 +7,9 @@
   arrays exposed by `Children` on `TestRunner<N>` and `TestGroup<N>`. Test the testing framework itself via
   `TestRunnerContractTest` (advanced directly by `TestAutomationController`). Place usage examples in `Samples` and
   `HowTo` per [TestsAndExamples.md](../Docs/TestsAndExamples.md).
+- Keep tests and fixtures minimal and direct: prefer `SingleCycleTest` over `MultiCycleTest` unless multi-cycle
+  progression is part of the contract, and avoid custom test mini-frameworks, deep helper hierarchies, or redundant
+  combinatorial cases exercising the same execution path.
 - Before adding or reviewing a scenario, identify its documented contract, required initial state, target regression,
   and nearby boundary/coverage gaps. Keep scenarios runnable on a fresh fixture and repeatable after runner reset by
   restoring mutable state and shared services between runs (steps within one scenario may depend on earlier steps);
@@ -19,9 +22,8 @@
   failed condition in diagnostics.
 - Complete cleanup before reporting test completion (or use an independent cleanup driver), report cleanup failures
   without masking the primary failure, and verify contracted physical native release independently.
-- Per [AGENTS.md](../AGENTS.md#execution-and-verification), plan regression tests as a dedicated `tester` phase (stating
-  any test-framework coverage limitations in the plan), comment non-trivial fixture or coverage choices beside the test,
-  and queue unexecuted build/test or manual checks in `Audit/VALIDATION.md`.
+- State test-framework coverage limitations in the plan, comment non-trivial fixture or coverage choices beside the
+  test, and queue unexecuted build/test or manual checks in `Audit/VALIDATION.md`.
 - Never call `FB_init` or `FB_exit` explicitly in ST tests (`FB_init` re-runs compiler zero-initialization, and explicit
   `FB_exit` is unsupported); cover `FB_reinit()` and `Rebind`/`OnReinit*` paths in unit tests, and queue
   `bInCopyCode = TRUE` copy-relocation checks in `Audit/VALIDATION.md`.

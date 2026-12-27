@@ -8,7 +8,7 @@ License: https://opensource.org/license/mit
 *)
 
 (*
-Checks in-place replacements, counts, limits and partial capacity failure.
+Checks in-place replacements, counts, limits, capacity failure, buffer overlap, and UINT count boundaries.
 
 Uses one task and stays at a stable address while assertions are bound to this instance.
 *)
@@ -19,10 +19,15 @@ FUNCTION_BLOCK WideStringReplacementTest EXTENDS TOF_Testing.SingleCycleTest
 VAR_STAT
 	{attribute 'hide'}
 	_ClassName : STRING := __POUNAME();
+END_VAR
+VAR
+	// Persistent FB storage avoids PLC task stack overflow for 65,536-character boundary tests.
+	_LargeBuffer : WSTRING(65536);
 END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
     </Implementation>
+    <Folder Name="Service methods" Id="{b4f16ee3-13e7-4f6f-a8f8-56f4ecb99998}" />
     <Folder Name="Overriden methods" Id="{367b1a42-5f76-4553-9492-2c8a271103e1}" />
     <Method Name="ExecuteTest" Id="{b3865f5b-eb25-4a01-827d-51a434fba70b}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(*
@@ -153,7 +158,10 @@ result := TOF_Core.WideStrings.TryReplaceInSource(
 Assert.ThatBool(
 	actual := result AND_THEN text = "ad_ad" AND_THEN replacementCount = 2,
 	message := "An empty replacement must delete both matching substrings"
-).IsTrue();]]></ST>
+).IsTrue();
+
+testBufferOverlap();
+testCountOverflow();]]></ST>
       </Implementation>
     </Method>
     <Property Name="ClassName" Id="{08938329-82ea-4100-a263-238b19e3a286}">
@@ -189,5 +197,364 @@ PROPERTY SelfSize : ULINT]]></Declaration>
         </Implementation>
       </Get>
     </Property>
+    <Method Name="testBufferOverlap" Id="{44e942aa-7b45-4308-b17c-7b0bfad70b51}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Checks full and partial buffer overlap rejection for TryReplaceInSource and ReplaceInSource. *)
+METHOD PRIVATE testBufferOverlap
+VAR
+	text : WSTRING;
+	shiftedSubstring : POINTER TO WSTRING;
+	shiftedSource : POINTER TO WSTRING(16);
+	replacementCount : UINT;
+	result : BOOL;
+	exceptionCode : __SYSTEM.ExceptionCode;
+	caught : TOF_Core.IException;
+	notSupported : TOF_Core.INotSupportedException;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[// Full overlap: sourceString aliases oldSubstring.
+text := "abcd_abcd";
+replacementCount := 99;
+result := TOF_Core.WideStrings.TryReplaceInSource(
+	sourceString := text,
+	oldSubstring := text,
+	newSubstring := "x",
+	replacementCount => replacementCount
+);
+Assert.ThatBool(
+	actual := NOT result AND_THEN text = "abcd_abcd" AND_THEN replacementCount = 0,
+	message := "TryReplaceInSource must reject full overlap with oldSubstring without modifying source"
+).IsTrue();
+
+text := "abcd_abcd";
+caught := 0;
+notSupported := 0;
+
+// TwinCAT does not copy VAR_OUTPUT arguments back to the caller when a method exits via exception unwind.
+__TRY
+	TOF_Core.WideStrings.ReplaceInSource(
+		sourceString := text,
+		oldSubstring := text,
+		newSubstring := "x",
+		replacementCount => replacementCount
+	);
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := caught <> 0
+		AND_THEN __QUERYINTERFACE(caught, notSupported)
+		AND_THEN text = "abcd_abcd",
+	message := "ReplaceInSource must throw NotSupportedException on full overlap with oldSubstring"
+).IsTrue();
+
+// Full overlap: sourceString aliases newSubstring.
+text := "abcd_abcd";
+replacementCount := 99;
+result := TOF_Core.WideStrings.TryReplaceInSource(
+	sourceString := text,
+	oldSubstring := "bc",
+	newSubstring := text,
+	replacementCount => replacementCount
+);
+Assert.ThatBool(
+	actual := NOT result AND_THEN text = "abcd_abcd" AND_THEN replacementCount = 0,
+	message := "TryReplaceInSource must reject full overlap with newSubstring without modifying source"
+).IsTrue();
+
+text := "abcd_abcd";
+caught := 0;
+notSupported := 0;
+
+__TRY
+	TOF_Core.WideStrings.ReplaceInSource(
+		sourceString := text,
+		oldSubstring := "bc",
+		newSubstring := text,
+		replacementCount => replacementCount
+	);
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := caught <> 0
+		AND_THEN __QUERYINTERFACE(caught, notSupported)
+		AND_THEN text = "abcd_abcd",
+	message := "ReplaceInSource must throw NotSupportedException on full overlap with newSubstring"
+).IsTrue();
+
+// Partial overlap (substring starts inside sourceString).
+// SA0175: Construct a safe in-bounds overlapping pointer inside text to verify aliasing rejection.
+{analysis -175}
+shiftedSubstring := ADR(text) + TOF_Core.WideStrings.CHAR_SIZE;
+shiftedSource := ADR(text) + 2 * TOF_Core.WideStrings.CHAR_SIZE;
+{analysis +175}
+
+text := "abcd_abcd";
+replacementCount := 99;
+result := TOF_Core.WideStrings.TryReplaceInSource(
+	sourceString := text,
+	oldSubstring := shiftedSubstring^,
+	newSubstring := "x",
+	replacementCount => replacementCount
+);
+Assert.ThatBool(
+	actual := NOT result AND_THEN text = "abcd_abcd" AND_THEN replacementCount = 0,
+	message := "TryReplaceInSource must reject partial overlap when oldSubstring starts inside source"
+).IsTrue();
+
+text := "abcd_abcd";
+caught := 0;
+notSupported := 0;
+
+__TRY
+	TOF_Core.WideStrings.ReplaceInSource(
+		sourceString := text,
+		oldSubstring := shiftedSubstring^,
+		newSubstring := "x",
+		replacementCount => replacementCount
+	);
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := caught <> 0
+		AND_THEN __QUERYINTERFACE(caught, notSupported)
+		AND_THEN text = "abcd_abcd",
+	message := "ReplaceInSource must throw NotSupportedException on partial overlap with oldSubstring"
+).IsTrue();
+
+text := "abcd_abcd";
+replacementCount := 99;
+result := TOF_Core.WideStrings.TryReplaceInSource(
+	sourceString := text,
+	oldSubstring := "bc",
+	newSubstring := shiftedSubstring^,
+	replacementCount => replacementCount
+);
+Assert.ThatBool(
+	actual := NOT result AND_THEN text = "abcd_abcd" AND_THEN replacementCount = 0,
+	message := "TryReplaceInSource must reject partial overlap when newSubstring starts inside source"
+).IsTrue();
+
+text := "abcd_abcd";
+caught := 0;
+notSupported := 0;
+
+__TRY
+	TOF_Core.WideStrings.ReplaceInSource(
+		sourceString := text,
+		oldSubstring := "bc",
+		newSubstring := shiftedSubstring^,
+		replacementCount => replacementCount
+	);
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := caught <> 0
+		AND_THEN __QUERYINTERFACE(caught, notSupported)
+		AND_THEN text = "abcd_abcd",
+	message := "ReplaceInSource must throw NotSupportedException on partial overlap with newSubstring"
+).IsTrue();
+
+// Partial overlap (substring starts before sourceString and extends into it).
+text := "xxabcd_abcd";
+replacementCount := 99;
+result := TOF_Core.WideStrings.TryReplaceInSource(
+	sourceString := shiftedSource^,
+	oldSubstring := text,
+	newSubstring := "y",
+	replacementCount => replacementCount
+);
+Assert.ThatBool(
+	actual := NOT result AND_THEN text = "xxabcd_abcd" AND_THEN replacementCount = 0,
+	message := "TryReplaceInSource must reject partial overlap when oldSubstring starts before source"
+).IsTrue();
+
+text := "xxabcd_abcd";
+caught := 0;
+notSupported := 0;
+
+__TRY
+	TOF_Core.WideStrings.ReplaceInSource(
+		sourceString := shiftedSource^,
+		oldSubstring := "bc",
+		newSubstring := text,
+		replacementCount => replacementCount
+	);
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := caught <> 0
+		AND_THEN __QUERYINTERFACE(caught, notSupported)
+		AND_THEN text = "xxabcd_abcd",
+	message := "ReplaceInSource must throw NotSupportedException when newSubstring starts before source"
+).IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="testCountOverflow" Id="{04598823-30ba-43f0-b81d-f1e21f387dc4}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Checks UINT replacement count boundary (65535) and overflow (65536) for TryReplaceInSource and ReplaceInSource. *)
+METHOD PRIVATE testCountOverflow
+VAR CONSTANT
+	CHAR_A : WORD := 16#61;
+	CHAR_B : WORD := 16#62;
+	MAX_COUNT : UDINT := 65535;
+	OVERFLOW_COUNT : UDINT := 65536;
+END_VAR
+VAR
+	i : UDINT;
+	allReplaced : BOOL;
+	replacementCount : UINT;
+	result : BOOL;
+	exceptionCode : __SYSTEM.ExceptionCode;
+	caught : TOF_Core.IException;
+	notSupported : TOF_Core.INotSupportedException;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[// Boundary success: exactly 65,535 equal-length replacements with maxReplacements = 0.
+FOR i := 0 TO MAX_COUNT - 1 DO
+	_LargeBuffer[i] := CHAR_A;
+END_FOR
+
+_LargeBuffer[MAX_COUNT] := TO_WORD(TOF_Core.UnsignedInt16.MIN_VALUE);
+
+replacementCount := 0;
+result := TOF_Core.WideStrings.TryReplaceInSource(
+	sourceString := _LargeBuffer,
+	oldSubstring := "a",
+	newSubstring := "b",
+	maxReplacements := 0,
+	replacementCount => replacementCount
+);
+
+allReplaced := TRUE;
+
+FOR i := 0 TO MAX_COUNT - 1 DO
+	IF _LargeBuffer[i] <> CHAR_B THEN
+		allReplaced := FALSE;
+		EXIT;
+	END_IF
+END_FOR
+
+Assert.ThatBool(
+	actual := result
+		AND_THEN replacementCount = TOF_Core.UnsignedInt16.MAX_VALUE
+		AND_THEN allReplaced
+		AND_THEN _LargeBuffer[MAX_COUNT] = TO_WORD(TOF_Core.UnsignedInt16.MIN_VALUE),
+	message := "TryReplaceInSource must succeed for exactly 65,535 replacements"
+).IsTrue();
+
+// Overflow via TryReplaceInSource: 65,536 matches must stop before the 65,536th replacement.
+FOR i := 0 TO OVERFLOW_COUNT - 1 DO
+	_LargeBuffer[i] := CHAR_A;
+END_FOR
+
+_LargeBuffer[OVERFLOW_COUNT] := TO_WORD(TOF_Core.UnsignedInt16.MIN_VALUE);
+
+replacementCount := 0;
+result := TOF_Core.WideStrings.TryReplaceInSource(
+	sourceString := _LargeBuffer,
+	oldSubstring := "a",
+	newSubstring := "b",
+	maxReplacements := 0,
+	replacementCount => replacementCount
+);
+
+allReplaced := TRUE;
+
+FOR i := 0 TO MAX_COUNT - 1 DO
+	IF _LargeBuffer[i] <> CHAR_B THEN
+		allReplaced := FALSE;
+		EXIT;
+	END_IF
+END_FOR
+
+Assert.ThatBool(
+	actual := NOT result
+		AND_THEN replacementCount = TOF_Core.UnsignedInt16.MAX_VALUE
+		AND_THEN allReplaced
+		AND_THEN _LargeBuffer[MAX_COUNT] = CHAR_A
+		AND_THEN _LargeBuffer[OVERFLOW_COUNT] = TO_WORD(TOF_Core.UnsignedInt16.MIN_VALUE),
+	message := "TryReplaceInSource must stop before the 65,536th replacement and leave source null-terminated"
+).IsTrue();
+
+// Overflow via ReplaceInSource: 65,536 matches must raise NotSupportedException with 65,535 completed.
+FOR i := 0 TO OVERFLOW_COUNT - 1 DO
+	_LargeBuffer[i] := CHAR_A;
+END_FOR
+
+_LargeBuffer[OVERFLOW_COUNT] := TO_WORD(TOF_Core.UnsignedInt16.MIN_VALUE);
+
+caught := 0;
+notSupported := 0;
+
+// TwinCAT does not copy VAR_OUTPUT arguments back to the caller when a method exits via exception unwind.
+__TRY
+	TOF_Core.WideStrings.ReplaceInSource(
+		sourceString := _LargeBuffer,
+		oldSubstring := "a",
+		newSubstring := "b",
+		maxReplacements := 0,
+		replacementCount => replacementCount
+	);
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+__ENDTRY
+
+allReplaced := TRUE;
+
+FOR i := 0 TO MAX_COUNT - 1 DO
+	IF _LargeBuffer[i] <> CHAR_B THEN
+		allReplaced := FALSE;
+		EXIT;
+	END_IF
+END_FOR
+
+Assert.ThatBool(
+	actual := caught <> 0
+		AND_THEN __QUERYINTERFACE(caught, notSupported)
+		AND_THEN allReplaced
+		AND_THEN _LargeBuffer[MAX_COUNT] = CHAR_A
+		AND_THEN _LargeBuffer[OVERFLOW_COUNT] = TO_WORD(TOF_Core.UnsignedInt16.MIN_VALUE),
+	message := "ReplaceInSource must throw NotSupportedException before the 65,536th replacement"
+).IsTrue();]]></ST>
+      </Implementation>
+    </Method>
   </POU>
 </TcPlcObject>

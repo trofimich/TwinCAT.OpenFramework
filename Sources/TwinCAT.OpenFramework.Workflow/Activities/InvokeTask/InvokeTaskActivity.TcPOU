@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="InvokeTaskActivity" Id="{3b07755b-3665-4737-9ad2-6fdac9fdd07d}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -16,8 +16,9 @@ to transfer a fresh task to the workflow or $BindExternalTask to borrow a task b
 For a borrowed task, the activity acquires exclusive control within its owning PLC task before starting.
 Other activities may bind the same instance and run it sequentially. The provider keeps it alive and
 excludes lifecycle calls from outside this registry during the run. A borrowed task already running
-without this activity's control is rejected. A provider can expose <c>ITaskRunAdmission</c> to block
-reuse until resource recovery is confirmed. This applies to direct and resolved external bindings.
+without this activity's control is rejected. A task provider overrides <c>ITask.CheckStartPermission</c> to
+block start and reset from <c>STOPPED</c> until resource recovery is confirmed. This applies to direct and
+resolved external bindings.
 <h2>Drive and stop the task</h2>
 The first <c>Execute</c> after an accepted start acquires control, starts the task and advances it.
 Subsequent calls advance the task until it stops. A task failure (<c>HasError</c> or <c>StopReason.Failure</c>)
@@ -29,9 +30,11 @@ Cancellation requests task <c>Cancel</c> once. Suspension keeps advancing the ta
 cancellation. If the task returns to <c>READY</c> before the activity can read its final result, the activity
 fails with a diagnostic and releases borrowed control before failure handling.
 </note>
-Resetting a borrowed activity clears its local state. The next runner checks admission, acquires
-control and resets the stopped task before starting. Resetting an embedded task still drives it to
-<c>READY</c>. Drain outstanding work before disposing of or moving the graph to another PLC task.
+Resetting a borrowed activity clears its local state. The next runner checks <c>CheckStartPermission</c>,
+acquires control and resets the stopped task before starting. Resetting an embedded task drives it to
+<c>READY</c>; if <c>Reset</c> is refused (for example, by <c>CheckStartPermission</c>), the activity remains
+in <c>ACTIVE_RESETTING</c> until the owner permits recovery. Drain outstanding work before disposing of or
+moving the graph to another PLC task.
 </description>
 *)
 
@@ -70,14 +73,13 @@ END_VAR]]></Declaration>
     <Folder Name="Overriden methods" Id="{719a842b-e51c-4394-bb92-491cba05f421}" />
     <Folder Name="Service members" Id="{dff92e57-b6d6-4258-b6ac-322836be6ef4}" />
     <Method Name="acquireBorrowedTaskControl" Id="{40f0ecf0-07b0-4b12-901b-5236282760c2}" FolderPath="Service members\">
-      <Declaration><![CDATA[(* Claims an unused slot for the canonical ITask after admission and state checks. *)
+      <Declaration><![CDATA[(* Claims an unused slot for the canonical ITask after start permission and state checks. *)
 METHOD PRIVATE acquireBorrowedTaskControl
 VAR
 	taskIndex : DINT;
 	i : DINT;
 	freeSlot : DINT;
 	registeredTask : TOF_Tasks.ITask;
-	admission : TOF_Tasks.ITaskRunAdmission;
 	refuseReason : TOF_Core.ERROR_MESSAGE;
 	message : WSTRING(255);
 END_VAR]]></Declaration>
@@ -116,8 +118,13 @@ IF freeSlot = 0 THEN
 	RETURN;
 END_IF
 
-IF __QUERYINTERFACE(_Task, admission) AND_THEN NOT admission.CanStartRun(refuseReason => refuseReason) THEN
-	message := TOF_Core.WideStrings.Concat255("Task run admission refused: ", refuseReason);
+IF NOT _Task.CheckStartPermission(refuseReason => refuseReason) THEN
+	IF refuseReason <> TOF_Core.WideStrings.EMPTY THEN
+		message := TOF_Core.WideStrings.Concat255("Task start permission denied: ", refuseReason);
+	ELSE
+		message := "Task start permission denied";
+	END_IF
+
 	throwTaskConfigurationError(sourcePOUName := __POUNAME(), message := message);
 	RETURN;
 END_IF
@@ -395,7 +402,6 @@ VAR_INPUT
 	startFailing : BOOL;
 END_VAR
 VAR
-	taskRefuseReason : TOF_Core.ERROR_MESSAGE;
 	failedWhileStopping : BOOL;
 	exceptionCode : __SYSTEM.ExceptionCode;
 END_VAR]]></Declaration>
@@ -413,7 +419,7 @@ __TRY
 			RETURN;
 		END_IF
 
-		_Task.Cancel(refuseReason => taskRefuseReason);
+		_Task.Cancel();
 	END_IF
 
 	IF _Task.State.Running THEN
@@ -458,14 +464,18 @@ OnFailing := ACTIVITY_FAILING_STATE.WORK_FAILED;]]></ST>
     <Method Name="OnResetting" Id="{fc8824f6-0635-4038-8338-6908a83b9dda}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(*!
 <summary>Resets local state, and restores an exclusively embedded task to READY.</summary>
+<description>
+For a borrowed task, releases any unused control slot immediately; if the task is still running under a
+retained slot, stays in <c>ACTIVE_RESETTING</c> until it stops. For an <c>EMBEDDED</c> task, cancels and
+drives it until <c>STOPPED</c> and calls <c>Reset</c>; if <c>Reset</c> returns <c>FALSE</c> (for example,
+because <c>CheckStartPermission</c> denies recovery), the activity remains in <c>ACTIVE_RESETTING</c> until
+the owner permits recovery and <c>Reset</c> succeeds.
+</description>
 <param name="startResetting">TRUE on the first Execute after RequestReset.</param>
 *)
 METHOD PROTECTED FINAL OnResetting : ACTIVITY_RESETTING_STATE
 VAR_INPUT
 	startResetting : BOOL;
-END_VAR
-VAR
-	refuseReason : TOF_Core.ERROR_MESSAGE;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF _Task = 0 THEN
@@ -486,12 +496,12 @@ IF isBorrowedTask THEN
 END_IF
 
 IF _Task.State.Running THEN
-	_Task.Cancel(refuseReason => refuseReason);
+	_Task.Cancel();
 	_Task.Execute();
 END_IF
 
 IF _Task.State.Stopped THEN
-	IF _Task.Reset(refuseReason => refuseReason) THEN
+	IF _Task.Reset() THEN
 		OnResetting := ACTIVITY_RESETTING_STATE.WORK_RESET;
 	END_IF
 ELSIF _Task.State.Ready THEN
@@ -580,9 +590,6 @@ VAR_INPUT
 END_VAR
 VAR_OUTPUT
 	haltReason : WSTRING(255);
-END_VAR
-VAR
-	taskRefuseReason : TOF_Core.ERROR_MESSAGE;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[// A run cancelled or suspended before its first work step never started the task.
@@ -592,7 +599,7 @@ IF _FirstRunStepPending OR_ELSE _Task = 0 OR_ELSE NOT hasTaskControl THEN
 END_IF
 
 IF startCancelling AND_THEN _Task.State.Running THEN
-	_Task.Cancel(refuseReason => taskRefuseReason);
+	_Task.Cancel();
 END_IF
 
 IF _Task.State.Running THEN
@@ -770,7 +777,7 @@ TOF_Core.Exceptions.ThrowStandard(
       </Implementation>
     </Method>
     <Method Name="throwTaskConfigurationError" Id="{c0433d0e-7eac-42e7-855c-5e15d4eee350}" FolderPath="Service members\">
-      <Declaration><![CDATA[(* Reports a task configuration, admission or control-ownership failure. *)
+      <Declaration><![CDATA[(* Reports a task configuration, start permission or control-ownership failure. *)
 METHOD PRIVATE throwTaskConfigurationError
 VAR_INPUT
 	sourcePOUName : STRING(128);

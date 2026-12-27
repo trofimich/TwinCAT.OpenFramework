@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="FileContentManager" Id="{bc2051e9-92a1-4c8e-a38d-beb02683c33f}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -11,15 +11,16 @@ License: https://opensource.org/license/mit
 <summary>Runs borrowed file-content tasks sequentially using one managed file resource.</summary>
 <description>
 Use one owner task; do not drive children independently while queued. Child tasks and the manager do not own
-each other. Keep each child alive until removed; keep this manager alive while any child or
-caller uses a borrowed resource reference. Queue removal does not clear a child's binding. Configure FilePath,
+each other. Keep each child alive until removed and keep this manager alive while a child uses its binding.
+Queue removal does not clear a child's binding. Configure FilePath,
 ModeFlags, PathType, AmsNetId and Timeout before Start and keep them unchanged until STOPPED. Advance Execute
 through child stopping, pending open and close, including after a child stopping failure. A completed close
 attempt does not prove physical close success. FileHandle is zero once the manager no longer holds a logical
 handle. Do not retain a handle across runs. Reset from STOPPED clears queue entries while preserving all
 configured inputs; it does not reset children. Reset in READY is a no-op. A removed STOPPED child can
 Reset to clear its binding; a removed READY child must explicitly call ClearFileBinding before the old
-owner is destroyed. Do not mutate borrowed resource data or close its handle directly. Before online change,
+manager is destroyed. Do not change the manager configuration through the binding or close its handle directly.
+Before online change,
 stop producers from enqueueing or starting new work. For a running manager, set StopWhenNoPendingTasks to TRUE
 to finish queued work, or request Cancel if abandoning waiting work is acceptable. Continue cyclic Execute
 until STOPPED, including child completion and resource release. An idle running manager may still hold an open
@@ -37,7 +38,13 @@ VAR_STAT
 	_ClassName : STRING := __POUNAME();
 END_VAR
 VAR
-	_FileHandleResourceManager : FileHandleResourceManager;
+	_FileOpen : Tc2_System.FB_FileOpen;
+	_FileClose : Tc2_System.FB_FileClose;
+
+	{attribute 'hide'}
+	_FileHandle : UINT;
+	_Acquiring : BOOL;
+	_CloseStarted : BOOL;
 
 	// Preserve the terminal queue result while native cleanup is still pending.
 	_QueueStoppingResult : TOF_Tasks.TASK_STOPPING_RESULT;
@@ -49,11 +56,134 @@ END_VAR]]></Declaration>
     <Folder Name="Inputs" Id="{bfacd55a-3afa-44c2-84dc-abf547a00bf3}" />
     <Folder Name="Outputs" Id="{9ba5e1c6-a771-4234-bb21-c0bdd9c29447}" />
     <Folder Name="Overriden methods" Id="{96230dd7-0bb3-48c9-8c38-e80bc28610bd}" />
+    <Folder Name="Service methods" Id="{70a2bf1a-1946-472b-95c4-1524a9a616d1}" />
+    <Method Name="advanceClose" Id="{a4a50be3-0dfc-44f6-bb5a-f1a98beada52}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Submits close once, then polls it. A regular native error is logged under the best-effort file contract.
+An exception ends the attempt and invalidates the borrowed handle. Its physical outcome requires confirmation.
+*)
+METHOD PRIVATE advanceClose : TOF_Tasks.TASK_STOPPING_RESULT
+VAR_IN_OUT
+	stopReasonMessage : TOF_Core.ERROR_MESSAGE;
+END_VAR
+VAR
+	submitClose : BOOL;
+	message : TOF_Core.ERROR_MESSAGE;
+	exceptionCode : __SYSTEM.ExceptionCode;
+	exception : TOF_Core.IException;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _FileHandle = 0 THEN
+	advanceClose := TOF_Tasks.TASK_STOPPING_RESULT.DONE;
+	RETURN;
+END_IF
+
+__TRY
+	submitClose := NOT _CloseStarted;
+	// Record the submission before calling the native FB. Never reissue an uncertain close.
+	_CloseStarted := TRUE;
+	_FileClose(hFile := _FileHandle, bExecute := submitClose);
+__CATCH(exceptionCode)
+	_FileHandle := 0;
+	advanceClose := TOF_Tasks.TASK_STOPPING_RESULT.ERROR;
+	stopReasonMessage := "File close failed with unknown physical outcome";
+
+	__TRY
+		exception := TOF_Core.ExceptionManager.GetLastException(
+			exceptionCode := exceptionCode,
+			catchPointNamespaceName := NamespaceName,
+			catchPointPOUName := __POUNAME(),
+			catchPointPosition := __POSITION()
+		);
+		message := exception.GetMessage();
+
+		IF message <> TOF_Core.WideStrings.EMPTY THEN
+			stopReasonMessage := TOF_Core.WideStrings.Concat255(
+				"File close failed with unknown physical outcome: ",
+				message
+			);
+		END_IF
+	__CATCH
+		// Preserve the terminal diagnostic and any fatal allocation latch.
+	__ENDTRY
+
+	RETURN;
+__ENDTRY
+
+IF _FileClose.bBusy THEN
+	RETURN;
+END_IF
+
+_FileHandle := 0;
+advanceClose := TOF_Tasks.TASK_STOPPING_RESULT.DONE;
+
+IF _FileClose.bError THEN
+	TOF_Core.WideStrings.Append255(
+		message,
+		"Error while closing file (native error code ",
+		TO_WSTRING(_FileClose.nErrId),
+		"): '",
+		TO_WSTRING(_FileOpen.sPathName),
+		"'"
+	);
+	TOF_Core.LogManager.TryLogMessage(
+		message := message,
+		category := TOF_Core.LOG_CATEGORY.ERROR,
+		topic1 := TO_WSTRING(ClassName),
+		topic2 := "FileContentManager.executeRelease",
+		topic3 := "FileContentManager.executeRelease.Done"
+	);
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="advanceOpen" Id="{812a139a-f185-479e-864d-b310d1edded3}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Starts or polls open for the configured path. On success, FileHandle holds the nonzero native handle.
+*)
+METHOD PRIVATE advanceOpen
+VAR
+	message : TOF_Core.ERROR_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF NOT _Acquiring THEN
+	prepareOpen();
+	// Mark before the native call so an interrupted submission is drained during stopping.
+	_Acquiring := TRUE;
+	_FileOpen(bExecute := TRUE);
+ELSE
+	_FileOpen(bExecute := FALSE);
+END_IF
+
+IF _FileOpen.bError OR_ELSE (NOT _FileOpen.bBusy AND_THEN _FileOpen.hFile = 0) THEN
+	_Acquiring := FALSE;
+
+	TOF_Core.WideStrings.Append255(
+		message,
+		"Error while opening file '",
+		TO_WSTRING(_FileOpen.sPathName),
+		"'");
+
+	FileSystemExceptions.ThrowFileSystem(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := message,
+		errorCode := _FileOpen.nErrId
+	);
+END_IF
+
+IF NOT _FileOpen.bBusy AND_THEN _FileOpen.hFile > 0 THEN
+	_Acquiring := FALSE;
+	_FileHandle := _FileOpen.hFile;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
     <Property Name="AmsNetId" Id="{1c569c82-f0ee-422a-ab1a-6efc60d4b20b}" FolderPath="Inputs\">
       <Declaration><![CDATA[(*!
 <summary>Shared target for open, child operations and close. Configure before Start;</summary>
 <description>
-keep unchanged until STOPPED. Children obtain this target from their resource.
+keep unchanged until STOPPED. Bound children use this target for their native requests.
 </description>
 *)
 
@@ -63,7 +193,7 @@ PROPERTY FINAL AmsNetId : Tc2_System.T_AmsNetID]]></Declaration>
       <Get Name="Get" Id="{a36a3a86-9c70-41e1-acd3-9b400a782ee7}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[AmsNetId := _FileHandleResourceManager.AmsNetId;]]></ST>
+          <ST><![CDATA[AmsNetId := _FileOpen.sNetId;]]></ST>
         </Implementation>
       </Get>
       <Set Name="Set" Id="{5dd72bd3-ffb7-47df-9468-d7385af74eaf}">
@@ -78,7 +208,8 @@ PROPERTY FINAL AmsNetId : Tc2_System.T_AmsNetID]]></Declaration>
 	);
 END_IF
 
-_FileHandleResourceManager.AmsNetId := AmsNetId;]]></ST>
+_FileOpen.sNetId := AmsNetId;
+_FileClose.sNetId := AmsNetId;]]></ST>
         </Implementation>
       </Set>
     </Property>
@@ -105,21 +236,17 @@ PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
 <description>
 The child is borrowed, not cloned or owned. It must be READY, alive, unique in this queue and absent from
 every other queue. Do not drive or rebind it independently while queued. Successful return means the child was
-appended and bound; execution starts later through the queue. Null raises ArgumentNotSpecifiedException, a
-non-READY task raises InvalidStateException, and an unsupported type raises ArgumentTypeNotSupportedException
-in the caller without modifying queue membership or the task's previous binding. Terminal allocation failure
-must reach the owner's fatal task boundary. Remove a child from its previous queue before rebinding. Removing
-entries does not clear their bindings. Reset this manager before filling it for reuse from STOPPED; its Reset
-clears entries, not child state.
+appended and bound; execution starts later through the queue. Null raises ArgumentNotSpecifiedException and a
+non-READY task raises InvalidStateException in the caller without modifying queue membership or the task's
+previous binding. Terminal allocation failure must reach the owner's fatal task boundary. Remove a child from
+its previous queue before rebinding. Removing entries does not clear their bindings. Reset this manager before
+filling it for reuse from STOPPED; its Reset clears entries, not child state.
 </description>
 <param name="fileHandleTask">Live, unqueued READY task whose execution is delegated to this queue.</param>
 *)
 METHOD FINAL Enqueue
 VAR_INPUT
 	fileHandleTask : IFileContentTask;
-END_VAR
-VAR
-	bindingTarget : IFileHandleResourceBindingTarget;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF fileHandleTask = 0 THEN
@@ -143,34 +270,35 @@ IF NOT fileHandleTask.State.Ready THEN
 	);
 END_IF
 
-IF NOT __QUERYINTERFACE(fileHandleTask, bindingTarget) THEN
-	TOF_Core.Exceptions.ThrowArgumentTypeNotSupported(
-		sourceNamespaceName := NamespaceName,
-		sourceClassName := ClassName,
-		sourcePOUName := __POUNAME(),
-		sourcePosition := __POSITION(),
-		argumentName := 'fileHandleTask',
-		argumentTypeName := fileHandleTask.ClassName
-	);
-END_IF
-
 EnqueueTask(task := fileHandleTask);
-bindingTarget.SetFileHandleResource(fileHandleResource := _FileHandleResourceManager.FileHandleResource);]]></ST>
+
+fileHandleTask.SetFileContentManager(fileContentManager := THIS^);]]></ST>
       </Implementation>
     </Method>
-    <Method Name="FB_reinit" Id="{91a3b939-9bc0-4e81-ab6e-1720c94054f8}">
+    <Method Name="FB_exit" Id="{e2227dd5-5c0b-46b5-b99e-d2542b988db4}">
       <Declaration><![CDATA[(*!
-<summary>Restores inherited task views and the embedded handle view after online-change relocation.</summary>
+<summary>Makes one final best-effort close submission on destruction when a handle is still held.</summary>
 <description>
-Calls SUPER^.FB_reinit and restores the embedded handle view bindings.
+Submits close once when close has not started, without waiting for completion or verifying success. Drain
+normal I/O and resolve cleanup errors before online change. Copy-code exit does not initiate I/O or hand off
+active handles.
 </description>
 *)
-METHOD FB_reinit : BOOL]]></Declaration>
+METHOD FB_exit : BOOL
+VAR_INPUT
+	bInCopyCode : BOOL; // TRUE: the instance is exited for online-change copy code
+END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[SUPER^.FB_reinit();
-_FileHandleResourceManager.FB_reinit();
-
-FB_reinit := TRUE;]]></ST>
+        <ST><![CDATA[IF NOT bInCopyCode AND_THEN _FileHandle <> 0 AND_THEN NOT _CloseStarted THEN
+	_CloseStarted := TRUE;
+	__TRY
+		_FileClose(bExecute := FALSE);
+		_FileClose(hFile := _FileHandle, bExecute := TRUE);
+	__CATCH
+		// A lifecycle callback cannot retry or propagate a failed emergency submission.
+	__ENDTRY
+	_FileHandle := 0;
+END_IF]]></ST>
       </Implementation>
     </Method>
     <Property Name="FileHandle" Id="{d400f36f-4560-4321-9301-560723b5321c}" FolderPath="Outputs\">
@@ -186,7 +314,7 @@ PROPERTY FINAL FileHandle : UINT]]></Declaration>
       <Get Name="Get" Id="{af4ff15c-e163-44de-a875-054227fd820a}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[FileHandle := _FileHandleResourceManager.FileHandle;]]></ST>
+          <ST><![CDATA[FileHandle := _FileHandle;]]></ST>
         </Implementation>
       </Get>
     </Property>
@@ -205,7 +333,7 @@ PROPERTY FINAL FilePath : Tc2_System.T_MaxString]]></Declaration>
       <Get Name="Get" Id="{c797c652-63c0-4561-b531-110a18c85ac4}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[FilePath := _FileHandleResourceManager.FilePath;]]></ST>
+          <ST><![CDATA[FilePath := _FileOpen.sPathName;]]></ST>
         </Implementation>
       </Get>
       <Set Name="Set" Id="{b19d239b-2520-4cac-89cd-a80f2163f042}">
@@ -220,10 +348,52 @@ PROPERTY FINAL FilePath : Tc2_System.T_MaxString]]></Declaration>
 	);
 END_IF
 
-_FileHandleResourceManager.FilePath := FilePath;]]></ST>
+_FileOpen.sPathName := FilePath;]]></ST>
         </Implementation>
       </Set>
     </Property>
+    <Method Name="finishPendingOpen" Id="{c81dece5-ef14-407d-ad17-b6960c0c25b9}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Polls only a previously submitted open. A successful late response publishes its handle for close.
+A late native error is logged while the task retains the cause that initiated stopping.
+*)
+METHOD PRIVATE finishPendingOpen : BOOL
+VAR
+	message : TOF_Core.ERROR_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF NOT _Acquiring THEN
+	finishPendingOpen := TRUE;
+	RETURN;
+END_IF
+
+_FileOpen(bExecute := FALSE);
+IF _FileOpen.bBusy THEN
+	RETURN;
+END_IF
+
+_Acquiring := FALSE;
+finishPendingOpen := TRUE;
+
+IF _FileOpen.bError THEN
+	message := TOF_Core.WideStrings.Concat255(
+		"Pending file open failed (native error code ",
+		TO_WSTRING(_FileOpen.nErrId),
+		"): '",
+		TO_WSTRING(_FileOpen.sPathName),
+		"'"
+	);
+	TOF_Core.LogManager.TryLogMessage(
+		message := message,
+		category := TOF_Core.LOG_CATEGORY.ERROR,
+		topic1 := TO_WSTRING(ClassName),
+		topic2 := TO_WSTRING(__POUNAME())
+	);
+ELSE
+	_FileHandle := _FileOpen.hFile;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
     <Property Name="ModeFlags" Id="{eab34e5a-e16f-430d-90f0-029e4eb57eb1}" FolderPath="Inputs\">
       <Declaration><![CDATA[(*!
 <summary>Selects native file access and text or binary mode.</summary>
@@ -243,7 +413,7 @@ PROPERTY FINAL ModeFlags : DWORD]]></Declaration>
       <Get Name="Get" Id="{cebcc8dc-c629-4eab-8dfa-12a6c42e8047}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[ModeFlags := _FileHandleResourceManager.ModeFlags;]]></ST>
+          <ST><![CDATA[ModeFlags := _FileOpen.nMode;]]></ST>
         </Implementation>
       </Get>
       <Set Name="Set" Id="{f58cc275-9775-4af7-bb51-396283f88ce4}">
@@ -258,7 +428,7 @@ PROPERTY FINAL ModeFlags : DWORD]]></Declaration>
 	);
 END_IF
 
-_FileHandleResourceManager.ModeFlags := ModeFlags;]]></ST>
+_FileOpen.nMode := ModeFlags;]]></ST>
         </Implementation>
       </Set>
     </Property>
@@ -295,7 +465,7 @@ _ChildStoppingMessage := TOF_Core.WideStrings.EMPTY;]]></ST>
 <summary>Clears queued references on Reset from STOPPED.</summary>
 <description>
 Preserves the inherited queue reset and all manager configuration without resetting or deleting children or
-clearing their resource bindings. READY Reset does not invoke this hook. Overrides must preserve queue reset.
+clearing their bindings to this manager. READY Reset does not invoke this hook. Overrides must preserve queue reset.
 </description>
 *)
 METHOD PROTECTED FINAL OnReset ]]></Declaration>
@@ -318,8 +488,8 @@ VAR_IN_OUT
 	stopReasonMessage : TOF_Core.ERROR_MESSAGE;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF _FileHandleResourceManager.FileHandle = 0 THEN
-	_FileHandleResourceManager.AdvanceOpen();
+        <ST><![CDATA[IF _FileHandle = 0 THEN
+	advanceOpen();
 	RETURN;
 END_IF
 
@@ -355,12 +525,12 @@ END_VAR]]></Declaration>
 	END_IF
 END_IF
 
-IF NOT _FileHandleResourceManager.FinishPendingOpen() THEN
+IF NOT finishPendingOpen() THEN
 	RETURN;
 END_IF
 
 // A pending open can return a valid handle after cancellation. Close it even though no child started.
-OnStopping := _FileHandleResourceManager.AdvanceClose(stopReasonMessage := closeMessage);
+OnStopping := advanceClose(stopReasonMessage := closeMessage);
 
 IF OnStopping = TOF_Tasks.TASK_STOPPING_RESULT.BUSY THEN
 	RETURN;
@@ -368,7 +538,7 @@ END_IF
 
 IF _QueueStoppingResult = TOF_Tasks.TASK_STOPPING_RESULT.ERROR THEN
 	IF OnStopping = TOF_Tasks.TASK_STOPPING_RESULT.ERROR THEN
-		// Put both failure sources before variable text. AdvanceClose supplies at most 255 characters.
+		// Put both failure sources before variable text. advanceClose supplies at most 255 characters.
 		stopReasonMessage := "Child stopping and file close failed. ";
 		TOF_Core.WideStrings.TryAppendFit(targetString := stopReasonMessage, sourceString := closeMessage);
 		TOF_Core.WideStrings.TryAppendFit(targetString := stopReasonMessage, sourceString := " Child stopping: ");
@@ -396,7 +566,7 @@ PROPERTY FINAL PathType : Tc2_System.E_OpenPath]]></Declaration>
       <Get Name="Get" Id="{4fd9cd50-b095-453b-aa33-3b46437fbccc}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[PathType := _FileHandleResourceManager.PathType;]]></ST>
+          <ST><![CDATA[PathType := _FileOpen.ePath;]]></ST>
         </Implementation>
       </Get>
       <Set Name="Set" Id="{c88e846f-0d0c-469c-b204-0549d3f33d59}">
@@ -411,10 +581,31 @@ PROPERTY FINAL PathType : Tc2_System.E_OpenPath]]></Declaration>
 	);
 END_IF
 
-_FileHandleResourceManager.PathType := PathType;]]></ST>
+_FileOpen.ePath := PathType;]]></ST>
         </Implementation>
       </Set>
     </Property>
+    <Method Name="prepareOpen" Id="{16d0f4b4-ae54-48bd-8d26-f722c5bc38f3}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Prepares the native blocks for one open. Only advanceOpen calls this method.
+*)
+METHOD PRIVATE prepareOpen]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF TOF_Core.Strings.IsNullOrWhiteSpace(stringToCheck := _FileOpen.sPathName) THEN
+	TOF_Core.Exceptions.ThrowDataMemberNotSpecified(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		dataMemberName := 'FilePath'
+	);
+END_IF
+
+_FileClose(bExecute := FALSE);
+_CloseStarted := FALSE;
+_FileOpen(bExecute := FALSE);]]></ST>
+      </Implementation>
+    </Method>
     <Property Name="SelfSize" Id="{aa575a10-da54-44bb-a1d2-ac20af742a7b}">
       <Declaration><![CDATA[(*!
 <summary>Reports the size of this concrete instance in bytes.</summary>
@@ -441,7 +632,7 @@ PROPERTY FINAL Timeout : TIME]]></Declaration>
       <Get Name="Get" Id="{4943b545-4a96-4943-8f75-27394e4b849b}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[Timeout := _FileHandleResourceManager.Timeout;]]></ST>
+          <ST><![CDATA[Timeout := _FileOpen.tTimeout;]]></ST>
         </Implementation>
       </Get>
       <Set Name="Set" Id="{b3a6fe7d-0099-4655-a68b-17e02235542c}">
@@ -456,7 +647,8 @@ PROPERTY FINAL Timeout : TIME]]></Declaration>
 	);
 END_IF
 
-_FileHandleResourceManager.Timeout := Timeout;]]></ST>
+_FileOpen.tTimeout := Timeout;
+_FileClose.tTimeout := Timeout;]]></ST>
         </Implementation>
       </Set>
     </Property>

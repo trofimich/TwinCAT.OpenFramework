@@ -1,0 +1,449 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="WorkflowCompositeResetTest" Id="{8dfe4575-bf35-4b39-90e2-1cea4846a141}" SpecialFunc="None">
+    <Declaration><![CDATA[(*
+SPDX-FileCopyrightText: © 2026 Oleksandr Tiutyk <trofimich@gmail.com>
+SPDX-License-Identifier: MIT
+License: https://opensource.org/license/mit
+*)
+
+(* Checks child progress and diagnostic retention after a composite reset fails. *)
+
+{attribute 'no_explicit_call' := 'do not call this function block directly'}
+{attribute 'no_assign'}
+FUNCTION_BLOCK WorkflowCompositeResetTest EXTENDS TOF_Testing.MultiCycleTest
+VAR_STAT
+	{attribute 'hide'}
+	_ClassName : STRING := __POUNAME();
+END_VAR
+VAR CONSTANT
+	CLEANUP_STEPS : DINT := 2;
+	CAUGHT_MESSAGE : WSTRING := "Controlled workflow work failure";
+END_VAR
+VAR
+	_Scenario : WORKFLOW_COMPOSITE_RESET_SCENARIO;
+	_Workflow : TOF_Workflow.Workflow;
+	_FailingChild : WorkflowResetFailureProbe(workflow := _Workflow);
+	_ResettingChild : WorkflowRequestProbe(workflow := _Workflow);
+	_Condition : WorkflowLoopConditionProbe(workflow := _Workflow);
+	_TryCatch : TOF_Workflow.TryCatchActivity(workflow := _Workflow);
+	_CatchBranch : TOF_Workflow.CatchActivity(workflow := _Workflow);
+	_IfElse : TOF_Workflow.IfElseActivity(workflow := _Workflow);
+	_WaitAndPick : TOF_Workflow.WaitAndPickActivity(workflow := _Workflow);
+	_Parallel : TOF_Workflow.ParallelActivity(workflow := _Workflow);
+	_Subject : TOF_Workflow.IActivity;
+	_InitialResetCount : DINT;
+	_InitialCleanupCount : DINT;
+	_CleanupSteps : DINT;
+END_VAR]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[]]></ST>
+    </Implementation>
+    <Folder Name="Service methods" Id="{3ef1a7b0-6e3f-407a-abfa-3c3011f00639}" />
+    <Folder Name="Overriden methods" Id="{aa00134f-48a4-4313-82cb-ad16c3097939}" />
+    <Property Name="ClassName" Id="{e3385386-65b7-4d4f-9790-7a7e1dfd9f69}">
+      <Declaration><![CDATA[(* Provides the class name of this function block. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{a73df080-3f21-4628-9b3d-e163274a9cd1}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[ClassName REF= _ClassName;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="NamespaceName" Id="{c113a191-2e43-478c-929a-e7df0ec4765b}">
+      <Declaration><![CDATA[(* Provides the library namespace used in diagnostics. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{accd3c65-7893-4f81-a292-a1c46c5f6dde}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[NamespaceName REF= CurrentNamespace.Name;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="SelfSize" Id="{d2ade752-655d-4266-be85-962df4df0920}">
+      <Declaration><![CDATA[(* Reports the byte size of this concrete instance. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY SelfSize : ULINT]]></Declaration>
+      <Get Name="Get" Id="{f85fe0fd-84cb-4694-9c1a-1220c4beea6c}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[SelfSize := XSIZEOF(THIS^);]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="FB_init" Id="{2bc5bf81-0f0a-4c90-8a49-73f4eb367dab}">
+      <Declaration><![CDATA[METHOD FB_init : BOOL
+VAR_INPUT
+	bInitRetains: BOOL; // TRUE: the retain variables are initialized (reset warm / reset cold)
+	bInCopyCode: BOOL; // TRUE: the instance will be copied to the copy code afterward (online change)
+	name : WSTRING;
+	parent : TOF_Testing.ITestElement;
+	scenario : WORKFLOW_COMPOSITE_RESET_SCENARIO;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF NOT bInCopyCode THEN
+	_Scenario := scenario;
+END_IF
+
+FB_init := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="OnBeforeTest" Id="{31b1b11d-bbce-4672-99a4-55d60b463c9d}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[METHOD PROTECTED OnBeforeTest
+VAR
+	sourceError : TOF_Core.ERROR;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF NOT isFixtureReady() THEN
+	RecordFailure(message := "Previous run left a composite reset activity outside READY");
+	RETURN;
+END_IF
+
+_CleanupSteps := 0;
+_FailingChild.ConfigureResetFailure(throwOnResetStep := 0, cleanupStepsRequired := 0);
+_FailingChild.completeRunning := TRUE;
+_Condition.SetTrueEvaluations(count := 1);
+_ResettingChild.ConfigureBranchActions(completeWork := TRUE, acceptCancel := TRUE, throwOnCancel := FALSE);
+_ResettingChild.ConfigureResponse(
+	state := TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY,
+	accept := TRUE,
+	// Only Parallel consumes its first reset step before the other child throws.
+	resetSteps := SEL(_Scenario = WORKFLOW_COMPOSITE_RESET_SCENARIO.PARALLEL_BRANCH, UINT#2, UINT#3),
+	reportFailure := FALSE
+);
+
+CASE _Scenario OF
+	WORKFLOW_COMPOSITE_RESET_SCENARIO.TRY_CATCH:
+		_FailingChild.throwOrdinaryFailure := TRUE;
+		_TryCatch.Configure(tryActivity := _FailingChild, catchActivity := _CatchBranch);
+		_Subject := _TryCatch;
+
+	WORKFLOW_COMPOSITE_RESET_SCENARIO.CATCH_BRANCH:
+		_CatchBranch.Configure(recoveryActivity := _FailingChild);
+		sourceError.FillSingle(
+			severity := TOF_Core.ERROR_SEVERITY.ERROR,
+			sourceNamespaceName := NamespaceName,
+			sourceClassName := ClassName,
+			sourcePOUName := __POUNAME(),
+			message := CAUGHT_MESSAGE,
+			localTimestamp := TOF_Core.LongDateAndTimes.EPOCH,
+			utcTimestamp := TOF_Core.LongDateAndTimes.EPOCH
+		);
+		_CatchBranch.CaptureError(error := sourceError);
+		_Subject := _CatchBranch;
+
+	WORKFLOW_COMPOSITE_RESET_SCENARIO.IF_ELSE:
+		_IfElse.Configure(condition := _Condition, trueActivity := _ResettingChild, falseActivity := 0);
+		_Subject := _IfElse;
+
+	WORKFLOW_COMPOSITE_RESET_SCENARIO.WAIT_AND_PICK:
+		IF _WaitAndPick.BranchCount = 0 THEN
+			_WaitAndPick.AddBranch(condition := _Condition, activity := _ResettingChild);
+		END_IF
+
+		_Subject := _WaitAndPick;
+
+	WORKFLOW_COMPOSITE_RESET_SCENARIO.PARALLEL_BRANCH:
+		IF _Parallel.ChildCount = 0 THEN
+			_Parallel.AddChildActivity(activity := _ResettingChild);
+			_Parallel.AddChildActivity(activity := _FailingChild);
+		END_IF
+
+		_Subject := _Parallel;
+END_CASE
+
+Assert.ThatBool(actual := _Subject.RequestStart(), message := "Composite must accept Start").IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="ExecuteTest" Id="{ab4a2566-a0f0-4185-a241-1fa1a32b6904}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[METHOD PROTECTED ExecuteTest : TOF_Testing.TEST_CYCLE_RESULT]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.BUSY;
+
+CASE _Subject.State OF
+	TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING:
+		_Subject.Execute();
+
+		IF _Subject.Busy THEN
+			RETURN;
+		END_IF
+
+		IF _Subject.State <> TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED THEN
+			RecordFailure(message := "Expected successful work before injecting a reset failure");
+			RETURN;
+		END_IF
+
+		triggerResetFailure();
+
+	TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_FAILING:
+		_Subject.Execute();
+		_CleanupSteps := _CleanupSteps + 1;
+
+ELSE
+	RecordFailure(message := "Expected composite work or failure cleanup");
+	RETURN;
+END_CASE
+
+checkProgress();
+
+IF _CleanupSteps = CLEANUP_STEPS THEN
+	checkRetry();
+	ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.DONE;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="triggerResetFailure" Id="{a9f9891c-5cf9-4306-be68-ae8c5cf40c9c}" FolderPath="Service methods\">
+      <Declaration><![CDATA[METHOD PRIVATE triggerResetFailure
+VAR
+	threw : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _Scenario = WORKFLOW_COMPOSITE_RESET_SCENARIO.TRY_CATCH
+	OR_ELSE _Scenario = WORKFLOW_COMPOSITE_RESET_SCENARIO.CATCH_BRANCH
+THEN
+	Assert.ThatBool(
+		actual := _CatchBranch.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED
+			AND_THEN _CatchBranch.CaughtError.TopMessage = CAUGHT_MESSAGE,
+		message := "Catch must complete with its original snapshot before Reset"
+	).IsTrue();
+END_IF
+
+IF _Scenario = WORKFLOW_COMPOSITE_RESET_SCENARIO.IF_ELSE
+	OR_ELSE _Scenario = WORKFLOW_COMPOSITE_RESET_SCENARIO.WAIT_AND_PICK
+THEN
+	_ResettingChild.InjectResetFailure();
+ELSE
+	// Arm only after Try work has failed and its original exception has been handled.
+	_InitialResetCount := _FailingChild.ResetStepCount;
+	_InitialCleanupCount := _FailingChild.CleanupStepCount;
+	_FailingChild.ConfigureResetFailure(
+		throwOnResetStep := _InitialResetCount + 1,
+		cleanupStepsRequired := _InitialCleanupCount + CLEANUP_STEPS
+	);
+END_IF
+
+Assert.ThatBool(actual := _Subject.RequestReset(), message := "Completed composite must accept Reset").IsTrue();
+
+__TRY
+	_Subject.Execute();
+__CATCH
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+	threw := TRUE;
+__ENDTRY
+
+Assert.ThatBool(actual := threw, message := "Direct Execute must propagate the injected reset failure").IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="checkProgress" Id="{0d3bd644-208d-40f5-ba09-a57664ebae29}" FolderPath="Service methods\">
+      <Declaration><![CDATA[METHOD PRIVATE checkProgress
+VAR
+	pending : BOOL;
+	expectedMessage : WSTRING;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[pending := _CleanupSteps < CLEANUP_STEPS;
+
+IF pending THEN
+	Assert.ThatBool(
+		actual := _Subject.Busy AND_THEN _Subject.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_FAILING,
+		message := "Parent must stay busy until both cleanup steps finish"
+	).IsTrue();
+ELSE
+	Assert.ThatBool(
+		actual := NOT _Subject.Busy AND_THEN _Subject.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED,
+		message := "Parent must finish failure when children settle"
+	).IsTrue();
+END_IF
+
+IF _Scenario = WORKFLOW_COMPOSITE_RESET_SCENARIO.IF_ELSE
+	OR_ELSE _Scenario = WORKFLOW_COMPOSITE_RESET_SCENARIO.WAIT_AND_PICK
+THEN
+	expectedMessage := "Independent child reset failure";
+ELSE
+	expectedMessage := "Observed iteration Reset failure";
+	Assert.ThatBool(
+		actual := _FailingChild.ResetStepCount = _InitialResetCount + 1
+			AND_THEN _FailingChild.CleanupStepCount = _InitialCleanupCount + _CleanupSteps
+			AND_THEN _FailingChild.Busy = pending
+			AND_THEN _FailingChild.State = _Subject.State
+			AND_THEN _FailingChild.FailError.TopMessage = expectedMessage,
+		message := "Failed child must advance cleanup once per subsequent call without restarting Reset"
+	).IsTrue();
+END_IF
+
+Assert.ThatBool(
+	actual := _Subject.FailError.TopMessage = expectedMessage,
+	message := "Parent must preserve the initial reset failure during and after cleanup"
+).IsTrue();
+
+IF _Scenario = WORKFLOW_COMPOSITE_RESET_SCENARIO.TRY_CATCH
+	OR_ELSE _Scenario = WORKFLOW_COMPOSITE_RESET_SCENARIO.CATCH_BRANCH
+THEN
+	Assert.ThatBool(
+		actual := _CatchBranch.CaughtError.TopMessage = CAUGHT_MESSAGE,
+		message := "Failed Reset must retain the caught diagnostic"
+	).IsTrue();
+ELSE
+	// One work step, one initial reset step and one step per subsequent parent Execute.
+	Assert.ThatBool(
+		actual := _ResettingChild.RequestCount = 2 AND_THEN _ResettingChild.CancelAttempts = 0
+			AND_THEN _ResettingChild.ExecuteCount = 2 + TO_UINT(_CleanupSteps)
+			AND_THEN _ResettingChild.Busy = pending,
+		message := "Independent child requires one Start, one Reset and no extra commands or execution steps"
+	).IsTrue();
+
+	IF pending THEN
+		Assert.ThatBool(
+			actual := _ResettingChild.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RESETTING,
+			message := "Accepted child reset must remain active until its final step"
+		).IsTrue();
+	ELSE
+		Assert.ThatBool(
+			actual := _ResettingChild.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY,
+			message := "Independent reset must finish before the parent fails"
+		).IsTrue();
+	END_IF
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="checkRetry" Id="{56cac0bc-f891-4ebf-ac67-f38225085268}" FolderPath="Service methods\">
+      <Declaration><![CDATA[METHOD PRIVATE checkRetry
+VAR
+	selectedChild : TOF_Workflow.IActivity;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[Assert.ThatBool(actual := _Subject.RequestReset(), message := "Failed composite must accept Reset retry").IsTrue();
+_Subject.Execute();
+Assert.ThatBool(
+	actual := _Subject.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY
+		AND_THEN NOT _Subject.Busy AND_THEN NOT _Subject.FailError.HasError
+		AND_THEN _FailingChild.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY
+		AND_THEN NOT _FailingChild.FailError.HasError
+		AND_THEN _ResettingChild.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY
+		AND_THEN _CatchBranch.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY
+		AND_THEN NOT _CatchBranch.CaughtError.HasError,
+	message := "Retry must restore readiness and clear both failure and caught diagnostics"
+).IsTrue();
+
+IF _Scenario = WORKFLOW_COMPOSITE_RESET_SCENARIO.IF_ELSE
+	OR_ELSE _Scenario = WORKFLOW_COMPOSITE_RESET_SCENARIO.WAIT_AND_PICK
+	OR_ELSE _Scenario = WORKFLOW_COMPOSITE_RESET_SCENARIO.PARALLEL_BRANCH
+THEN
+	Assert.ThatBool(
+		actual := _ResettingChild.RequestCount = 2 AND_THEN _ResettingChild.ExecuteCount = 4,
+		message := "Retry must leave the already reset child alone"
+	).IsTrue();
+END_IF
+
+CASE _Scenario OF
+	WORKFLOW_COMPOSITE_RESET_SCENARIO.TRY_CATCH:
+		selectedChild := _TryCatch.CurrentActivity;
+
+	WORKFLOW_COMPOSITE_RESET_SCENARIO.IF_ELSE:
+		selectedChild := _IfElse.CurrentActivity;
+
+	WORKFLOW_COMPOSITE_RESET_SCENARIO.WAIT_AND_PICK:
+		selectedChild := _WaitAndPick.CurrentActivity;
+		Assert.ThatBool(
+			actual := _WaitAndPick.CurrentBranchIndex = TOF_Workflow.Workflows.NO_SELECTED_ACTIVITY_INDEX,
+			message := "Retry must clear the picked branch index"
+		).IsTrue();
+
+ELSE
+	RETURN;
+END_CASE
+
+Assert.ThatBool(actual := selectedChild = 0, message := "Retry must clear the selected child").IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="OnAfterTest" Id="{14355d4c-d45d-425d-81be-0509a605563c}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[METHOD PROTECTED OnAfterTest]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF isFixtureReady() THEN
+	RETURN;
+END_IF
+
+_FailingChild.throwOrdinaryFailure := FALSE;
+_FailingChild.ConfigureResetFailure(throwOnResetStep := 0, cleanupStepsRequired := 0);
+
+// A regressed parent may abandon a child or wait indefinitely for its reset.
+restoreActivity(activity := _Subject);
+restoreActivity(activity := _FailingChild);
+restoreActivity(activity := _ResettingChild);
+
+IF _Scenario = WORKFLOW_COMPOSITE_RESET_SCENARIO.TRY_CATCH THEN
+	restoreActivity(activity := _CatchBranch);
+END_IF
+
+restoreActivity(activity := _Subject);
+
+IF NOT isFixtureReady() THEN
+	IF Outcome = TOF_Testing.TEST_OUTCOME.FAILED THEN
+		Tc2_System.ADSLOGSTR(
+			msgCtrlMask := Tc2_System.Global_Variables.ADSLOG_MSGTYPE_ERROR,
+			msgFmtStr := 'Composite or child did not reach READY during teardown in %s',
+			strArg := TO_STRING(_Scenario)
+		);
+	ELSE
+		RecordFailure(message := "Could not restore composite and children to READY");
+	END_IF
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="isFixtureReady" Id="{e3adef2f-bf46-4610-8cbd-573726b499c4}" FolderPath="Service methods\">
+      <Declaration><![CDATA[METHOD PRIVATE isFixtureReady : BOOL]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[isFixtureReady := (_Subject = 0 OR_ELSE _Subject.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY)
+	AND_THEN _FailingChild.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY
+	AND_THEN _ResettingChild.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY
+	AND_THEN _CatchBranch.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="restoreActivity" Id="{9bd54f4c-0b22-4b8b-8095-c688a4a9210d}" FolderPath="Service methods\">
+      <Declaration><![CDATA[METHOD PRIVATE restoreActivity
+VAR_INPUT
+	activity : TOF_Workflow.IActivity;
+END_VAR
+VAR CONSTANT
+	MAX_RECOVERY_CALLS : DINT := 8;
+END_VAR
+VAR
+	i : DINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF activity = 0 THEN
+	RETURN;
+END_IF
+
+FOR i := 1 TO MAX_RECOVERY_CALLS DO
+	IF activity.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY THEN
+		RETURN;
+	END_IF
+
+	__TRY
+		IF activity.CancellingAllowed THEN
+			activity.RequestCancel(reason := "Composite reset test teardown");
+		ELSIF activity.ResettingAllowed THEN
+			activity.RequestReset();
+		END_IF
+
+		IF activity.Busy THEN
+			activity.Execute();
+		END_IF
+	__CATCH
+		// An unconsumed one-shot fault can still fire here. Continue driving the remaining cleanup.
+		TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+		Tc2_System.ADSLOGSTR(
+			msgCtrlMask := Tc2_System.Global_Variables.ADSLOG_MSGTYPE_ERROR,
+			msgFmtStr := 'Exception during composite reset teardown in %s',
+			strArg := TO_STRING(_Scenario)
+		);
+	__ENDTRY
+END_FOR]]></ST>
+      </Implementation>
+    </Method>
+  </POU>
+</TcPlcObject>

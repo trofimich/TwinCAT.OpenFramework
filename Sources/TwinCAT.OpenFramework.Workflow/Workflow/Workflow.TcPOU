@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="Workflow" Id="{276b6eec-c9aa-49be-b713-e71500f934ba}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -13,9 +13,10 @@ License: https://opensource.org/license/mit
 <h2>Build and own the activity graph</h2>
 <ol>
 <li>For dynamic or recipe-driven graphs, construct each dynamic activity or condition, check allocation,
-and call <c>RegisterDynamicElement</c> before configuring or attaching the node. Registration uses its address and
-transfers ownership to the workflow until disposal. <c>Activity</c> and <c>Condition</c> do not register in
-<c>FB_init</c>. Attach configured nodes to their parents and assign the root with <c>SetRootActivity</c>.</li>
+and call <c>RegisterDynamicElement</c> before configuring or attaching the node. Registration verifies the
+workflow association, checks the element address and transfers ownership to the workflow until disposal.
+<c>Activity</c> and <c>Condition</c> do not register in <c>FB_init</c>. Attach configured nodes to their parents
+and assign the root with <c>SetRootActivity</c>.</li>
 <li>For static or mixed graphs, the application owner declares static elements as fields with
 <c>workflow := _Workflow</c> and configures and attaches them during explicit setup. The root and all
 descendants must be associated with this workflow. Assign the root with
@@ -716,14 +717,16 @@ END_VAR]]></Declaration>
       <Declaration><![CDATA[(*!
 <summary>Accepts ownership of a constructed dynamic workflow element.</summary>
 <description>
-Call after successful __NEW, outside FB_init/FB_exit/FB_reinit, before configuring or exposing the element. Null
-and static elements are ignored. Requires a live element exclusively owned by the caller and associated with
-this workflow. On success the workflow owns the element until DisposeDynamicChildren or destruction; callers
-only borrow it. Duplicate addresses are ignored; distinct addresses are retained regardless of payload
-equality. Before ownership transfer, a registration exception triggers an attempt to delete the element and is
-propagated; the caller must not reuse its pointer. Destructors must not raise. Non-terminal post-registration
-diagnostic failures do not undo ownership; terminal allocation failures propagate. Registration and disposal
-must not run concurrently or reenter this workflow.
+Call after successful __NEW, outside FB_init/FB_exit/FB_reinit, before configuring or exposing the element.
+Null and static elements are ignored. A dynamic element must already be associated with this workflow.
+A missing or foreign association raises WorkflowAttachmentException. Until association is confirmed,
+any failure leaves ownership unchanged. Pass only a live, exclusively owned element for first registration.
+After confirmation, a registry insertion failure triggers a release attempt and propagates the exception.
+Discard the pointer in that case. Destructors must not raise.
+On success the workflow owns the element until DisposeDynamicChildren or destruction. Callers only borrow it.
+Duplicate addresses are ignored. Distinct addresses are retained regardless of payload equality.
+Post-registration diagnostics do not undo ownership. Terminal allocation failures propagate.
+Registration and disposal must not run concurrently or reenter this workflow.
 </description>
 <param name="element">Constructed workflow element to register.</param>
 *)
@@ -736,20 +739,29 @@ VAR
 
 	childObject : TOF_Core.IObject;
 	childAddress : PVOID;
+	elementWorkflow : IWorkflow;
 	exceptionCode : __SYSTEM.ExceptionCode;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF element = 0 THEN
+        <ST><![CDATA[IF element = 0 OR_ELSE NOT element.IsDynamicInstance THEN
 	RETURN;
+END_IF
+
+elementWorkflow := element.Workflow;
+
+IF elementWorkflow = 0 OR_ELSE elementWorkflow.SelfAddress <> THIS^.SelfAddress THEN
+	WorkflowExceptions.ThrowWorkflowAttachment(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "Dynamic element must already belong to this workflow"
+	);
 END_IF
 
 childObject := element;
 
 __TRY
-	IF NOT element.IsDynamicInstance THEN
-		RETURN;
-	END_IF
-
 	childAddress := element.SelfAddress;
 
 	IF NOT appendDynamicChildIfAbsent(childObject := childObject, address := childAddress) THEN

@@ -55,9 +55,13 @@ and [TextFileExample](../Sources/TwinCAT.OpenFramework.HowTo/FileSystem/TextFile
 | `Cancel` during stopping | Expect FALSE and a refusal diagnostic. Keep driving the current run to `STOPPED` and inspect `StopReason` / `Error` before `Reset`. |
 
 Update direct implementations of `ITask` as well as derived FBs. Rebuild and deploy Tasks, Timers, FileSystem,
-Loggers, Workflow and application libraries that reference them as a compatible set. Use the existing
-`ITaskRunAdmission` capability to expose a resource owner's recovery decision for a borrowed Workflow task.
-A failed close or a reset does not itself confirm resource readiness.
+Loggers, Workflow and application libraries that reference them as a compatible set. Override
+`Task.CheckStartPermission` (or implement `ITask.CheckStartPermission`) to expose a resource owner's recovery
+decision for `Start` and for `Reset` from `STOPPED` (including borrowed Workflow tasks). When
+`CheckStartPermission` denies permission, `Start` refuses before `OnBeforeStart`, `Reset` from `STOPPED` refuses
+while preserving `StopReason`, `HasError`, and `Error`, and `InvokeTaskActivity.OnResetting` for an `EMBEDDED`
+task remains in `ACTIVE_RESETTING` until the owner permits recovery. A failed close or a reset does not itself
+confirm resource readiness.
 
 ## Preserve results for Workflow
 

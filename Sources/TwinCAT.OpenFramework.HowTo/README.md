@@ -5,8 +5,8 @@
 The supplied 10 ms PlcTask calls MAIN, which calls SingleCycleTestExample.Execute() once per scan.
 Start with [AdditionTest.ExecuteTest](Testing/AdditionTest.TcPOU). It checks that adding 2 and 3 gives 5.
 When the PLC runs, open the SingleCycleTestExample program instance in Watch. After
-`_Runner.IsFinished` becomes TRUE, expect `_Runner.PassedTests = 1`, `_Runner.AllPassed = TRUE`
-and `_Report.IsReady = TRUE`. The reporter builds JUnit XML in memory.
+`_Runner.Finished` becomes TRUE, expect `_Runner.PassedTests = 1`, `_Runner.AllPassed = TRUE`
+and `_Report.Ready = TRUE`. The reporter builds JUnit XML in memory.
 
 To try a different row below, replace MAIN in the HowTo task's POU list with the selected program.
 Use one program per example task. Running MAIN and SingleCycleTestExample at the same time would drive
@@ -51,7 +51,7 @@ For online change and independent verification of closure see [FileSystem online
 
 ## Write and organize tests
 
-| Program | Where to read the test | Expected result after `_Runner.IsFinished` |
+| Program | Where to read the test | Expected result after `_Runner.Finished` |
 | --- | --- | --- |
 | [SingleCycleTestExample](Testing/SingleCycleTestExample.TcPOU) | [AdditionTest](Testing/AdditionTest.TcPOU) defines the assertion. [AdditionTestRunner](Testing/AdditionTestRunner.TcPOU) registers the test as its only root. | One passed test. |
 | [MultiCycleTestExample](Testing/MultiCycleTestExample.TcPOU) | [TimerDelayTest](Testing/TimerDelayTest.TcPOU) keeps its TON between calls and returns BUSY until the 20 ms delay elapses. [TimerDelayTestRunner](Testing/TimerDelayTestRunner.TcPOU) owns it. | One passed test after several scans with the supplied task period. |

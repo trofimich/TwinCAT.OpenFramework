@@ -1,0 +1,305 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="PausableTimer" Id="{f7e91d8a-4acb-4c41-88c9-7fa886884d87}" SpecialFunc="None">
+    <Declaration><![CDATA[(*
+SPDX-FileCopyrightText: © 2026 Oleksandr Tiutyk <trofimich@gmail.com>
+SPDX-License-Identifier: MIT
+License: https://opensource.org/license/mit
+*)
+
+(*!
+<summary>Extends DelayTimer with non-persistent Pause and Resume preserving remaining LTIME.</summary>
+<description>
+Reuses <c>DelayTimer</c>'s <c>Tc2_Standard.LTON</c>, <c>Elapsed</c>, <c>Triggered</c>, <c>RemainingTime</c>,
+<c>Restart</c> and <c>SetIntervalAndRestart</c>. Calling <c>Pause</c> while <c>RUNNING / PROCESSING</c> records
+the elapsed active segment into <c>_ElapsedBeforePause</c> and stops <c>LTON</c>. Calling <c>Resume</c> re-arms
+<c>LTON</c> for the remaining duration. Pause state is kept in RAM only (not persistent).
+<note type="information">
+Elapsed accumulation uses overflow-safe subtraction across the full LTIME range. Changing <c>Interval</c>
+while paused or running takes effect immediately for <c>RemainingTime</c>, <c>Resume</c> and <c>Execute</c>.
+</note>
+<h2>Usage example</h2>
+<ul>
+<li><c>cookTimer.Interval := LTIME#30S;</c></li>
+<li><c>cookTimer.Start();</c></li>
+<li><c>IF doorOpened THEN</c></li>
+<li><c>    cookTimer.Pause();</c></li>
+<li><c>ELSIF doorClosed THEN</c></li>
+<li><c>    cookTimer.Resume();</c></li>
+<li><c>END_IF</c></li>
+<li><c>cookTimer.Execute();</c></li>
+</ul>
+<seealso uri="https://github.com/trofimich/TwinCAT.OpenFramework/blob/main/Guides/Timers.md">
+Timers guide and plain-language examples
+</seealso>
+</description>
+*)
+
+{attribute 'no_explicit_call' := 'do not call this function block directly'}
+FUNCTION_BLOCK PausableTimer EXTENDS DelayTimer IMPLEMENTS IPausableTimer
+VAR_STAT
+	{attribute 'hide'}
+	_PausableTimerClassName : STRING := __POUNAME();
+END_VAR
+VAR
+	{attribute 'hide'}
+	_Interval : LTIME;
+	_ElapsedBeforePause : LTIME;
+	{attribute 'hide'}
+	_Paused : BOOL;
+END_VAR]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[]]></ST>
+    </Implementation>
+    <Folder Name="Overriden methods" Id="{cc220654-f6d7-4ccd-93db-ba1692657e84}" />
+    <Property Name="ClassName" Id="{2acf5795-8640-4e92-b265-a268969d8925}">
+      <Declaration><![CDATA[(*!
+<summary>Provides the class name of this function block.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{fe06f67f-e35a-4fa9-b9f5-a23b9be13240}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[ClassName REF= _PausableTimerClassName;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="NamespaceName" Id="{2f70efa6-c5c6-41fc-94a1-9c44c343c7c4}">
+      <Declaration><![CDATA[(*!
+<summary>Provides the library namespace used in diagnostics.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{a819ab94-ff32-4964-afe1-d833f016ae23}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[NamespaceName REF= CurrentNamespace.Name;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="SelfSize" Id="{95321492-27d6-4865-a3d9-770d608282f2}">
+      <Declaration><![CDATA[(*!
+<summary>Reports the byte size of this concrete instance.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY SelfSize : ULINT]]></Declaration>
+      <Get Name="Get" Id="{842440b6-343c-4cc9-b30e-0cfc2119299b}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[SelfSize := XSIZEOF(THIS^);]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="Paused" Id="{2ad609dd-905a-4d57-baf7-83dd54ee6543}">
+      <Declaration><![CDATA[(*!
+<summary>Reports whether timing is currently paused.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL Paused : BOOL]]></Declaration>
+      <Get Name="Get" Id="{fc72fe30-f0ba-4836-8f42-d284a621dfe0}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[Paused := _Paused;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="ElapsedTime" Id="{59732131-0f4d-495a-b76b-78f024e5aa46}">
+      <Declaration><![CDATA[(*!
+<summary>Returns accumulated active elapsed time clamped to Interval.</summary>
+<description>
+Combines completed active segments before pause with the current LTON.ET without advancing LTON.
+Uses overflow-safe subtraction across the full LTIME range.
+</description>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL ElapsedTime : LTIME]]></Declaration>
+      <Get Name="Get" Id="{96719a5b-9f60-4021-8ef9-d780360d0ec1}">
+        <Declaration><![CDATA[VAR
+	activeElapsed : LTIME;
+END_VAR]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[IF _ElapsedBeforePause >= _Interval THEN
+	ElapsedTime := _Interval;
+	RETURN;
+END_IF
+
+IF _Timer.IN THEN
+	activeElapsed := MIN(_Timer.ET, _Timer.PT);
+
+	IF activeElapsed >= _Interval - _ElapsedBeforePause THEN
+		ElapsedTime := _Interval;
+	ELSE
+		ElapsedTime := _ElapsedBeforePause + activeElapsed;
+	END_IF
+ELSE
+	ElapsedTime := _ElapsedBeforePause;
+END_IF]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="Interval" Id="{847b2ce0-8809-4529-a967-e168335fc006}">
+      <Declaration><![CDATA[(*!
+<summary>Gets or sets the target active duration.</summary>
+<description>
+Changing Interval does not reset elapsed time or start the timer.
+Pause, Resume and Execute use the updated target.
+</description>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL Interval : LTIME]]></Declaration>
+      <Get Name="Get" Id="{8f883021-59b6-4ed3-9743-738ea65cdef1}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[Interval := _Interval;]]></ST>
+        </Implementation>
+      </Get>
+      <Set Name="Set" Id="{ea1c244d-667e-4b07-b97d-d18032437b18}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[_Interval := Interval;]]></ST>
+        </Implementation>
+      </Set>
+    </Property>
+    <Method Name="Pause" Id="{60291d65-6965-4a9e-a868-8c0fe5e2b8e2}">
+      <Declaration><![CDATA[(*!
+<summary>Pauses a running timer and preserves elapsed active time.</summary>
+<description>
+Accepted only while RUNNING / PROCESSING and not paused. Evaluates active LTON, accumulates elapsed
+time clamped to Interval, disables LTON and sets Paused to TRUE.
+</description>
+*)
+METHOD FINAL Pause : BOOL
+VAR
+	activeElapsed : LTIME;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF NOT State.Running
+	OR_ELSE RunningSubstate.Stopping
+	OR_ELSE _Paused
+THEN
+	RETURN;
+END_IF
+
+IF _Timer.IN THEN
+	IF _ElapsedBeforePause < _Interval THEN
+		_Timer(IN := TRUE, PT := _Interval - _ElapsedBeforePause);
+	ELSE
+		_Timer(IN := TRUE, PT := TOF_Core.LongTimes.MIN_VALUE);
+	END_IF
+
+	activeElapsed := MIN(_Timer.ET, _Timer.PT);
+
+	IF _ElapsedBeforePause >= _Interval
+		OR_ELSE activeElapsed >= _Interval - _ElapsedBeforePause
+	THEN
+		_ElapsedBeforePause := _Interval;
+	ELSE
+		_ElapsedBeforePause := _ElapsedBeforePause + activeElapsed;
+	END_IF
+END_IF
+
+_Timer(IN := FALSE);
+_Paused := TRUE;
+Pause := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="Resume" Id="{1381d03a-3a90-4e5f-91a1-a29069622f35}">
+      <Declaration><![CDATA[(*!
+<summary>Resumes a paused timer for the remaining interval.</summary>
+<description>
+Accepted only while RUNNING / PROCESSING and paused. Re-arms LTON for the remaining positive
+duration. If already satisfied, leaves completion for the next Execute.
+</description>
+*)
+METHOD FINAL Resume : BOOL]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF NOT State.Running
+	OR_ELSE RunningSubstate.Stopping
+	OR_ELSE NOT _Paused
+THEN
+	RETURN;
+END_IF
+
+_Paused := FALSE;
+
+IF _ElapsedBeforePause < _Interval THEN
+	_Timer(IN := FALSE);
+	_Timer(IN := TRUE, PT := _Interval - _ElapsedBeforePause);
+END_IF
+
+Resume := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="OnBeforeStart" Id="{4f3e57c2-46d3-4a3d-99ce-c4d8738deab0}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(*!
+<summary>Clears pause state and anchors positive intervals at Start.</summary>
+*)
+METHOD PROTECTED OnBeforeStart]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Paused := FALSE;
+_ElapsedBeforePause := TOF_Core.LongTimes.MIN_VALUE;
+_Timer.PT := _Interval;
+
+IF _Interval = TOF_Core.LongTimes.MIN_VALUE THEN
+	_Timer(IN := FALSE);
+END_IF
+
+SUPER^.OnBeforeStart();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="OnReset" Id="{a196d4ae-f7cb-45c1-abae-b52dd5957ecf}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(*!
+<summary>Clears pause state, accumulated time and the underlying LTON.</summary>
+*)
+METHOD PROTECTED OnReset]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Paused := FALSE;
+_ElapsedBeforePause := TOF_Core.LongTimes.MIN_VALUE;
+SUPER^.OnReset();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="OnRunning" Id="{0b3f2d07-82b9-4311-a60e-3af0febfc7d6}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(*!
+<summary>Advances active timing while unpaused and completes when remaining time expires.</summary>
+<param name="stopReasonMessage">No diagnostic message is added by normal timing.</param>
+*)
+METHOD PROTECTED FINAL OnRunning : TOF_Tasks.TASK_PROCESSING_STATE
+VAR_IN_OUT
+	stopReasonMessage : TOF_Core.ERROR_MESSAGE;
+END_VAR
+VAR
+	remaining : LTIME;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _Paused THEN
+	RETURN;
+END_IF
+
+IF _ElapsedBeforePause < _Interval THEN
+	remaining := _Interval - _ElapsedBeforePause;
+END_IF
+
+_Timer(IN := TRUE, PT := remaining);
+
+IF _Timer.Q THEN
+	OnRunning := TOF_Tasks.TASK_PROCESSING_STATE.DONE;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="OnStopping" Id="{ff9c2fd0-5bc6-464d-b3d1-4cf5d7aa0a9d}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(*!
+<summary>Clears pause state and completes stopping immediately.</summary>
+<param name="stopReasonMessage">No diagnostic message is added.</param>
+*)
+METHOD PROTECTED OnStopping : TOF_Tasks.TASK_STOPPING_RESULT
+VAR_IN_OUT
+	stopReasonMessage : TOF_Core.ERROR_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Paused := FALSE;
+OnStopping := TOF_Tasks.TASK_STOPPING_RESULT.DONE;]]></ST>
+      </Implementation>
+    </Method>
+  </POU>
+</TcPlcObject>

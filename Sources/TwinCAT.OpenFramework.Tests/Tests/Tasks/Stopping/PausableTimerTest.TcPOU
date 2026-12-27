@@ -1,0 +1,433 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="PausableTimerTest" Id="{065f870f-324d-4a1d-8ed7-9750b1bbd0c4}" SpecialFunc="None">
+    <Declaration><![CDATA[(*
+SPDX-FileCopyrightText: © 2026 Oleksandr Tiutyk <trofimich@gmail.com>
+SPDX-License-Identifier: MIT
+License: https://opensource.org/license/mit
+*)
+
+(*
+Verifies PausableTimer Pause/Resume cycles, state refusals, zero interval, restarts, Reset and LTIME#60D round-trip.
+*)
+
+{attribute 'no_explicit_call' := 'do not call this function block directly'}
+{attribute 'no_assign'}
+FUNCTION_BLOCK PausableTimerTest EXTENDS TOF_Testing.MultiCycleTest
+VAR_STAT
+	{attribute 'hide'}
+	_ClassName : STRING := __POUNAME();
+END_VAR
+VAR CONSTANT
+	// Active duration exceeding total pause tolerance while remaining fast in CI.
+	INTERVAL : LTIME := LTIME#120MS;
+	// Minimum active run before each pause.
+	SEGMENT_DURATION : LTIME := LTIME#25MS;
+	// Each pause lasts half the interval so two pauses equal the full interval.
+	PAUSE_DURATION : LTIME := LTIME#60MS;
+	// Duration exceeding the 32-bit TIME limit (~49.7 days) to verify lossless LTIME storage.
+	BEYOND_TIME_INTERVAL : LTIME := LTIME#60D;
+	// Task clock counts 100 ns per tick; LTIME counts nanoseconds.
+	NANOSECONDS_PER_TICK : ULINT := 100;
+	// Allows for timer scheduling quantization (2 ms).
+	TIMING_TOLERANCE_TICKS : ULINT := 20000;
+	// Independent deadline guarding against non-progressing loops.
+	DEADLINE_TICKS : ULINT := 100000000;
+END_VAR
+VAR
+	_Timer : TOF_Timers.PausableTimer(name := "Pausable timer");
+	_Phase : PAUSABLE_TIMER_TEST_PHASE;
+	_Deadline : ULINT;
+	_SegmentStart : ULINT;
+	_PausedAt : ULINT;
+	_ActiveTicks : ULINT;
+	_FrozenElapsed : LTIME;
+	_FrozenRemaining : LTIME;
+END_VAR]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[]]></ST>
+    </Implementation>
+    <Folder Name="Overriden methods" Id="{e263bd90-930e-4373-a00b-55ec4469afd7}" />
+    <Property Name="ClassName" Id="{b43c66e7-d945-4783-a121-733b34aeefce}">
+      <Declaration><![CDATA[(* Provides the class name of this function block. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{a6f3e7c9-7a19-4b8f-8dfe-80f7c51e8518}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[ClassName REF= _ClassName;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="NamespaceName" Id="{dee4c0a8-745e-466f-8c0c-600fc7b2ebfc}">
+      <Declaration><![CDATA[(* Provides the library namespace used in diagnostics. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{69a780ac-9f35-4632-9add-537150e68893}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[NamespaceName REF= CurrentNamespace.Name;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="SelfSize" Id="{c636a408-9399-4755-a22c-504687c1ad40}">
+      <Declaration><![CDATA[(* Reports the byte size of this concrete instance. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY SelfSize : ULINT]]></Declaration>
+      <Get Name="Get" Id="{e20464e3-29eb-43b3-b984-3759572dc1fe}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[SelfSize := XSIZEOF(THIS^);]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="OnBeforeTest" Id="{8fa92a07-1d86-4675-ad79-d143915bc64d}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(* Initializes test state and independent deadline. *)
+METHOD PROTECTED OnBeforeTest]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Timeout := T#0S;
+_Phase := PAUSABLE_TIMER_TEST_PHASE.SETUP_AND_REFUSALS;
+_Deadline := Tc2_System.F_GetTaskTime() + DEADLINE_TICKS;
+_SegmentStart := 0;
+_PausedAt := 0;
+_ActiveTicks := 0;
+_FrozenElapsed := TOF_Core.LongTimes.MIN_VALUE;
+_FrozenRemaining := TOF_Core.LongTimes.MIN_VALUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="ExecuteTest" Id="{8cec8b2c-f618-4dc4-a255-741ff8288ba9}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(* Advances one deterministic step of the contract scenario. *)
+METHOD PROTECTED ExecuteTest : TOF_Testing.TEST_CYCLE_RESULT
+VAR
+	now : ULINT;
+	activeTicks : ULINT;
+	elapsedNow : LTIME;
+	remainingNow : LTIME;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.BUSY;
+now := Tc2_System.F_GetTaskTime();
+
+IF now >= _Deadline THEN
+	RecordFailure(message := "PausableTimerTest exceeded its independent deadline");
+	ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.DONE;
+	RETURN;
+END_IF
+
+CASE _Phase OF
+	PAUSABLE_TIMER_TEST_PHASE.SETUP_AND_REFUSALS:
+		Assert.ThatString(
+			actual := _Timer.ClassName,
+			message := "ClassName must identify PausableTimer"
+		).IsEqualTo(expected := 'PausableTimer');
+		Assert.ThatString(
+			actual := _Timer.NamespaceName,
+			message := "NamespaceName must identify TOF_Timers"
+		).IsEqualTo(expected := 'TOF_Timers');
+		Assert.ThatULInt(
+			actual := _Timer.SelfSize,
+			message := "SelfSize must match the concrete PausableTimer"
+		).IsEqualTo(expected := XSIZEOF(_Timer));
+
+		Assert.ThatBool(actual := _Timer.Pause(), message := "Pause must be refused while READY").IsFalse();
+		Assert.ThatBool(actual := _Timer.Resume(), message := "Resume must be refused while READY").IsFalse();
+		Assert.ThatBool(actual := _Timer.Paused, message := "READY timer must not report Paused").IsFalse();
+
+		_Timer.Interval := BEYOND_TIME_INTERVAL;
+		Assert.ThatLongTime(
+			actual := _Timer.Interval,
+			message := "LTIME#60D must round-trip without 32-bit TIME truncation"
+		).IsEqualTo(expected := BEYOND_TIME_INTERVAL);
+
+		_Timer.Interval := TOF_Core.LongTimes.MIN_VALUE;
+
+		IF NOT _Timer.Start() THEN
+			RecordFailure(message := "PausableTimer must accept Start with zero interval");
+			ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.DONE;
+			RETURN;
+		END_IF
+
+		_Timer.Execute();
+		Assert.ThatBool(
+			actual := _Timer.State.Stopped
+				AND_THEN _Timer.StopReason.WorkDone
+				AND_THEN _Timer.Succeeded
+				AND_THEN _Timer.Elapsed
+				AND_THEN _Timer.Triggered,
+			message := "Zero-interval PausableTimer must complete on its first Execute"
+		).IsTrue();
+		Assert.ThatLongTime(
+			actual := _Timer.ElapsedTime,
+			message := "Zero-interval ElapsedTime must be LTIME#0S"
+		).IsEqualTo(expected := TOF_Core.LongTimes.MIN_VALUE);
+		Assert.ThatLongTime(
+			actual := _Timer.RemainingTime,
+			message := "Zero-interval RemainingTime must be LTIME#0S"
+		).IsEqualTo(expected := TOF_Core.LongTimes.MIN_VALUE);
+		Assert.ThatBool(actual := _Timer.Pause(), message := "Pause must be refused while STOPPED").IsFalse();
+		Assert.ThatBool(actual := _Timer.Resume(), message := "Resume must be refused while STOPPED").IsFalse();
+
+		IF NOT _Timer.Reset() THEN
+			RecordFailure(message := "Completed PausableTimer must accept Reset");
+			ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.DONE;
+			RETURN;
+		END_IF
+
+		_Timer.Interval := INTERVAL;
+
+		IF NOT _Timer.Start() THEN
+			RecordFailure(message := "PausableTimer must accept Start for pause/resume cycles");
+			ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.DONE;
+			RETURN;
+		END_IF
+
+		_ActiveTicks := 0;
+		_SegmentStart := now;
+		_Phase := PAUSABLE_TIMER_TEST_PHASE.ACTIVE_SEGMENT_1;
+
+	PAUSABLE_TIMER_TEST_PHASE.ACTIVE_SEGMENT_1,
+	PAUSABLE_TIMER_TEST_PHASE.ACTIVE_SEGMENT_2:
+		_Timer.Execute();
+
+		IF NOT _Timer.State.Running THEN
+			RecordFailure(message := "PausableTimer completed before pause cycle could be exercised");
+			ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.DONE;
+			RETURN;
+		END_IF
+
+		IF now - _SegmentStart < TO_ULINT(SEGMENT_DURATION) / NANOSECONDS_PER_TICK THEN
+			RETURN;
+		END_IF
+
+		_ActiveTicks := _ActiveTicks + (now - _SegmentStart);
+		Assert.ThatBool(actual := _Timer.Pause(), message := "Pause must succeed while RUNNING").IsTrue();
+		Assert.ThatBool(actual := _Timer.Paused, message := "Paused must become TRUE after Pause").IsTrue();
+		Assert.ThatBool(actual := _Timer.Pause(), message := "Double Pause must be refused").IsFalse();
+
+		elapsedNow := _Timer.ElapsedTime;
+		remainingNow := _Timer.RemainingTime;
+		Assert.ThatLongTime(
+			actual := elapsedNow,
+			message := "Paused ElapsedTime must exceed previous frozen observation"
+		).IsGreaterThan(expected := _FrozenElapsed);
+		Assert.ThatLongTime(
+			actual := elapsedNow,
+			message := "Paused ElapsedTime must remain below Interval"
+		).IsLessThan(expected := INTERVAL);
+		Assert.ThatLongTime(
+			actual := elapsedNow + remainingNow,
+			message := "ElapsedTime + RemainingTime must equal Interval"
+		).IsEqualTo(expected := INTERVAL);
+
+		_FrozenElapsed := elapsedNow;
+		_FrozenRemaining := remainingNow;
+		_PausedAt := now;
+
+		IF _Phase = PAUSABLE_TIMER_TEST_PHASE.ACTIVE_SEGMENT_1 THEN
+			_Phase := PAUSABLE_TIMER_TEST_PHASE.PAUSED_1;
+		ELSE
+			_Phase := PAUSABLE_TIMER_TEST_PHASE.PAUSED_2;
+		END_IF
+
+	PAUSABLE_TIMER_TEST_PHASE.PAUSED_1,
+	PAUSABLE_TIMER_TEST_PHASE.PAUSED_2:
+		_Timer.Execute();
+		Assert.ThatBool(
+			actual := _Timer.State.Running AND_THEN _Timer.Paused,
+			message := "Paused timer must stay RUNNING and Paused while Execute is called"
+		).IsTrue();
+		Assert.ThatLongTime(
+			actual := _Timer.ElapsedTime,
+			message := "ElapsedTime must stay frozen during pause"
+		).IsEqualTo(expected := _FrozenElapsed);
+		Assert.ThatLongTime(
+			actual := _Timer.RemainingTime,
+			message := "RemainingTime must stay frozen during pause"
+		).IsEqualTo(expected := _FrozenRemaining);
+
+		IF now - _PausedAt < TO_ULINT(PAUSE_DURATION) / NANOSECONDS_PER_TICK THEN
+			RETURN;
+		END_IF
+
+		Assert.ThatBool(actual := _Timer.Resume(), message := "Resume must succeed while paused").IsTrue();
+		Assert.ThatBool(actual := _Timer.Paused, message := "Paused must clear after Resume").IsFalse();
+		Assert.ThatBool(actual := _Timer.Resume(), message := "Resume when not paused must be refused").IsFalse();
+		_SegmentStart := now;
+
+		IF _Phase = PAUSABLE_TIMER_TEST_PHASE.PAUSED_1 THEN
+			_Phase := PAUSABLE_TIMER_TEST_PHASE.ACTIVE_SEGMENT_2;
+		ELSE
+			_Phase := PAUSABLE_TIMER_TEST_PHASE.FINAL_SEGMENT;
+		END_IF
+
+	PAUSABLE_TIMER_TEST_PHASE.FINAL_SEGMENT:
+		_Timer.Execute();
+
+		IF NOT _Timer.State.Stopped THEN
+			RETURN;
+		END_IF
+
+		activeTicks := _ActiveTicks + (now - _SegmentStart);
+		Assert.ThatBool(
+			actual := _Timer.StopReason.WorkDone
+				AND_THEN _Timer.Succeeded
+				AND_THEN _Timer.Elapsed
+				AND_THEN _Timer.Triggered,
+			message := "Resumed PausableTimer must complete normally"
+		).IsTrue();
+		Assert.ThatLongTime(
+			actual := _Timer.ElapsedTime,
+			message := "Completed ElapsedTime must equal Interval"
+		).IsEqualTo(expected := INTERVAL);
+		Assert.ThatLongTime(
+			actual := _Timer.RemainingTime,
+			message := "Completed RemainingTime must be LTIME#0S"
+		).IsEqualTo(expected := TOF_Core.LongTimes.MIN_VALUE);
+		Assert.ThatBool(
+			actual := activeTicks + TIMING_TOLERANCE_TICKS >= TO_ULINT(INTERVAL) / NANOSECONDS_PER_TICK,
+			message := "Paused wall time must not count toward Interval"
+		).IsTrue();
+		_Phase := PAUSABLE_TIMER_TEST_PHASE.RESTART_AND_RESET;
+
+	PAUSABLE_TIMER_TEST_PHASE.RESTART_AND_RESET:
+		Assert.ThatBool(actual := _Timer.Reset(), message := "Completed timer must accept Reset").IsTrue();
+		Assert.ThatBool(actual := _Timer.Paused, message := "Reset must clear Paused").IsFalse();
+		Assert.ThatLongTime(
+			actual := _Timer.ElapsedTime,
+			message := "Reset must clear accumulated elapsed time"
+		).IsEqualTo(expected := TOF_Core.LongTimes.MIN_VALUE);
+		Assert.ThatLongTime(
+			actual := _Timer.RemainingTime,
+			message := "Reset must restore RemainingTime to Interval"
+		).IsEqualTo(expected := INTERVAL);
+
+		_Timer.Interval := BEYOND_TIME_INTERVAL;
+
+		IF NOT _Timer.Start() THEN
+			RecordFailure(message := "PausableTimer must restart with long interval");
+			ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.DONE;
+			RETURN;
+		END_IF
+
+		Assert.ThatBool(actual := _Timer.Pause(), message := "Running timer must accept Pause").IsTrue();
+		Assert.ThatBool(
+			actual := _Timer.Restart(),
+			message := "Restart must succeed while paused and reset pause state"
+		).IsTrue();
+		Assert.ThatBool(
+			actual := _Timer.State.Running AND_THEN NOT _Timer.Paused,
+			message := "Restart while paused must resume RUNNING unpaused"
+		).IsTrue();
+		Assert.ThatBool(actual := _Timer.Pause(), message := "Restarted timer must accept Pause").IsTrue();
+		Assert.ThatBool(
+			actual := _Timer.SetIntervalAndRestart(interval := TOF_Core.LongTimes.MIN_VALUE),
+			message := "SetIntervalAndRestart must succeed while paused"
+		).IsTrue();
+		Assert.ThatBool(
+			actual := _Timer.State.Running AND_THEN NOT _Timer.Paused AND_THEN NOT _Timer.Elapsed,
+			message := "SetIntervalAndRestart(0) must clear pause state and wait for Execute"
+		).IsTrue();
+		_Timer.Execute();
+		Assert.ThatBool(
+			actual := _Timer.State.Stopped AND_THEN _Timer.Succeeded AND_THEN _Timer.Triggered,
+			message := "SetIntervalAndRestart(0) must complete on first Execute"
+		).IsTrue();
+
+		IF NOT _Timer.Reset() THEN
+			RecordFailure(message := "Completed timer must accept Reset before cancel-while-paused scenario");
+			ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.DONE;
+			RETURN;
+		END_IF
+
+		_Timer.Interval := INTERVAL;
+
+		IF NOT _Timer.Start() THEN
+			RecordFailure(message := "PausableTimer must accept Start for cancel-while-paused scenario");
+			ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.DONE;
+			RETURN;
+		END_IF
+
+		_Phase := PAUSABLE_TIMER_TEST_PHASE.CANCEL_WHILE_PAUSED;
+
+	PAUSABLE_TIMER_TEST_PHASE.CANCEL_WHILE_PAUSED:
+		_Timer.Execute();
+
+		IF NOT _Timer.State.Running THEN
+			RecordFailure(message := "PausableTimer completed before Cancel while paused could be exercised");
+			ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.DONE;
+			RETURN;
+		END_IF
+
+		IF _Timer.ElapsedTime = TOF_Core.LongTimes.MIN_VALUE THEN
+			RETURN;
+		END_IF
+
+		Assert.ThatBool(
+			actual := _Timer.Pause(),
+			message := "Running timer must accept Pause before Cancel"
+		).IsTrue();
+		Assert.ThatBool(actual := _Timer.Paused, message := "Paused must be TRUE before Cancel").IsTrue();
+		_FrozenElapsed := _Timer.ElapsedTime;
+		_FrozenRemaining := _Timer.RemainingTime;
+		Assert.ThatLongTime(
+			actual := _FrozenElapsed,
+			message := "Paused ElapsedTime before Cancel must be positive"
+		).IsGreaterThan(expected := TOF_Core.LongTimes.MIN_VALUE);
+		Assert.ThatLongTime(
+			actual := _FrozenElapsed + _FrozenRemaining,
+			message := "Paused ElapsedTime + RemainingTime before Cancel must equal Interval"
+		).IsEqualTo(expected := INTERVAL);
+
+		Assert.ThatBool(
+			actual := _Timer.Cancel(),
+			message := "Paused timer must accept Cancel"
+		).IsTrue();
+		_Timer.Execute();
+		Assert.ThatBool(
+			actual := _Timer.State.Stopped
+				AND_THEN _Timer.StopReason.ExternalCancel
+				AND_THEN NOT _Timer.Succeeded
+				AND_THEN NOT _Timer.HasError
+				AND_THEN NOT _Timer.Paused,
+			message := "Cancel while paused must reach STOPPED with Paused cleared by OnStopping"
+		).IsTrue();
+		Assert.ThatLongTime(
+			actual := _Timer.ElapsedTime,
+			message := "Cancel while paused must preserve ElapsedTime until Reset"
+		).IsEqualTo(expected := _FrozenElapsed);
+		Assert.ThatLongTime(
+			actual := _Timer.RemainingTime,
+			message := "Cancel while paused must preserve RemainingTime until Reset"
+		).IsEqualTo(expected := _FrozenRemaining);
+		Assert.ThatBool(
+			actual := _Timer.Reset(),
+			message := "Cancelled paused timer must accept Reset"
+		).IsTrue();
+		Assert.ThatBool(
+			actual := _Timer.State.Ready AND_THEN NOT _Timer.Paused,
+			message := "Reset after Cancel while paused must restore READY and keep Paused FALSE"
+		).IsTrue();
+		Assert.ThatLongTime(
+			actual := _Timer.ElapsedTime,
+			message := "Reset after Cancel while paused must clear ElapsedTime"
+		).IsEqualTo(expected := TOF_Core.LongTimes.MIN_VALUE);
+		Assert.ThatLongTime(
+			actual := _Timer.RemainingTime,
+			message := "Reset after Cancel while paused must restore RemainingTime to Interval"
+		).IsEqualTo(expected := INTERVAL);
+		ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.DONE;
+END_CASE]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="OnAfterTest" Id="{e460426d-18dd-4dd0-9ce2-19c00c944742}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(* Returns the owned timer to READY before reporting the result. *)
+METHOD PROTECTED OnAfterTest]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[Assert.ThatBool(
+	actual := PrepareTimerTestForReuse(timer := _Timer),
+	message := "The pausable timer must return to READY after cleanup"
+).IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+  </POU>
+</TcPlcObject>

@@ -13,6 +13,8 @@
   post-exception state if execution continues (catching alone does not restore invariants).
 - `__TRY ... __FINALLY ... __ENDTRY` requires `__CATCH` to compile, and `__FINALLY` is skipped if `__CATCH` raises a
   secondary exception.
+- On structured exception unwind from a `METHOD`, TwinCAT does not copy `VAR_OUTPUT` (`=>`) parameters back to the
+  caller; contracts and callers must not rely on `VAR_OUTPUT` values when an exception is thrown.
 
 ### Try Methods and Terminal OOM
 
@@ -55,6 +57,8 @@
 
 ### Memory and Ownership
 
+- Keep dynamic allocation and per-cycle execution time bounded (PLC determinism: no unbounded loops, recursion, or
+  cyclic heap churn).
 - TwinCAT skips `FB_exit` for intermediate stack FBs when an exception escapes their method (CODESYS CDS-94841). Keep a
   cleanup-dependent local FB only when catching all escaping exceptions; otherwise store it in a persistent FB/`PROGRAM`
   field or managed heap storage, restricting locals to passive types (`ERROR_MESSAGE`) or FBs with trivial `FB_exit`.
@@ -107,6 +111,9 @@
 
 ### Compiler and Typing Rules
 
+- A public `INTERFACE` can declare `METHOD INTERNAL` and `PROPERTY INTERNAL`. These members are callable through the
+  interface within its library. See `IFileContentTask.SetFileContentManager` for the method pattern. Check visibility
+  through the concrete FB separately when the operation must be restricted to the library.
 - Match signatures of implemented interface and overridden base members exactly, including parameter names, types, and
   sections (see Lifecycle Methods for derived `FB_init`).
 - Do not redeclare fields already defined in a base FB (notably `_ClassName`).
@@ -134,6 +141,8 @@
   above 255 characters; preserve existing by-reference API signatures.
 - An out-of-range literal passed to a subrange parameter (`DINT_INDEX`) fails at compile time; to test a runtime guard,
   assign the invalid value to a local of the underlying integer type and pass that local.
+- `TO_UXINT` is not defined in Build 4026 (`C0046`); convert `PVOID` / pointer addresses via `TO_ULINT(...)` into
+  `ULINT` locals (consistent with `Object.GetHashCode`).
 - `TO_STRING` / `TO_WSTRING` return 80 characters for short results and 255 for longer ones, never more; they truncate
   only beyond 255, so `STRING(255)` / `WSTRING(255)` values convert without loss.
 - `STRING` and `WSTRING` variables (including `VAR_IN_OUT`, `VAR_IN_OUT CONSTANT`, and `REFERENCE TO STRING` /
@@ -169,9 +178,12 @@ Group non-public (`PRIVATE`, `PROTECTED`, `INTERNAL`) methods/properties per rol
   folders). Place each object in its subsystem folder and register
   `<Compile Include="relative\path"><SubType>Code</SubType></Compile>` (plus `<Folder Include="...">` for new folders)
   in `.plcproj`.
-- Preserve Referenced Library entries in `.plcproj`: keep square brackets in `Resolution` and `DefaultResolution`
-  (project references) and do not alter library identity, `VirtualLibrary`, `PlaceholderReference`, or
-  `PlaceholderResolution` without explicit instruction.
+- In `.plcproj`, agents may only add, remove, or rename `<Compile>` and `<Folder>` entries in place. Never touch
+  library reference sections (`<PlaceholderReference>`, `<PlaceholderResolution>`, `<LibraryReference>`,
+  `<ProjectReference>`) or `<PropertyGroup>` library identity metadata (`<LibraryReferences>`, `<VirtualLibrary>`,
+  `<Placeholder>`, `<DefaultNamespace>`, `<Title>`, `<Company>`, `<ProjectVersion>`,
+  `<LanguageModelAttributeForLibrary>`) without explicit owner instruction; always keep square brackets `[...]` in
+  `Resolution` and `DefaultResolution` for Referenced Libraries (`Test-TwinCatFiles.ps1` enforces this against `HEAD`).
 - Preserve `Disabled` attributes on `<Project>` nodes in `.tsproj` and project `.Build.0` entries in `.sln` (for all
   configurations); do not modify, regenerate, or re-save `.tsproj`/`.sln` without explicit instruction.
 - Actual library resolution differs from source files, and valid XML does not imply ST compilation.

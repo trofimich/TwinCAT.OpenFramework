@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="FileContentTask" Id="{e0edebf6-69ee-43f1-b0cd-ddf0e5a3f8d2}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -8,35 +8,32 @@ License: https://opensource.org/license/mit
 *)
 
 (*!
-<summary>Base for a file-content operation borrowing a manager-owned file resource.</summary>
+<summary>Base for a queued file-content operation bound to a FileContentManager.</summary>
 <description>
-Queue membership and resource binding do not transfer ownership. One owner drives the task. Keep the resource
-owner alive while using its binding; an assigned reference alone does not prove acquisition. The manager
-acquires the file before child execution and waits for child stopping before release. Removing a child from a
-queue does not clear the binding. Reset from STOPPED clears it; READY Reset is a no-op. A removed READY child
-must explicitly call ClearFileBinding or be re-enqueued on another manager before the old owner is destroyed.
-Descendants overriding OnReset
-must preserve binding cleanup. Descendants must finish native pending I/O during stopping before allowing the
-parent to release the resource. Do not mutate borrowed resource data.
+Queue membership and binding transfer no ownership. One owner drives the task. Keep the manager alive while
+using its binding. The manager acquires the file before child execution and waits for child stopping before
+release. Remove a child from the queue before clearing its binding or rebinding. Reset from STOPPED clears
+the binding; READY Reset is a no-op. Before destroying the previous manager, call ClearFileBinding on a removed
+READY child or enqueue it on another manager. Overrides of OnReset must preserve binding cleanup.
+Descendants must finish pending native I/O during stopping before the manager can release the file.
 </description>
 *)
 
-FUNCTION_BLOCK ABSTRACT FileContentTask EXTENDS TOF_Tasks.Task IMPLEMENTS IFileContentTask, IFileHandleResourceBindingTarget
+FUNCTION_BLOCK ABSTRACT FileContentTask EXTENDS TOF_Tasks.Task IMPLEMENTS IFileContentTask
 VAR
-	{attribute 'hide'}
-	_FileHandleResource : REFERENCE TO FileHandleResource;
+	_FileContentManager : REFERENCE TO FileContentManager;
 END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
     </Implementation>
     <Folder Name="Overriden methods" Id="{82ef782c-3b4a-42cb-882a-9ac933c30b73}" />
-    <Folder Name="Service members" Id="{d7853931-66e1-4777-86af-808ad943db06}" />
+    <Folder Name="Service methods" Id="{d7853931-66e1-4777-86af-808ad943db06}" />
     <Property Name="AmsNetId" Id="{ea169d19-fc59-4e8e-bfd6-f05e2562e2f5}">
       <Declaration><![CDATA[(*!
-<summary>Reads the ADS target from the current borrowed resource binding.</summary>
+<summary>Reads the ADS target from the bound manager.</summary>
 <description>
 Returns an empty string when unbound. Configure the owning manager to select the target; access requires
-keeping the resource owner alive.
+keeping the manager alive.
 </description>
 *)
 {attribute 'monitoring' := 'call'}
@@ -44,19 +41,36 @@ PROPERTY FINAL AmsNetId : Tc2_System.T_AmsNetID]]></Declaration>
       <Get Name="Get" Id="{75d6b396-2e53-497e-98ab-b2564567cddb}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[IF __ISVALIDREF(_FileHandleResource) THEN
-	AmsNetId := _FileHandleResource.AmsNetId;
+          <ST><![CDATA[IF __ISVALIDREF(_FileContentManager) THEN
+	AmsNetId := _FileContentManager.AmsNetId;
 END_IF]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="BoundToFile" Id="{20f354c1-d617-4391-ab8d-800446ed4e65}">
+      <Declaration><![CDATA[(*!
+<summary>Reports whether this operation is bound to a file-content manager.</summary>
+<description>
+Returns TRUE while a manager reference is assigned. It reports the binding only; the file can be closed
+and the caller must keep the manager alive.
+</description>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL BoundToFile : BOOL]]></Declaration>
+      <Get Name="Get" Id="{f772d4e8-c256-4613-971e-649e05cf8df1}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[BoundToFile := __ISVALIDREF(_FileContentManager);]]></ST>
         </Implementation>
       </Get>
     </Property>
     <Method Name="ClearFileBinding" Id="{cbae986d-298d-4f65-a374-5d088494221f}">
       <Declaration><![CDATA[(*!
-<summary>Clears any borrowed file resource binding while the task is READY; otherwise throws.</summary>
+<summary>Clears the manager binding in READY state; otherwise raises InvalidStateException.</summary>
 <description>
 Reset a STOPPED task before clearing or rebinding. Remove the task from any queue before calling; READY alone
 does not mean it is unqueued. Queue removal does not clear this binding and READY Reset is a no-op; call
-ClearFileBinding explicitly on a removed READY task before destroying the old resource owner.
+ClearFileBinding explicitly on a removed READY task before destroying the previous manager.
 </description>
 *)
 METHOD FINAL ClearFileBinding]]></Declaration>
@@ -71,12 +85,12 @@ METHOD FINAL ClearFileBinding]]></Declaration>
 	);
 END_IF
 
-_FileHandleResource REF= 0;]]></ST>
+_FileContentManager REF= 0;]]></ST>
       </Implementation>
     </Method>
     <Property Name="FileHandle" Id="{82868fbc-d80b-4342-95ff-b87334c6f19e}">
       <Declaration><![CDATA[(*!
-<summary>Reads the handle through the current borrowed resource binding.</summary>
+<summary>Reads the native handle from the bound manager.</summary>
 <description>
 Returns zero when unbound or when the manager no longer holds a logical handle. Only the owning manager
 may drive operations that use the handle. Do not cache it across runs.
@@ -87,34 +101,18 @@ PROPERTY FINAL FileHandle : UINT]]></Declaration>
       <Get Name="Get" Id="{00add956-e3ac-47c9-87bd-7a30ec1b127b}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[IF __ISVALIDREF(_FileHandleResource) THEN
-	FileHandle := _FileHandleResource.FileHandle;
-END_IF]]></ST>
-        </Implementation>
-      </Get>
-    </Property>
-    <Property Name="FileHandleResource" Id="{c52cc722-ac4c-47b4-8498-e198fd105426}" FolderPath="Service members\">
-      <Declaration><![CDATA[(*
-Exposes the internal borrowed resource binding for diagnostics within this library.
-Returns an invalid reference when unbound. The owner must remain alive throughout access.
-*)
-{attribute 'monitoring' := 'call'}
-PROPERTY INTERNAL FINAL FileHandleResource : REFERENCE TO FileHandleResource]]></Declaration>
-      <Get Name="Get" Id="{52221dfa-f446-4fac-997a-fb4bbce2f4fa}">
-        <Declaration><![CDATA[]]></Declaration>
-        <Implementation>
-          <ST><![CDATA[IF __ISVALIDREF(_FileHandleResource) THEN
-	FileHandleResource REF= _FileHandleResource;
+          <ST><![CDATA[IF __ISVALIDREF(_FileContentManager) THEN
+	FileHandle := _FileContentManager.FileHandle;
 END_IF]]></ST>
         </Implementation>
       </Get>
     </Property>
     <Property Name="FilePath" Id="{5eefa187-b2a6-4167-b37b-7a1237013146}">
       <Declaration><![CDATA[(*!
-<summary>Copies the file path from the current resource binding.</summary>
+<summary>Copies the configured file path from the bound manager.</summary>
 <description>
-Returns the default empty string when unbound. Reading requires the resource owner to remain alive; the path
-is configuration and does not prove acquisition.
+Returns an empty string when unbound. Reading requires keeping the manager alive. The path is available
+before file acquisition.
 </description>
 *)
 {attribute 'monitoring' := 'call'}
@@ -122,32 +120,15 @@ PROPERTY FINAL FilePath : Tc2_System.T_MaxString]]></Declaration>
       <Get Name="Get" Id="{b73f03f2-fbb8-4ef6-a600-eed689f598d3}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[IF __ISVALIDREF(_FileHandleResource) THEN
-	FilePath := _FileHandleResource.FilePath;
+          <ST><![CDATA[IF __ISVALIDREF(_FileContentManager) THEN
+	FilePath := _FileContentManager.FilePath;
 END_IF]]></ST>
-        </Implementation>
-      </Get>
-    </Property>
-    <Property Name="IsBoundToFile" Id="{20f354c1-d617-4391-ab8d-800446ed4e65}">
-      <Declaration><![CDATA[(*!
-<summary>Reports whether a manager file resource is currently bound to this operation.</summary>
-<description>
-Returns TRUE after queue binding until ClearFileBinding or STOPPED Reset clears it. TRUE means a resource
-view is attached, not that the file is open or that the owner remains alive.
-</description>
-*)
-{attribute 'monitoring' := 'call'}
-PROPERTY FINAL IsBoundToFile : BOOL]]></Declaration>
-      <Get Name="Get" Id="{f772d4e8-c256-4613-971e-649e05cf8df1}">
-        <Declaration><![CDATA[]]></Declaration>
-        <Implementation>
-          <ST><![CDATA[IsBoundToFile := __ISVALIDREF(_FileHandleResource);]]></ST>
         </Implementation>
       </Get>
     </Property>
     <Method Name="OnReset" Id="{70ecd019-b2a8-415c-801a-36b22151de6e}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(*!
-<summary>Clears the borrowed resource binding when a STOPPED child is reset.</summary>
+<summary>Clears the manager binding when a STOPPED child is reset.</summary>
 <description>
 Base Reset does not call this hook in READY. Overriding descendants must preserve this cleanup; it neither
 closes the file nor removes the task from any queue.
@@ -155,21 +136,14 @@ closes the file nor removes the task from any queue.
 *)
 METHOD PROTECTED OnReset ]]></Declaration>
       <Implementation>
-        <ST><![CDATA[_FileHandleResource REF= 0;]]></ST>
+        <ST><![CDATA[_FileContentManager REF= 0;]]></ST>
       </Implementation>
     </Method>
-    <Method Name="SetFileHandleResource" Id="{ae64e717-44da-42dc-b4c5-bc1e2b25543b}">
-      <Declaration><![CDATA[(*!
-<summary>Binds, replaces or clears the borrowed manager-owned file-handle resource in READY state.</summary>
-<description>
-Used by $FileContentManager.Enqueue; raises InvalidStateException outside READY. An invalid reference clears
-the binding. Reset a STOPPED task before rebinding.
-</description>
-<param name="fileHandleResource">Manager-owned handle view to borrow, or an invalid reference to clear.</param>
-*)
-METHOD FINAL SetFileHandleResource
+    <Method Name="SetFileContentManager" Id="{ae64e717-44da-42dc-b4c5-bc1e2b25543b}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Sets the borrowed manager reference in READY; otherwise raises InvalidStateException. *)
+METHOD FINAL SetFileContentManager
 VAR_INPUT
-	fileHandleResource : REFERENCE TO FileHandleResource;
+	fileContentManager : REFERENCE TO FileContentManager;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF NOT State.Ready THEN
@@ -178,15 +152,11 @@ END_VAR]]></Declaration>
 		sourceClassName := ClassName,
 		sourcePOUName := __POUNAME(),
 		sourcePosition := __POSITION(),
-		message := "FileHandleResource can only be assigned in READY state"
+		message := "File binding can only be assigned in READY state"
 	);
 END_IF
 
-IF __ISVALIDREF(fileHandleResource) THEN
-	_FileHandleResource REF= fileHandleResource;
-ELSE
-	_FileHandleResource REF= 0;
-END_IF]]></ST>
+_FileContentManager REF= fileContentManager;]]></ST>
       </Implementation>
     </Method>
     <Property Name="Timeout" Id="{b3334de9-562b-4b05-996c-bb7c42bd5ba7}">

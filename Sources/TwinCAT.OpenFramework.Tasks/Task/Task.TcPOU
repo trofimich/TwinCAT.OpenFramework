@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="Task" Id="{4f3cf4ac-1772-4e42-a725-ba88b4bb1e14}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -20,9 +20,10 @@ stopping step for the next Execute.
 <h2>Diagnostics and the task boundary</h2>
 <p>Ordinary work and stopping exceptions are converted into <c>Error</c> diagnostics where handled, while
 uncaught <c>OnStopping</c> exceptions end stopping immediately without automatic retry. If obtaining an
-exception message fails, phase-specific fallback text preserves the failure record and transition. Preparation
-and reset use the same fallback policy for refusal. Task itself does not emit logs to LogManager; callers
-observe outcomes through State, StopReason, HasError, Error, Succeeded, and control refusal reasons.
+exception message fails, phase-specific fallback text preserves the failure record and transition. Start
+permission, preparation, and reset use the same fallback policy for refusal. Task itself does not emit logs
+to LogManager; callers observe outcomes through State, StopReason, HasError, Error, Succeeded, and control
+refusal reasons.
 This is not a universal no-throw boundary. The caller still provides exception cleanup and terminal
 allocation-failure checks at its PLC task boundary.</p>
 </description>
@@ -77,8 +78,8 @@ METHOD FINAL Cancel : BOOL
 VAR_OUTPUT
 	refuseReason : TOF_Core.ERROR_MESSAGE;
 END_VAR
-VAR
-	cancelMessage : TOF_Core.ERROR_MESSAGE := "Cancelled by external logic";
+VAR CONSTANT
+	CANCEL_MESSAGE : TOF_Core.ERROR_MESSAGE := "Cancelled by external logic";
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF _State <> TASK_STATE.RUNNING THEN
@@ -97,10 +98,29 @@ IF _RunningSubstate <> TASK_RUNNING_SUBSTATE.PROCESSING THEN
 	RETURN;
 END_IF
 
-enterStopping(stopReason := TASK_STOP_REASON.EXTERNAL_CANCEL, stopReasonMessage := cancelMessage);
+enterStopping(stopReason := TASK_STOP_REASON.EXTERNAL_CANCEL, stopReasonMessage := CANCEL_MESSAGE);
 
 Cancel := TRUE;	
 ]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="CheckStartPermission" Id="{0adc0206-c96a-4ad1-a409-dcc02d863953}">
+      <Declaration><![CDATA[(*!
+<summary>Reports whether this task is currently permitted to start or reset from STOPPED.</summary>
+<description>
+Read-only, non-throwing permission check independent of <c>State.Ready</c>. The base implementation returns
+<c>TRUE</c>. Override to deny <c>Start</c> and <c>Reset</c> from <c>STOPPED</c> until the owning resource or
+provider explicitly confirms recovery. <c>Reset</c> does not reopen permission. Do not mutate task state or
+reenter task orchestration.
+</description>
+<param name="refuseReason">Reason for refusal; meaningful when the method returns FALSE.</param>
+*)
+METHOD CheckStartPermission : BOOL
+VAR_OUTPUT
+	refuseReason : TOF_Core.ERROR_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[CheckStartPermission := TRUE;]]></ST>
       </Implementation>
     </Method>
     <Method Name="clearRunState" Id="{a20bb8cb-a136-4233-8024-86c7c15693db}" FolderPath="Service methods\">
@@ -317,25 +337,23 @@ VAR_IN_OUT CONSTANT
 END_VAR
 VAR
 	exception : TOF_Core.IException;
-	exceptionMessage : TOF_Core.ERROR_MESSAGE;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[getExceptionMessageOrFallback := fallbackMessage;
-
-__TRY
+        <ST><![CDATA[__TRY
 	exception := TOF_Core.ExceptionManager.GetLastException(
 		exceptionCode := exceptionCode,
 		catchPointNamespaceName := NamespaceName,
 		catchPointPOUName := catchPointPOUName,
 		catchPointPosition := catchPointPosition
 	);
-	exceptionMessage := exception.GetMessage();
+	getExceptionMessageOrFallback := exception.GetMessage();
 
-	IF exceptionMessage <> TOF_Core.WideStrings.EMPTY THEN
-		getExceptionMessageOrFallback := exceptionMessage;
+	IF getExceptionMessageOrFallback = TOF_Core.WideStrings.EMPTY THEN
+		getExceptionMessageOrFallback := fallbackMessage;
 	END_IF
 __CATCH
-	// Keep the fallback text and any terminal allocation-failure latch.
+	// Restore the fallback text and keep any terminal allocation-failure latch.
+	getExceptionMessageOrFallback := fallbackMessage;
 __ENDTRY]]></ST>
       </Implementation>
     </Method>
@@ -726,10 +744,12 @@ _Error.Merge(source := newError);]]></ST>
 <summary>Prepares a stopped task for reuse.</summary>
 <description>
 READY returns TRUE without callbacks or clearing state. RUNNING refuses reset without modifying StopReason or
-Error; cancel and drive Execute to STOPPED first. In STOPPED, OnReset must succeed before base state returns
-to READY and StopReason and Error are cleared. Partial callback effects are not rolled back on refusal, and
-refusal preserves StopReason and Error. Failure to obtain a callback exception's message uses fixed refusal
-text; terminal allocation failure still requires the caller's task-boundary check.
+Error; cancel and drive Execute to STOPPED first. In STOPPED, $CheckStartPermission and OnReset must both
+succeed before base state returns to READY and StopReason and Error are cleared. Reset does not reopen a
+denied permission. Partial callback effects are not rolled back on refusal, and refusal preserves StopReason,
+HasError, and Error. If $CheckStartPermission returns FALSE with an empty reason or throws, or if obtaining
+a callback exception's message fails, fixed refusal text is returned; terminal allocation failure still
+requires the caller's task-boundary check.
 </description>
 <param name="refuseReason">Reason for refusal; meaningful when the method returns FALSE.</param>
 *)
@@ -755,7 +775,11 @@ IF _State <> TASK_STATE.STOPPED THEN
 	);
 	RETURN;
 END_IF
-	
+
+IF NOT safeCallCheckStartPermission(refuseReason := refuseReason) THEN
+	RETURN;
+END_IF
+
 IF safeCallOnReset(refuseReason := refuseReason) THEN
 	transitionToState(newState := TASK_STATE.READY);
 	clearRunState();
@@ -780,6 +804,45 @@ PROPERTY FINAL RunningSubstate : REFERENCE TO TaskRunningSubstate]]></Declaratio
         </Implementation>
       </Get>
     </Property>
+    <Method Name="safeCallCheckStartPermission" Id="{e03afeaa-9895-4aed-a10a-680849525415}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Invokes CheckStartPermission and converts a false return or callback exception to refusal.
+
+Returns TRUE when CheckStartPermission returns TRUE normally. On FALSE, copies its message to refuseReason
+or uses fixed fallback text if empty. On exception, formats refuseReason with fixed fallback text if
+obtaining the exception message raises or is empty. Does not clear terminal allocation failure; the caller's
+fatal boundary remains required.
+
+refuseReason — Receives refusal diagnostics when permission is denied or throws.
+*)
+METHOD PRIVATE safeCallCheckStartPermission : BOOL
+VAR_IN_OUT
+	refuseReason : TOF_Core.ERROR_MESSAGE;
+END_VAR
+VAR
+	exceptionCode : __SYSTEM.ExceptionCode;
+END_VAR
+VAR CONSTANT
+	FALLBACK_MESSAGE : TOF_Core.ERROR_MESSAGE := "Task start permission denied";
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[__TRY
+	IF CheckStartPermission(refuseReason => refuseReason) THEN
+		refuseReason := TOF_Core.WideStrings.EMPTY;
+		safeCallCheckStartPermission := TRUE;
+	ELSIF refuseReason = TOF_Core.WideStrings.EMPTY THEN
+		refuseReason := FALLBACK_MESSAGE;
+	END_IF
+__CATCH(exceptionCode)
+	refuseReason := getExceptionMessageOrFallback(
+		exceptionCode := exceptionCode,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION(),
+		fallbackMessage := FALLBACK_MESSAGE
+	);
+__ENDTRY]]></ST>
+      </Implementation>
+    </Method>
     <Method Name="safeCallOnBeforeStart" Id="{4d5ec1be-1747-41c1-b234-c3cc18f33f59}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
 Invokes start preparation and converts a callback exception to refusal.
@@ -796,7 +859,9 @@ VAR_IN_OUT
 END_VAR
 VAR
 	exceptionCode : __SYSTEM.ExceptionCode;
-	fallbackMessage : TOF_Core.ERROR_MESSAGE := "Task start preparation failed";
+END_VAR
+VAR CONSTANT
+	FALLBACK_MESSAGE : TOF_Core.ERROR_MESSAGE := "Task start preparation failed";
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[__TRY
@@ -808,7 +873,7 @@ __CATCH(exceptionCode)
 		exceptionCode := exceptionCode,
 		catchPointPOUName := __POUNAME(),
 		catchPointPosition := __POSITION(),
-		fallbackMessage := fallbackMessage
+		fallbackMessage := FALLBACK_MESSAGE
 	);
 __ENDTRY]]></ST>
       </Implementation>
@@ -829,7 +894,9 @@ VAR_IN_OUT
 END_VAR
 VAR
 	exceptionCode : __SYSTEM.ExceptionCode;
-	fallbackMessage : TOF_Core.ERROR_MESSAGE := "Task reset failed";
+END_VAR
+VAR CONSTANT
+	FALLBACK_MESSAGE : TOF_Core.ERROR_MESSAGE := "Task reset failed";
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[__TRY
@@ -841,7 +908,7 @@ __CATCH(exceptionCode)
 		exceptionCode := exceptionCode,
 		catchPointPOUName := __POUNAME(),
 		catchPointPosition := __POSITION(),
-		fallbackMessage := fallbackMessage
+		fallbackMessage := FALLBACK_MESSAGE
 	);
 __ENDTRY]]></ST>
       </Implementation>
@@ -850,11 +917,12 @@ __ENDTRY]]></ST>
       <Declaration><![CDATA[(*!
 <summary>Starts a prepared task in READY.</summary>
 <description>
-Returns TRUE after OnBeforeStart succeeds, StopReason/Error are cleared, and RUNNING is established; work is
-advanced by subsequent Execute calls. An ineligible state or a caught preparation failure returns FALSE with
-refuseReason and leaves StopReason and Error unchanged. Callback effects are not rolled back. Failure to obtain
-a callback exception's message uses fixed refusal text; terminal allocation failure still requires the
-caller's task-boundary check.
+Returns TRUE after $CheckStartPermission and OnBeforeStart succeed, StopReason/Error are cleared, and RUNNING
+is established; work is advanced by subsequent Execute calls. An ineligible state, denied permission, or a
+caught callback failure returns FALSE with refuseReason without modifying StopReason and Error. On permission
+denial or exception, OnBeforeStart is not called. Callback effects are not rolled back. Empty denial reasons
+and failures to obtain a callback exception's message use fixed refusal text; terminal allocation failure
+still requires the caller's task-boundary check.
 </description>
 <param name="refuseReason">Reason for refusal; meaningful when the method returns FALSE.</param>
 *)
@@ -871,6 +939,10 @@ END_VAR]]></Declaration>
 		TO_WSTRING(_State),
 		"'"
 	);
+	RETURN;
+END_IF
+
+IF NOT safeCallCheckStartPermission(refuseReason := refuseReason) THEN
 	RETURN;
 END_IF
 

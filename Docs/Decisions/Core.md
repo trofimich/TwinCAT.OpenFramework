@@ -1,5 +1,65 @@
 # Core: agreed decisions
 
+<a id="serialization-api-naming-unification-2026-12-28"></a>
+
+## 2026-12-28. Serialization API naming unification (`ISerializationReader`, `TOF_JSON`)
+
+With owner approval (2026-12-28), serialization method names and terminology were unified across `TOF_Core` and
+`TOF_JSON` without changing runtime behavior, error codes, diagnostics, or ownership contracts:
+
+- `TOF_Core.ISerializationReader.GetItem` -> `GetArrayElement` and `GetArraySize` -> `GetArrayLength` (preserving
+  member GUIDs); DocGen terminology on `ISerializationWriter` and `JsonSerializationWriter` aligned to `array` /
+  `array elements`.
+- `TOF_JSON.JsonSerializationReader.Parse` -> `ParseDocument` and `TOF_JSON.JsonSerializationWriter.Serialize` ->
+  `WriteDocument` (preserving member GUIDs; `ISerializable.Serialize` and `AutomaticJsonSerializer.Serialize` are
+  unchanged).
+- Internal `TOF_JSON.JsonDatatypes.ToDatatypeName` -> `FindDatatypeName` (preserving member GUID).
+
+Compatibility (breaking change): external callers must update to the renamed methods and rebuild in dependency order
+(`TOF_Core` -> `TOF_JSON`, `TOF_Workflow` -> downstream projects).
+
+<a id="core-json-wave2-defects-2026-12-27"></a>
+
+## 2026-12-27. Wave 2 Core/JSON safety contracts (`LinearRamp`, `ReplaceInSource*`, `JsonSerializationReader`)
+
+With owner approval (2026-12-27):
+
+- **`LinearRamp` (`{attribute 'no_assign'}`):** Bitwise assignment of `LinearRamp` is disabled at compile time
+  (`C0540`) because `_CurrentValueReference` aliases `_LocalCurrentValue` or an external target and `FB_reinit`
+  rebinds only on Online Change relocation (matches [FB assignment](#fb-assignment-2026-11-29)).
+- **`Strings` / `WideStrings` (`ReplaceInSource*` / `TryReplaceInSource*`):**
+  - Buffer overlap between `sourceString` and `oldSubstring` or `newSubstring` (checked with overflow-free `ULINT`
+    arithmetic in `PRIVATE buffersOverlap` before any writes and before the empty-`oldSubstring` early return)
+    fails atomically with `sourceString` unchanged (`NotSupportedException` for `ReplaceInSource*`, `FALSE` with
+    `replacementCount = 0` for `TryReplaceInSource*`). Invalid `sourceString` descriptors (`pValue = 0` or
+    `diSize < CHAR_SIZE`) are rejected before writing (`TargetVariableMemoryOverflowException` / `FALSE` with
+    `replacementCount = 0`).
+  - When `maxReplacements = 0` and a 65,536th replacement would overflow `replacementCount : UINT`
+    (`UnsignedInt16.MAX_VALUE`), `InternalReplaceInSource` stops before applying that replacement, leaving 65,535
+    valid NUL-terminated replacements (`NotSupportedException` for `ReplaceInSource*`, `FALSE` with
+    `replacementCount = 65535` for `TryReplaceInSource*`).
+  - **Confirmed Build 4026 runtime behavior (`VAR_OUTPUT` unwind):** When a TwinCAT `METHOD` raises an exception
+    (`__TRY`/`__CATCH` unwind), TwinCAT does not copy `VAR_OUTPUT` (`=>`) arguments back to the caller's variables
+    (confirmed on `StringsTest/ReplaceInSource` and `WideStringsTest/ReplaceInSource`). Consequently,
+    `TryReplaceInSource*` reports `replacementCount` on failure, whereas `ReplaceInSource*` throws and leaves the
+    caller's `replacementCount` variable unchanged.
+- **`TOF_JSON.JsonSerializationReader.ReadValue` (`TYPE_STRING`):** Rejects embedded NUL (`\u0000`) escapes before
+  calling `_Parser.CopyString` (leaving the destination buffer unchanged) via shared `PRIVATE` helper
+  `throwIfContainsNullEscape`, and validates `copiedSize = domStringSize` and
+  `Strings.GetBoundedLength(address := data, capacity := size) + CHAR_SIZE = copiedSize` after copying. Failures
+  raise `StandardException` (`JsonErrorCodes.INVALID_ARGUMENT`, `'Invalid JSON configuration: parse failure'`),
+  matching `TYPE_WSTRING`, while preserving the existing `'CopyString failed for ...'` diagnostic when
+  `CopyString` returns `0`.
+
+<a id="core-timeout-exception-ltime-2026-12-27"></a>
+
+## 2026-12-27. Migrating `ITimeoutException` and `Exceptions.ThrowTimeout` to `LTIME`
+
+With owner approval, `timeoutValue` on `ITimeoutException.Throw`, `TimeoutException.Throw`, and
+`Exceptions.ThrowTimeout` was migrated from `TIME` to `LTIME` to match the `LTIME` migration across `TOF_Timers`,
+`TOF_Workflow`, and `TOF_Automation`. Direct callers passing `TIME` literals rely on IEC widening or should update
+to `LTIME` (Build 4026 compiler/SA warning behavior is queued for verification in `Audit/VALIDATION.md`).
+
 ## Plan step 1 summary — 2026-11-24
 
 Reference contracts for the dependent libraries: `GENERIC_VALUE` copies the descriptor, and the operation determines
@@ -574,13 +634,13 @@ and `EventLogger\Alarm\` hierarchies with non-overlapping configuration lifecycl
 
 | Type | Agreed contract |
 | --- | --- |
-| `IEventLoggerMessage`, `AbstractEventLoggerMessage` | Role interface (`EXTENDS IObject`) and `ABSTRACT`, `no_assign` base FB (no `FB_init`, no `_ClassName`) wrapping `Tc3_EventLogger.FB_TcMessage` for one owner task. Exposes `IsConfigured`, lazy creation, `PrepareArguments`/`ClearArguments`, optional non-blank `SetJsonAttribute`, `Send`, `Release`, and `Try*` variants. Before configuration (`IsConfigured = FALSE`), `Send`/`PrepareArguments`/`SetJsonAttribute` throw `InvalidStateException` (`Try*` return `FALSE`); `ClearArguments`/`Release` remain safe no-ops when not created. Concrete descendants declare `_ClassName` in `VAR_STAT` and implement `ClassName` and `SelfSize`. |
-| `FixedEventLoggerMessage`, `ConfigurableEventLoggerMessage` | `FixedEventLoggerMessage` accepts only `eventEntry` in `FB_init` (no `sourceName`, no reconfiguration methods; `IsConfigured = TRUE` from construction). `ConfigurableEventLoggerMessage` omits `FB_init` (usable in `ARRAY [...]` and deferred/dynamic init) and provides holistic `Configure`/`TryConfigure` with optional `sourceName`, `sourceId`, and `sourceGuid : REFERENCE TO Global.GUID := 0` (preserving initial `_SourceInfo` symbol path on first call, resetting `_SourceInfo` to defaults on reconfiguration; updated 2026-12-20 to remove `SetSourceGuid`/`TrySetSourceGuid`). |
-| `IAlarm`, `AbstractEventLoggerAlarm` | Role interface (`EXTENDS IObject`) and `ABSTRACT`, `no_assign` base FB (no `FB_init`, no `_ClassName`) wrapping `Tc3_EventLogger.FB_TcAlarm` with idempotent ISA-18.2 transitions (`Raise`, `Clear`, `Confirm`, `SetCondition`, and `Try*`). Fail-fast `InvalidStateException` (or `FALSE` in `Try*`) when `IsConfigured = FALSE`, including `SetCondition(isActive := FALSE)`. `FB_exit(bInCopyCode := TRUE)` marks `_ReattachAfterOnlineChange` and releases the handle; `FB_reinit` reattaches via `FB_TcEventLogger.GetAlarmEx` with a `CreateEx` fallback. Manual `Release` rejects active/unconfirmed alarms (`InvalidStateException` / `FALSE` in `TryRelease`). |
+| `IEventLoggerMessage`, `EventLoggerMessage` | Role interface (`EXTENDS IObject`) and `ABSTRACT`, `no_assign` base FB (no `FB_init`, no `_ClassName`) wrapping `Tc3_EventLogger.FB_TcMessage` for one owner task. Exposes `Configured`, lazy creation, `PrepareArguments`/`ClearArguments`, optional non-blank `SetJsonAttribute`, `Send`, `Release`, and `Try*` variants. Before configuration (`Configured = FALSE`), `Send`/`PrepareArguments`/`SetJsonAttribute` throw `InvalidStateException` (`Try*` return `FALSE`); `ClearArguments`/`Release` remain safe no-ops when not created. Concrete descendants declare `_ClassName` in `VAR_STAT` and implement `ClassName` and `SelfSize`. |
+| `FixedEventLoggerMessage`, `ConfigurableEventLoggerMessage` | `FixedEventLoggerMessage` accepts only `eventEntry` in `FB_init` (no `sourceName`, no reconfiguration methods; `Configured = TRUE` from construction). `ConfigurableEventLoggerMessage` omits `FB_init` (usable in `ARRAY [...]` and deferred/dynamic init) and provides holistic `Configure`/`TryConfigure` with optional `sourceName`, `sourceId`, and `sourceGuid : REFERENCE TO Global.GUID := 0` (preserving initial `_SourceInfo` symbol path on first call, resetting `_SourceInfo` to defaults on reconfiguration; updated 2026-12-20 to remove `SetSourceGuid`/`TrySetSourceGuid`). |
+| `IAlarm`, `EventLoggerAlarm` | Role interface (`EXTENDS IObject`) and `ABSTRACT`, `no_assign` base FB (no `FB_init`, no `_ClassName`) wrapping `Tc3_EventLogger.FB_TcAlarm` with idempotent ISA-18.2 transitions (`Raise`, `Clear`, `Confirm`, `SetCondition`, and `Try*`). Fail-fast `InvalidStateException` (or `FALSE` in `Try*`) when `Configured = FALSE`, including `SetCondition(active := FALSE)`. `FB_exit(bInCopyCode := TRUE)` marks `_ReattachAfterOnlineChange` and releases the handle; `FB_reinit` reattaches via `FB_TcEventLogger.GetAlarmEx` with a `CreateEx` fallback. Manual `Release` rejects active/unconfirmed alarms (`InvalidStateException` / `FALSE` in `TryRelease`). |
 | `FixedEventLoggerAlarm`, `ConfigurableEventLoggerAlarm` | `FixedEventLoggerAlarm` accepts only `eventEntry` and `withConfirmation` in `FB_init` (no `sourceName`, no reconfiguration methods). `ConfigurableEventLoggerAlarm` omits `FB_init` and provides holistic `Configure`/`TryConfigure` with optional `sourceName`, `sourceId`, and `sourceGuid : REFERENCE TO Global.GUID := 0` (reattaching if needed and rejecting active/unconfirmed alarms without mutating fields; updated 2026-12-20 to remove `SetSourceGuid`/`TrySetSourceGuid`). Both register transparently in `AlarmGroup<ALARM_CAPACITY>` via `IAlarm`. |
 | `IAlarmGroup`, `AlarmGroup<ALARM_CAPACITY>` | Fixed-capacity, `no_assign` aggregator of borrowed `IAlarm` instances with no dynamic allocation and safe `ALARM_CAPACITY = 0` support. Defaults enforce strict two-step ISA-18.2 reset interlocking (`MinimumBlockingSeverity = Error`, `RequireConfirmationBeforeReset = TRUE`); single-step mode is enabled via `RequireConfirmationBeforeReset := FALSE`. `TryConfirmAll`/`TryClearAll` continue past non-OOM `FALSE` slot results and stop immediately on terminal OOM. `ClearRegistrations` only drops references. |
-| `EventEntry` and `FINAL` policy | `EventEntry` (`IEventLoggerMessage`, `AbstractEventLoggerMessage`, `AbstractEventLoggerAlarm`) returns `REFERENCE TO Global.TcEventEntry` via `REF= _EventEntry` as a borrowed read-only live view (ST does not enforce read-only; callers must not mutate it). `SourceName`, `SourceGuid`, and `SourceId` remain by value because `FB_TcSourceInfo` exposes them as properties, not fields. Invariant-bearing properties and public/protected methods on `AbstractEventLoggerMessage`, `AbstractEventLoggerAlarm`, `Configurable*`, and `AlarmGroup<N>` are `FINAL`; `ClassName`, `NamespaceName`, `SelfSize`, `FB_init`, `FB_exit`, `FB_reinit`, and interface declarations remain non-`FINAL`. |
-| `_SourceInfo` visibility | Per Beckhoff Infosys documentation, `{attribute 'hide'}` on `FB_TcSourceInfo` can prevent generation of the default symbol path; the owner chose to omit `{attribute 'hide'}` on `_SourceInfo` in both `AbstractEventLoggerMessage` and `AbstractEventLoggerAlarm`. |
+| `EventEntry` and `FINAL` policy | `EventEntry` (`IEventLoggerMessage`, `EventLoggerMessage`, `EventLoggerAlarm`) returns `REFERENCE TO Global.TcEventEntry` via `REF= _EventEntry` as a borrowed read-only live view (ST does not enforce read-only; callers must not mutate it). `SourceName`, `SourceGuid`, and `SourceId` remain by value because `FB_TcSourceInfo` exposes them as properties, not fields. Invariant-bearing properties and public/protected methods on `EventLoggerMessage`, `EventLoggerAlarm`, `Configurable*`, and `AlarmGroup<N>` are `FINAL`; `ClassName`, `NamespaceName`, `SelfSize`, `FB_init`, `FB_exit`, `FB_reinit`, and interface declarations remain non-`FINAL`. |
+| `_SourceInfo` visibility | Per Beckhoff Infosys documentation, `{attribute 'hide'}` on `FB_TcSourceInfo` can prevent generation of the default symbol path; the owner chose to omit `{attribute 'hide'}` on `_SourceInfo` in both `EventLoggerMessage` and `EventLoggerAlarm`. |
 
 Deferred and rejected alternatives:
 
@@ -609,11 +669,11 @@ Scope: `Sources/TwinCAT.OpenFramework.Core/EventLogger/Message/*`,
 
 <a id="alarm-group-fixed-configurable-split-2026-12-20"></a>
 
-## 2026-12-20. AlarmGroup split into AbstractAlarmGroup, FixedAlarmGroup<N>, and ConfigurableAlarmGroup<N>
+## 2026-12-20. AlarmGroup split into AlarmGroup, FixedAlarmGroup<N>, and ConfigurableAlarmGroup<N>
 
-**Owner decision 2026-12-20, implemented.** Because `AlarmGroup` had not yet been released, the owner replaced
+**Owner decision 2026-12-20, implemented (base renamed from `AbstractAlarmGroup` to `AlarmGroup` on 2026-12-27).** Because `AlarmGroup` had not yet been released, the owner replaced
 `AlarmGroup<ALARM_CAPACITY>` directly with a symmetric `Fixed*` / `Configurable*` hierarchy over a shared
-`AbstractAlarmGroup` base and split mutation out of `IAlarmGroup`:
+`AlarmGroup` base and split mutation out of `IAlarmGroup`:
 
 - **`IAlarmGroup` / `IConfigurableAlarmGroup`:** `IAlarmGroup` (`EXTENDS IObject`) is restricted to status
   observation, ISA-18.2 reset interlocking (`MinimumBlockingSeverity`, `RequireConfirmationBeforeReset`,
@@ -621,7 +681,7 @@ Scope: `Sources/TwinCAT.OpenFramework.Core/EventLogger/Message/*`,
   exposing a component's alarm group prevents external callers from mutating registrations.
   `IConfigurableAlarmGroup` (`EXTENDS IAlarmGroup`) adds `Capacity`, `AddAlarm`, `TryAddAlarm`, and
   `ClearRegistrations`.
-- **`AbstractAlarmGroup` (`ABSTRACT`, non-generic, no `FB_init`):** owns the shared ISA-18.2 interlocking,
+- **`AlarmGroup` (`ABSTRACT`, non-generic, no `FB_init`):** owns the shared ISA-18.2 interlocking,
   counts, severity aggregation, and bulk `ConfirmAll`/`ClearAll` implementation via `Count` (`ABSTRACT`) and
   `PROTECTED ABSTRACT` `HasAlarmStorage`/`GetAlarmSlot`. Public/protected invariant members are `FINAL`;
   concrete descendants declare `_ClassName` in `VAR_STAT` and implement `ClassName` and `SelfSize` (plus
@@ -661,18 +721,18 @@ Scope: `Sources/TwinCAT.OpenFramework.Core/EventLogger/Alarms/AlarmGroup/*`,
 - **`IAlarmGroup.CheckResetPermission(blockReason : WSTRING(255)) : BOOL`:** added alongside
   `HasResetBlockingAlarms` and `CanResetEquipment` (kept for Watch/HMI monitoring and simple boolean checks),
   matching the `IResetInterlock.CheckResetPermission` signature for direct forwarding. Backed by a shared
-  private `evaluateResetPermission` helper in `AbstractAlarmGroup` so the boolean properties skip string
+  private `evaluateResetPermission` helper in `AlarmGroup` so the boolean properties skip string
   formatting. Returns `FALSE` with an English diagnostic for missing storage, null slots, unconfigured
   `IEventLoggerAlarm` slots, inspection exceptions (terminal OOM now propagates via
   `RaiseIfAllocationFailed`), or one or more blocking alarms (total count, raised/unconfirmed counts, highest
   severity, and first blocking slot with `EventEntry.nEventId` when available).
 - **Unconfigured `IEventLoggerAlarm` fail-closed:** `AddAlarm` continues allowing registration before
   `Configure`, while `HasResetBlockingAlarms` and `CheckResetPermission` fail closed when a slot implements
-  `IEventLoggerAlarm` and reports `IsConfigured = FALSE`.
+  `IEventLoggerAlarm` and reports `Configured = FALSE`.
 - **`IAlarm.Enabled : BOOL` (default `TRUE`):** suppresses only new `Raise`/`TryRaise`/`SetCondition(TRUE)`/
   `TrySetCondition(TRUE)` transitions (without creating a native handle). An alarm already raised or waiting
   for confirmation stays active/unconfirmed and continues blocking reset until cleared and confirmed.
-  Orthogonal to `IsConfigured`: unconfigured alarms still fail fast even when `Enabled = FALSE`.
+  Orthogonal to `Configured`: unconfigured alarms still fail fast even when `Enabled = FALSE`.
   Alternatives rejected: auto-clearing active alarms on disable (can hide active faults) and throwing
   `Disable()` methods (awkward for cyclic `alarm.Enabled := cfg.Option;` bindings).
 
@@ -748,3 +808,22 @@ With owner approval, `TOF_Core.IPredicate.Check` was migrated from `VAR_INPUT va
 - **Compatibility (breaking change):** External `IPredicate` implementations and direct `Check(...)` callers must
   update their parameter/argument type to `REFERENCE TO TOF_Core.READ_ONLY_GENERIC_VALUE` and reject invalid
   references with `ArgumentNotSpecifiedException`.
+
+<a id="abstract-fb-naming-unification-2026-12-27"></a>
+
+## 2026-12-27. Unifying `FUNCTION_BLOCK ABSTRACT` naming (`I<Name>` / `<Name>` without `Abstract`/`Base` prefixes)
+
+With owner approval, OpenFramework standardized `FUNCTION_BLOCK ABSTRACT` naming in `AgentRules/ST-STYLE.md` onto
+the dominant `I<Name>` / `<Name>` convention (`Object`/`IObject`, `Task`/`ITask`, `Activity`/`IActivity`,
+`Event`/`IEvent`, `Exception`/`IException`), forbidding `Abstract` and `Base` prefixes on abstract base FBs. All
+five existing `Abstract*` base FBs were renamed in-place (preserving all existing object, member, and folder GUIDs
+and without behavioral, lifecycle, or metadata changes):
+
+- `TOF_Timers`: `AbstractTimer` -> `Timer` (`Timer/Timer.TcPOU`).
+- `TOF_Core`: `AbstractEventLoggerAlarm` -> `EventLoggerAlarm`, `AbstractAlarmGroup` -> `AlarmGroup`,
+  `AbstractEventLoggerMessage` -> `EventLoggerMessage`.
+- `TOF_Devices_IO`: `AbstractRangeAnalogValueConverter` -> `RangeAnalogValueConverter`.
+
+Compatibility (breaking change): affects only external code that directly `EXTENDS` one of the four previously
+released base FBs (`EventLoggerAlarm`, `AlarmGroup`, `EventLoggerMessage`, `RangeAnalogValueConverter`); consumers
+of interfaces and concrete descendants are unaffected.

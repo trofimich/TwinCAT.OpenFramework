@@ -78,7 +78,7 @@ The ToError call was checked against ExceptionSnapshotExample, and the link targ
 example version in origin/main.
 
 Verification of the display in TwinCAT XAE remains with the owner. In Generate Documentation Preview, check the
-numbering of the Reset steps and the links to Execute and IsFinished, the information block and the link to the example
+numbering of the Reset steps and the links to Execute and Finished, the information block and the link to the example
 from JUnitXmlReporter, the ToError code block and the link to ERROR, as well as the GENERIC_VALUE headings and table.
 DocGen generation was not run.
 

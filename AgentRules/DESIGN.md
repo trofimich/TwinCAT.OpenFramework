@@ -30,14 +30,22 @@
 
 ## Architecture & Design
 
-- Keep designs testable: give each component one responsibility, encapsulate state, pass dependencies explicitly without
-  forcing callers to traverse nested objects, and state the cost and compatibility impact of any needed abstraction,
-  flag, or fallback.
+- Keep designs minimal and testable: give each component one responsibility, encapsulate state, pass dependencies
+  explicitly without forcing callers to traverse nested objects, and reuse existing framework types and mechanisms
+  before adding new ones.
+- Avoid speculative extensibility: introduce a new interface, base FB, `PROTECTED` override hook, generic parameter,
+  wrapper layer, or configuration flag/fallback only when required by an explicit contract, multiple concrete
+  implementations/callers, or runtime role discovery (`__QUERYINTERFACE`) — stating its cost and compatibility impact.
 - Handle missing dependencies by agreed role: missing mandatory operand -> configuration error; missing optional action
   -> no-op; missing optional local handler -> delegate failure to the outer handler (neither success nor indefinite
   waiting); an empty composition is not equivalent to a null element inside it. Keep `Configure` and setters consistent
-  on allowed dependencies and parent relationships, validating required arguments before mutating state (rollback of
-  callback exceptions is not implied).
+  on allowed dependencies and parent relationships. Validate required inputs at contract boundaries before mutating
+  state (rollback of callback exceptions is not implied), and do not duplicate defensive guards or dead fallback paths
+  inside `PRIVATE`/`INTERNAL` helpers for invariants already guaranteed by callers or types.
+- Prefer an `INTERNAL` member on the existing public interface for library-only operations required of every
+  implementation of that role ([TwinCAT typing rules](TWINCAT.md#compiler-and-typing-rules)). Keep a separate interface
+  when callers use it to detect an optional runtime capability. Check direct implementations in consuming projects
+  before adding a required member to an existing public interface.
 - Pair an FB with a role-specific interface (extending the base interface, with `IMPLEMENTS` on the FB) whenever callers
   need to recognize that role at runtime — TwinCAT checks roles via `__QUERYINTERFACE` and has no runtime check for FB
   classes. A marker interface with only inherited members suffices (`IBreakActivity` and `IContinueActivity` extending

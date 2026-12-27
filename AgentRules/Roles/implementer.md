@@ -5,12 +5,14 @@ testing and verification are handled by separate agents.
 
 ## Boundaries
 
-- Implement **only** the production code, `.plcproj` entries, DocGen comments, and documentation changes authorized in
-  `Audit/PLAN.md` (plus any specific defect fixes returned by `reviewer`).
+- Implement **only** the production code, `.plcproj` `<Compile>`/`<Folder>` entries, DocGen comments, and documentation
+  changes authorized in `Audit/PLAN.md` (plus any specific defect fixes returned by `reviewer`). Never modify library
+  reference sections or library identity metadata in `.plcproj` without explicit owner authorization.
 - **Do not write or modify unit tests** in `Sources/TwinCAT.OpenFramework.Tests/` unless the coordinator explicitly
   assigns a targeted compile/signature alignment fix from review.
 - Preserve unrelated working-tree changes; never reformat, rename, or refactor code outside the authorized plan scope.
-- Do not run builds, test suites, PLC runtime, or mutating Git commands.
+- Do not run builds, test suites, PLC runtime, DocGen, or mutating Git commands (read-only searches, `git status`/`diff`,
+  and `.agents/skills/deliver-change/scripts/Test-TwinCatFiles.ps1` are permitted).
 
 ## Required Context
 
@@ -28,26 +30,19 @@ Read in full before editing:
 
 ## Mandatory Pre-Handoff Self-Check
 
-Silently verify every touched file before returning to the coordinator:
+Verify every touched file against the rule files above before returning:
 
-- **Simplicity & Determinism**: Simplest code satisfying the contract; bounded dynamic allocation and bounded per-cycle
-  execution time; no unrequested helpers, flags, or abstractions.
-- **Lifecycle & Memory Safety**:
-  - `FB_init`, `FB_exit`, `FB_reinit` never throw; `bInCopyCode` guards heap/children/config and rebinds self-addresses
-    in `FB_reinit()`; `{attribute 'no_copy'}` only on unconditional `FB_init` borrowed dependencies.
-  - No cleanup-dependent local stack FBs across unguarded throwing calls (CDS-94841).
-  - `Try*` methods allow zero escaping exceptions and preserve the terminal OOM latch; `Clone` on exceptions calls
-    `DynamicMemoryManager.RegisterAutoDisposedObject` immediately after `__NEW` and null check.
-- **TwinCAT Compiler & Style**:
-  - Exact interface/override signatures; `THIS^.` qualification against shadowing; `REF=` and `__ISVALIDREF` for
-    references; intermediate typed locals for interface comparisons and `ANY` inputs.
-  - `{attribute 'no_explicit_call' := ...}` and `_ClassName` (`VAR_STAT` on FB, `VAR` on `PROGRAM`); `{attribute
-    'monitoring' := 'call'}` on properties; raw `<`, `>`, `&` in DocGen (never XML entities).
-- **XML & File Encoding**:
-  - UTF-8 with BOM and CRLF on all TwinCAT source files; unique GUIDs for every new object, method, property, accessor,
-    and folder; exact `Overriden ...` / `Methods to override` / `Service ...` folder names with trailing `\`.
-  - Edit `.plcproj` in place (preserving `[...]` in Referenced Libraries); never touch `.tsproj` or `.sln` unless
-    explicitly authorized.
+- **Scope & Simplicity (`DESIGN.md`, `ST-STYLE.md`)**: Simplest direct code matching `Audit/PLAN.md`; no unrequested
+  types, members, `PROTECTED` hooks, flags, premature `PRIVATE` helper splits, redundant internal guards for already
+  guaranteed invariants, or unnecessary local stack buffer copies.
+- **TwinCAT 4026 Safety & Determinism (`TWINCAT.md`)**: Bounded allocation and per-cycle time; non-throwing lifecycle
+  methods with `bInCopyCode` / `FB_reinit` / `no_copy` correctness; CDS-94841 stack-FB safety; `Try*` no-throw and
+  terminal OOM latch rules; `Exception.Clone` auto-disposal; exact signatures, `THIS^.` qualification, `REF=` /
+  `__ISVALIDREF`, typed locals for interface comparisons and `ANY` inputs, `_ClassName`, and `no_explicit_call`.
+- **Contracts, Style & File Integrity (`DESIGN.md`, `ST-STYLE.md`, `TWINCAT.md`)**: Complete TE1030 DocGen on
+  public/protected contracts (raw `<`, `>`, `&`); naming, tabs, named arguments, and 120/140 line limits; UTF-8 BOM +
+  CRLF, unique GUIDs, exact `Overriden ...` / `Methods to override` / `Service ...` folders with trailing `\`, and
+  in-place `.plcproj` edits (verified via `Test-TwinCatFiles.ps1`; never touch `.tsproj`/`.sln` without authorization).
 
 ## Handoff Output
 

@@ -9,7 +9,7 @@ owning PLC task during application initialization, outside the TwinCAT lifecycle
 ```iecst
 METHOD Build
 _Workflow.CreateLocalVariable(name := 'Counter', initialValue := _InitialCounter);
-_Wait.Interval := T#1S;
+_Wait.Interval := LTIME#1S;
 _SetCounter.ConfigureFromValue(targetVariableName := 'Counter', value := _CompletedCounter);
 _Sequence.AddChildActivity(activity := _Wait);
 _Sequence.AddChildActivity(activity := _SetCounter);
@@ -182,11 +182,11 @@ lifecycle.
 
 ## Limiting activity execution
 
-Set `ExecutionTimeout` through `IActivity` before starting the activity. The default `T#0S` disables the limit.
+Set `ExecutionTimeout` through `IActivity` before starting the activity. The default `LTIME#0S` disables the limit.
 
 ```iecst
-waitForSensor.ExecutionTimeout := T#5S;
-recoveryBranch.ExecutionTimeout := T#2S;
+waitForSensor.ExecutionTimeout := LTIME#5S;
+recoveryBranch.ExecutionTimeout := LTIME#2S;
 ```
 
 The budget starts with the first working `Execute`. A successful Suspend request preserves the remaining
@@ -477,18 +477,21 @@ IF delay = 0 THEN
 END_IF
 
 workflow.RegisterDynamicElement(element := delay^);
-delay^.Interval := T#1S;
+delay^.Interval := LTIME#1S;
 sequence^.AddChildActivity(activity := delay^);
 workflow.SetRootActivity(rootActivity := sequence^);
 ```
 
-Call `RegisterDynamicElement` right after `__NEW` for every new step or condition. If it raises,
-discard the local pointer. Before ownership transfers, `RegisterDynamicElement` attempts to
-release the instance. Terminal allocation failure can also surface after registration,
-when the instance already belongs to the workflow. Once registered, configure the block
-through the pointer, attach
-it to its parent (`AddChildActivity`), and finally set the root (`SetRootActivity`). After
-that, you can start the workflow and run it cyclically.
+Call `RegisterDynamicElement` right after `__NEW` for every new step or condition. An unassociated
+element or one associated with another workflow is rejected with `WorkflowAttachmentException`
+without changing the registry. Any failure before association is confirmed leaves ownership
+unchanged. A fresh element stays with the caller, and an element already registered elsewhere
+stays with its owner. After the same-workflow association is confirmed, an insertion failure
+before ownership transfer triggers a release attempt, so discard that pointer. Terminal allocation
+failure can also surface after registration, when the instance already belongs to the workflow.
+Once registered, configure the block through the pointer, attach it to its parent
+(`AddChildActivity`), and finally set the root (`SetRootActivity`). After that, you can start the
+workflow and run it cyclically.
 
 ### An interrupted build
 
@@ -525,7 +528,7 @@ For a recipe that uses built-in types and needs no application bindings, pass th
 reader and the root node to `WorkflowLoader.Load`.
 
 ```iecst
-rootNode := reader.Parse(document := jsonDocument);
+rootNode := reader.ParseDocument(document := jsonDocument);
 loadedWorkflow := loader.Load(reader := reader, root := rootNode);
 ```
 
@@ -541,10 +544,10 @@ Pass the optional arguments when the recipe needs application support.
 | `resolver` (`IWorkflowDependencyResolver`) | A task or comparer is stored by key. The resolver returns an existing instance that the application keeps alive. |
 | `binder` (`IWorkflowLoadVariableBinder`) | The recipe needs live PLC variables. The binder runs after the graph is built, before required variable names are checked. |
 
-To save a workflow, call `writer.Serialize(source := workflow, document := jsonDocument)` on a
+To save a workflow, call `writer.WriteDocument(source := workflow, document := jsonDocument)` on a
 `JsonSerializationWriter`. Variable declarations store their `initialValue` for the next load.
 Condition nodes omit `variables`; the loader rejects a condition that has this field, even as `[]`.
-Activity nodes with an enabled execution budget store the optional TIME field `executionTimeout` in v1.
+Activity nodes with an enabled execution budget store the optional LTIME field `executionTimeout` in v1.
 Older recipes without that field load with the budget disabled. Custom node serializers using
 `WorkflowSerialization.ReadNodeHeader` and `WriteNodeHeader` get the same behavior.
 

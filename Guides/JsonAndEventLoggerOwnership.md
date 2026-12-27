@@ -20,7 +20,7 @@ blocks (`AutomationRunner` handles this automatically if you use it).
 
 Use `AutomaticJsonSerializer` for a typed PLC data snapshot. Use the serialization
 reader and writer for a component's explicit `ISerializable` contract.
-The reader's nodes belong to its current document and expire at the next `Parse`.
+The reader's nodes belong to its current document and expire at the next `ParseDocument`.
 Consume output only after successful conversion. A successful EventLogger send
 reports native acceptance for that call. The event instance stays with its owning task.
 
@@ -126,8 +126,8 @@ running.
 
 `FixedEventLoggerMessage` and `ConfigurableEventLoggerMessage` are concrete,
 non-copyable (`no_assign`) function blocks implementing `IEventLoggerMessage` over
-`AbstractEventLoggerMessage`. Use `FixedEventLoggerMessage` when `eventEntry` is fixed
-at construction and the default TwinCAT ADS symbol path is sufficient (`IsConfigured` is
+`EventLoggerMessage`. Use `FixedEventLoggerMessage` when `eventEntry` is fixed
+at construction and the default TwinCAT ADS symbol path is sufficient (`Configured` is
 `TRUE` immediately). Use `ConfigurableEventLoggerMessage` (no `FB_init`) for arrays,
 deferred/dynamic initialization, or custom `sourceName`, `sourceId`, and `SourceGuid`.
 Both create the native `FB_TcMessage` lazily on the first `PrepareArguments`,
@@ -184,7 +184,7 @@ that add instance fields must override `ClassName`, `NamespaceName`, and `SelfSi
 ## Operator alarms and alarm groups
 
 `FixedEventLoggerAlarm` and `ConfigurableEventLoggerAlarm` implement `IEventLoggerAlarm` (extending `IAlarm`) over
-`AbstractEventLoggerAlarm`, wrapping `Tc3_EventLogger.FB_TcAlarm` with idempotent
+`EventLoggerAlarm`, wrapping `Tc3_EventLogger.FB_TcAlarm` with idempotent
 ISA-18.2 transitions (`Raise`, `Clear`, `Confirm`, `SetCondition`, and their `Try*`
 variants), `I_TcArguments` and JSON attribute helpers, `Enabled` (default `TRUE`; setting
 `FALSE` suppresses only new raises without hiding already active or unconfirmed occurrences),
@@ -192,11 +192,11 @@ and Online Change reattachment
 (`FB_exit` sets a reattach flag when `bInCopyCode` is `TRUE`, and `FB_reinit` calls
 `FB_TcEventLogger.GetAlarmEx` with a `CreateEx` fallback). Unconfigured
 `ConfigurableEventLoggerAlarm` instances fail fast with `InvalidStateException` (or
-`FALSE` in `Try*`), including `SetCondition(isActive := FALSE)` and even when `Enabled = FALSE`.
+`FALSE` in `Try*`), including `SetCondition(active := FALSE)` and even when `Enabled = FALSE`.
 Active or unconfirmed alarms cannot be reconfigured or manually released until cleared and
 confirmed so native alarms are not orphaned in the EventLogger service.
 
-`FixedAlarmGroup<ALARM_COUNT>` (`ABSTRACT` over `AbstractAlarmGroup`, implementing `IAlarmGroup`) lets a concrete
+`FixedAlarmGroup<ALARM_COUNT>` (`ABSTRACT` over `AlarmGroup`, implementing `IAlarmGroup`) lets a concrete
 alarm-catalog FB declare its own persistent alarm fields and expose them through `PROTECTED Alarms` without
 exposing `AddAlarm` or `ClearRegistrations` (`{attribute 'no_copy'}` or `FB_reinit` is required on self-referential
 interface arrays for Online Change). `ConfigurableAlarmGroup<ALARM_CAPACITY>` (concrete, implementing

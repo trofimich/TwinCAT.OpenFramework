@@ -1,0 +1,456 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="WatchdogTimerTest" Id="{52ca499a-c422-434c-976d-06f8d355f3fd}" SpecialFunc="None">
+    <Declaration><![CDATA[(*
+SPDX-FileCopyrightText: © 2026 Oleksandr Tiutyk <trofimich@gmail.com>
+SPDX-License-Identifier: MIT
+License: https://opensource.org/license/mit
+*)
+
+(*
+Verifies WatchdogTimer zero-interval refusal, Feed re-arming, timeout failure, state refusals,
+Reset reuse and inherited Restart / SetIntervalAndRestart contracts.
+*)
+
+{attribute 'no_explicit_call' := 'do not call this function block directly'}
+{attribute 'no_assign'}
+FUNCTION_BLOCK WatchdogTimerTest EXTENDS TOF_Testing.MultiCycleTest
+VAR_STAT
+	{attribute 'hide'}
+	_ClassName : STRING := __POUNAME();
+END_VAR
+VAR CONSTANT
+	// Watchdog timeout long enough to feed repeatedly across several PLC cycles.
+	INTERVAL : LTIME := LTIME#60MS;
+	// Positive replacement interval latched by Feed after a refused zero-interval Feed.
+	LONG_INTERVAL : LTIME := LTIME#1H;
+	// Interval between healthy feeds, safely below INTERVAL.
+	FEED_GAP : LTIME := LTIME#20MS;
+	// Number of healthy feeds proving re-arming extends lifetime past INTERVAL.
+	FEED_COUNT : UINT := 4;
+	// Task clock counts 100 ns per tick; LTIME counts nanoseconds.
+	NANOSECONDS_PER_TICK : ULINT := 100;
+	// Independent deadline guarding against non-progressing loops.
+	DEADLINE_TICKS : ULINT := 100000000;
+END_VAR
+VAR
+	_Timer : TOF_Timers.WatchdogTimer(name := "Watchdog timer");
+	_Phase : WATCHDOG_TIMER_TEST_PHASE;
+	_Deadline : ULINT;
+	_LastFeedAt : ULINT;
+	_FeedsDone : UINT;
+END_VAR]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[]]></ST>
+    </Implementation>
+    <Folder Name="Overriden methods" Id="{a4ed1bb5-731c-430e-95e7-4a7ff2e1dac9}" />
+    <Property Name="ClassName" Id="{2759a187-9e9b-4e30-adc2-cb858d923361}">
+      <Declaration><![CDATA[(* Provides the class name of this function block. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{25137113-45cc-451d-a2e5-fbccc8274a55}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[ClassName REF= _ClassName;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="NamespaceName" Id="{1d091a2a-5adb-4ad1-ad52-b172521bfb1b}">
+      <Declaration><![CDATA[(* Provides the library namespace used in diagnostics. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{73491ec4-9f1a-445b-b165-08b428a72054}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[NamespaceName REF= CurrentNamespace.Name;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="SelfSize" Id="{c07e5c51-fc83-4854-957e-a3f733ff11f4}">
+      <Declaration><![CDATA[(* Reports the byte size of this concrete instance. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY SelfSize : ULINT]]></Declaration>
+      <Get Name="Get" Id="{eaa6916d-4458-44dc-9d29-179efa098f71}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[SelfSize := XSIZEOF(THIS^);]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="OnBeforeTest" Id="{f9942bd7-f0c9-42d4-81a3-56599ac0972e}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(* Initializes test state and independent deadline. *)
+METHOD PROTECTED OnBeforeTest]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Timeout := T#0S;
+_Phase := WATCHDOG_TIMER_TEST_PHASE.SETUP_AND_REFUSALS;
+_Deadline := Tc2_System.F_GetTaskTime() + DEADLINE_TICKS;
+_LastFeedAt := 0;
+_FeedsDone := 0;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="ExecuteTest" Id="{354ef429-2b67-4bd6-8b9e-ca1d1e72089c}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(* Advances one deterministic step of the contract scenario. *)
+METHOD PROTECTED ExecuteTest : TOF_Testing.TEST_CYCLE_RESULT
+VAR
+	now : ULINT;
+	refuseReason : TOF_Core.ERROR_MESSAGE;
+	observedElapsed : LTIME;
+	observedRemaining : LTIME;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.BUSY;
+now := Tc2_System.F_GetTaskTime();
+
+IF now >= _Deadline THEN
+	RecordFailure(message := "WatchdogTimerTest exceeded its independent deadline");
+	ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.DONE;
+	RETURN;
+END_IF
+
+CASE _Phase OF
+	WATCHDOG_TIMER_TEST_PHASE.SETUP_AND_REFUSALS:
+		Assert.ThatString(
+			actual := _Timer.ClassName,
+			message := "ClassName must identify WatchdogTimer"
+		).IsEqualTo(expected := 'WatchdogTimer');
+		Assert.ThatString(
+			actual := _Timer.NamespaceName,
+			message := "NamespaceName must identify TOF_Timers"
+		).IsEqualTo(expected := 'TOF_Timers');
+		Assert.ThatULInt(
+			actual := _Timer.SelfSize,
+			message := "SelfSize must match the concrete WatchdogTimer"
+		).IsEqualTo(expected := XSIZEOF(_Timer));
+		Assert.ThatBool(
+			actual := _Timer.Feed(),
+			message := "Feed must be refused while READY"
+		).IsFalse();
+
+		_Timer.Interval := TOF_Core.LongTimes.MIN_VALUE;
+		Assert.ThatBool(
+			actual := _Timer.Start(refuseReason => refuseReason),
+			message := "Start must refuse Interval = LTIME#0S"
+		).IsFalse();
+		Assert.ThatBool(
+			actual := refuseReason <> "",
+			message := "Refused zero-interval Start must populate refuseReason"
+		).IsTrue();
+		Assert.ThatBool(
+			actual := _Timer.State.Ready AND_THEN NOT _Timer.TimedOut,
+			message := "Refused Start must leave the watchdog READY and not timed out"
+		).IsTrue();
+
+		_Timer.Interval := INTERVAL;
+		Assert.ThatLongTime(
+			actual := _Timer.RemainingTime,
+			message := "READY watchdog RemainingTime must equal configured Interval"
+		).IsEqualTo(expected := INTERVAL);
+
+		IF NOT _Timer.Start() THEN
+			RecordFailure(message := "WatchdogTimer must accept positive Interval");
+			ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.DONE;
+			RETURN;
+		END_IF
+
+		_LastFeedAt := now;
+		_FeedsDone := 0;
+		_Phase := WATCHDOG_TIMER_TEST_PHASE.FEEDING;
+
+	WATCHDOG_TIMER_TEST_PHASE.FEEDING:
+		_Timer.Execute();
+		Assert.ThatBool(
+			actual := _Timer.State.Running AND_THEN NOT _Timer.TimedOut AND_THEN NOT _Timer.HasError,
+			message := "Periodic Feed must keep WatchdogTimer running without timeout"
+		).IsTrue();
+
+		IF now - _LastFeedAt >= TO_ULINT(FEED_GAP) / NANOSECONDS_PER_TICK THEN
+			Assert.ThatBool(
+				actual := _Timer.Feed(),
+				message := "Feed must succeed while RUNNING"
+			).IsTrue();
+			_LastFeedAt := now;
+			_FeedsDone := _FeedsDone + 1;
+
+			IF _FeedsDone >= FEED_COUNT THEN
+				_Phase := WATCHDOG_TIMER_TEST_PHASE.WAITING_EXPIRY;
+			END_IF
+		END_IF
+
+	WATCHDOG_TIMER_TEST_PHASE.WAITING_EXPIRY:
+		_Timer.Execute();
+
+		IF NOT _Timer.State.Stopped THEN
+			RETURN;
+		END_IF
+
+		Assert.ThatBool(
+			actual := _Timer.StopReason.Failure,
+			message := "Missing Feed must stop WatchdogTimer with StopReason.Failure"
+		).IsTrue();
+		Assert.ThatBool(
+			actual := _Timer.HasError AND_THEN _Timer.TimedOut AND_THEN NOT _Timer.Succeeded,
+			message := "Expired watchdog must report HasError, TimedOut and Succeeded = FALSE"
+		).IsTrue();
+		Assert.ThatLongTime(
+			actual := _Timer.ElapsedTime,
+			message := "Expired watchdog ElapsedTime must reach Interval"
+		).IsEqualTo(expected := INTERVAL);
+		Assert.ThatLongTime(
+			actual := _Timer.RemainingTime,
+			message := "Expired watchdog RemainingTime must be LTIME#0S"
+		).IsEqualTo(expected := TOF_Core.LongTimes.MIN_VALUE);
+		Assert.ThatBool(
+			actual := _Timer.Feed(),
+			message := "Feed must be refused while STOPPED"
+		).IsFalse();
+		_Phase := WATCHDOG_TIMER_TEST_PHASE.REUSE_AFTER_RESET;
+
+	WATCHDOG_TIMER_TEST_PHASE.REUSE_AFTER_RESET:
+		IF NOT _Timer.Reset() THEN
+			RecordFailure(message := "Expired watchdog must accept Reset");
+			ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.DONE;
+			RETURN;
+		END_IF
+
+		Assert.ThatBool(
+			actual := _Timer.State.Ready AND_THEN NOT _Timer.TimedOut AND_THEN NOT _Timer.HasError,
+			message := "Reset must restore READY and clear timeout failure"
+		).IsTrue();
+		Assert.ThatLongTime(
+			actual := _Timer.ElapsedTime,
+			message := "Reset must clear ElapsedTime"
+		).IsEqualTo(expected := TOF_Core.LongTimes.MIN_VALUE);
+		Assert.ThatLongTime(
+			actual := _Timer.RemainingTime,
+			message := "Reset must restore RemainingTime to Interval"
+		).IsEqualTo(expected := INTERVAL);
+
+		IF NOT _Timer.Start() THEN
+			RecordFailure(message := "WatchdogTimer must restart cleanly after Reset");
+			ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.DONE;
+			RETURN;
+		END_IF
+
+		_Phase := WATCHDOG_TIMER_TEST_PHASE.DYNAMIC_INTERVAL_LATCHING;
+
+	WATCHDOG_TIMER_TEST_PHASE.DYNAMIC_INTERVAL_LATCHING:
+		_Timer.Execute();
+
+		IF NOT _Timer.State.Running THEN
+			RecordFailure(message := "WatchdogTimer expired before dynamic interval latching could be tested");
+			ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.DONE;
+			RETURN;
+		END_IF
+
+		observedElapsed := _Timer.ElapsedTime;
+
+		IF observedElapsed = TOF_Core.LongTimes.MIN_VALUE THEN
+			RETURN;
+		END_IF
+
+		observedRemaining := _Timer.RemainingTime;
+		Assert.ThatLongTime(
+			actual := observedRemaining,
+			message := "Armed watchdog RemainingTime must decrease below active Interval"
+		).IsLessThan(expected := INTERVAL);
+		Assert.ThatLongTime(
+			actual := observedElapsed + observedRemaining,
+			message := "Armed watchdog ElapsedTime + RemainingTime must equal active Interval"
+		).IsEqualTo(expected := INTERVAL);
+
+		_Timer.Interval := TOF_Core.LongTimes.MIN_VALUE;
+		Assert.ThatLongTime(
+			actual := _Timer.ElapsedTime + _Timer.RemainingTime,
+			message := "Setting Interval := LTIME#0S while RUNNING must keep RemainingTime based on active Interval"
+		).IsEqualTo(expected := INTERVAL);
+
+		_Timer.Execute();
+		Assert.ThatBool(
+			actual := _Timer.State.Running AND_THEN NOT _Timer.TimedOut AND_THEN NOT _Timer.HasError,
+			message := "Setting Interval := LTIME#0S while RUNNING must not cause immediate timeout on Execute"
+		).IsTrue();
+		Assert.ThatBool(
+			actual := _Timer.Feed(),
+			message := "Feed must return FALSE when configured Interval is LTIME#0S"
+		).IsFalse();
+		Assert.ThatBool(
+			actual := _Timer.State.Running AND_THEN NOT _Timer.TimedOut AND_THEN NOT _Timer.HasError,
+			message := "Refused zero-interval Feed must leave watchdog RUNNING without timeout"
+		).IsTrue();
+		Assert.ThatLongTime(
+			actual := _Timer.ElapsedTime,
+			message := "Refused zero-interval Feed must not disarm or reset the active timer"
+		).IsGreaterThan(expected := TOF_Core.LongTimes.MIN_VALUE);
+
+		_Timer.Interval := LONG_INTERVAL;
+		Assert.ThatBool(
+			actual := _Timer.Feed(),
+			message := "Feed must succeed again after Interval is restored to a positive value"
+		).IsTrue();
+		Assert.ThatBool(
+			actual := _Timer.State.Running AND_THEN NOT _Timer.TimedOut AND_THEN NOT _Timer.HasError,
+			message := "Accepted Feed must keep watchdog RUNNING without timeout"
+		).IsTrue();
+		Assert.ThatLongTime(
+			actual := _Timer.ElapsedTime,
+			message := "Accepted Feed must restart ElapsedTime from LTIME#0S"
+		).IsEqualTo(expected := TOF_Core.LongTimes.MIN_VALUE);
+		Assert.ThatLongTime(
+			actual := _Timer.RemainingTime,
+			message := "Accepted Feed must latch the new positive Interval into RemainingTime"
+		).IsEqualTo(expected := LONG_INTERVAL);
+
+		Assert.ThatBool(
+			actual := _Timer.Cancel(),
+			message := "Reused watchdog must accept Cancel"
+		).IsTrue();
+		_Timer.Execute();
+		Assert.ThatBool(
+			actual := _Timer.State.Stopped
+				AND_THEN _Timer.StopReason.ExternalCancel
+				AND_THEN NOT _Timer.TimedOut
+				AND_THEN NOT _Timer.HasError,
+			message := "Cancelled reused watchdog must stop without timeout error"
+		).IsTrue();
+
+		IF NOT _Timer.SetIntervalAndRestart(interval := INTERVAL) THEN
+			RecordFailure(message := "SetIntervalAndRestart with positive interval must succeed from STOPPED");
+			ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.DONE;
+			RETURN;
+		END_IF
+
+		Assert.ThatBool(
+			actual := _Timer.State.Running AND_THEN NOT _Timer.TimedOut AND_THEN NOT _Timer.HasError,
+			message := "Positive SetIntervalAndRestart must start watchdog cleanly"
+		).IsTrue();
+		Assert.ThatLongTime(
+			actual := _Timer.Interval,
+			message := "Positive SetIntervalAndRestart must apply the requested Interval"
+		).IsEqualTo(expected := INTERVAL);
+		Assert.ThatLongTime(
+			actual := _Timer.RemainingTime,
+			message := "Positive SetIntervalAndRestart must arm RemainingTime to the new Interval"
+		).IsEqualTo(expected := INTERVAL);
+		_Phase := WATCHDOG_TIMER_TEST_PHASE.WAIT_RUNNING_FOR_RESTART;
+
+	WATCHDOG_TIMER_TEST_PHASE.WAIT_RUNNING_FOR_RESTART:
+		_Timer.Execute();
+
+		IF NOT _Timer.State.Running THEN
+			RecordFailure(message := "WatchdogTimer expired before running Restart could be tested");
+			ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.DONE;
+			RETURN;
+		END_IF
+
+		IF _Timer.ElapsedTime = TOF_Core.LongTimes.MIN_VALUE THEN
+			RETURN;
+		END_IF
+
+		IF NOT _Timer.Restart() THEN
+			RecordFailure(message := "Restart must succeed while WatchdogTimer is RUNNING");
+			ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.DONE;
+			RETURN;
+		END_IF
+
+		Assert.ThatBool(
+			actual := _Timer.State.Running AND_THEN NOT _Timer.TimedOut AND_THEN NOT _Timer.HasError,
+			message := "Restart from RUNNING must keep watchdog running without timeout"
+		).IsTrue();
+		Assert.ThatLongTime(
+			actual := _Timer.ElapsedTime,
+			message := "Restart from RUNNING must reset ElapsedTime to LTIME#0S"
+		).IsEqualTo(expected := TOF_Core.LongTimes.MIN_VALUE);
+		Assert.ThatLongTime(
+			actual := _Timer.RemainingTime,
+			message := "Restart from RUNNING must restore RemainingTime to Interval"
+		).IsEqualTo(expected := INTERVAL);
+		_Phase := WATCHDOG_TIMER_TEST_PHASE.WAIT_TIMEOUT_FOR_RESTART;
+
+	WATCHDOG_TIMER_TEST_PHASE.WAIT_TIMEOUT_FOR_RESTART:
+		_Timer.Execute();
+
+		IF NOT _Timer.State.Stopped THEN
+			RETURN;
+		END_IF
+
+		Assert.ThatBool(
+			actual := _Timer.TimedOut AND_THEN _Timer.HasError AND_THEN _Timer.StopReason.Failure,
+			message := "Watchdog must reach timed-out STOPPED state before testing Restart recovery"
+		).IsTrue();
+
+		IF NOT _Timer.Restart() THEN
+			RecordFailure(message := "Restart must recover WatchdogTimer from timed-out STOPPED state");
+			ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.DONE;
+			RETURN;
+		END_IF
+
+		Assert.ThatBool(
+			actual := _Timer.State.Running AND_THEN NOT _Timer.TimedOut AND_THEN NOT _Timer.HasError,
+			message := "Restart from timed-out STOPPED must clear timeout failure and start RUNNING"
+		).IsTrue();
+		Assert.ThatLongTime(
+			actual := _Timer.Interval,
+			message := "Restart from timed-out STOPPED must preserve configured Interval"
+		).IsEqualTo(expected := INTERVAL);
+		Assert.ThatLongTime(
+			actual := _Timer.ElapsedTime,
+			message := "Restart from timed-out STOPPED must reset ElapsedTime to LTIME#0S"
+		).IsEqualTo(expected := TOF_Core.LongTimes.MIN_VALUE);
+		Assert.ThatLongTime(
+			actual := _Timer.RemainingTime,
+			message := "Restart from timed-out STOPPED must restore RemainingTime to Interval"
+		).IsEqualTo(expected := INTERVAL);
+
+		Assert.ThatBool(
+			actual := _Timer.SetIntervalAndRestart(interval := TOF_Core.LongTimes.MIN_VALUE),
+			message := "SetIntervalAndRestart must refuse LTIME#0S on WatchdogTimer"
+		).IsFalse();
+		Assert.ThatBool(
+			actual := _Timer.State.Ready AND_THEN NOT _Timer.TimedOut AND_THEN NOT _Timer.HasError,
+			message := "Refused zero-interval SetIntervalAndRestart must leave watchdog in READY without timeout"
+		).IsTrue();
+		Assert.ThatLongTime(
+			actual := _Timer.Interval,
+			message := "Refused zero-interval SetIntervalAndRestart must leave Interval = LTIME#0S configured"
+		).IsEqualTo(expected := TOF_Core.LongTimes.MIN_VALUE);
+		Assert.ThatLongTime(
+			actual := _Timer.ElapsedTime,
+			message := "Refused zero-interval SetIntervalAndRestart must leave ElapsedTime at LTIME#0S"
+		).IsEqualTo(expected := TOF_Core.LongTimes.MIN_VALUE);
+		Assert.ThatLongTime(
+			actual := _Timer.RemainingTime,
+			message := "Refused zero-interval SetIntervalAndRestart must leave RemainingTime at LTIME#0S"
+		).IsEqualTo(expected := TOF_Core.LongTimes.MIN_VALUE);
+
+		Assert.ThatBool(
+			actual := _Timer.SetIntervalAndRestart(interval := LONG_INTERVAL),
+			message := "Positive SetIntervalAndRestart must recover from READY after zero-interval refusal"
+		).IsTrue();
+		Assert.ThatBool(
+			actual := _Timer.State.Running AND_THEN NOT _Timer.TimedOut AND_THEN NOT _Timer.HasError,
+			message := "Positive SetIntervalAndRestart from READY must start watchdog cleanly"
+		).IsTrue();
+		Assert.ThatLongTime(
+			actual := _Timer.Interval,
+			message := "Positive SetIntervalAndRestart from READY must apply LONG_INTERVAL"
+		).IsEqualTo(expected := LONG_INTERVAL);
+		Assert.ThatLongTime(
+			actual := _Timer.RemainingTime,
+			message := "Positive SetIntervalAndRestart from READY must arm RemainingTime to LONG_INTERVAL"
+		).IsEqualTo(expected := LONG_INTERVAL);
+		ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.DONE;
+END_CASE]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="OnAfterTest" Id="{84b71d56-f7cb-4a6c-9029-ff1b6483a24a}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(* Returns the owned timer to READY before reporting the result. *)
+METHOD PROTECTED OnAfterTest]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[Assert.ThatBool(
+	actual := PrepareTimerTestForReuse(timer := _Timer),
+	message := "The watchdog timer must return to READY after cleanup"
+).IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+  </POU>
+</TcPlcObject>

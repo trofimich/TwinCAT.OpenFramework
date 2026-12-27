@@ -1,0 +1,354 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="PeriodicTimerTest" Id="{b31b4f50-0098-4be8-ae88-2a9f1e246dbc}" SpecialFunc="None">
+    <Declaration><![CDATA[(*
+SPDX-FileCopyrightText: © 2026 Oleksandr Tiutyk <trofimich@gmail.com>
+SPDX-License-Identifier: MIT
+License: https://opensource.org/license/mit
+*)
+
+(* Verifies PeriodicTimer fixed-delay ticks, Triggered pulse clearing, zero interval, Cancel and Restart. *)
+
+{attribute 'no_explicit_call' := 'do not call this function block directly'}
+{attribute 'no_assign'}
+FUNCTION_BLOCK PeriodicTimerTest EXTENDS TOF_Testing.MultiCycleTest
+VAR_STAT
+	{attribute 'hide'}
+	_ClassName : STRING := __POUNAME();
+END_VAR
+VAR CONSTANT
+	// Fixed-delay interval observable across PLC cycles with non-tick cycles between ticks.
+	POSITIVE_INTERVAL : LTIME := LTIME#40MS;
+	// Keeps restarted timer running while verifying Reset/Restart clears TickCount.
+	LONG_INTERVAL : LTIME := LTIME#1H;
+	// Number of positive ticks observed before testing Restart and Cancel.
+	TARGET_TICKS : ULINT := 3;
+	// Task clock counts 100 ns per tick; LTIME counts nanoseconds.
+	NANOSECONDS_PER_TICK : ULINT := 100;
+	// Allows for timer scheduling quantization (2 ms).
+	TIMING_TOLERANCE_TICKS : ULINT := 20000;
+	// Independent deadline guarding against non-progressing loops.
+	DEADLINE_TICKS : ULINT := 100000000;
+END_VAR
+VAR
+	_Timer : TOF_Timers.PeriodicTimer(name := "Periodic timer");
+	_Phase : PERIODIC_TIMER_TEST_PHASE;
+	_Deadline : ULINT;
+	_TransitionStart : ULINT;
+	_ExpectedTickCount : ULINT;
+	_ExpectPulseCleared : BOOL;
+	_SawClearedPulse : BOOL;
+	_SawPositiveRemaining : BOOL;
+END_VAR]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[]]></ST>
+    </Implementation>
+    <Folder Name="Overriden methods" Id="{feae0e05-2c79-4b9f-bfcd-24bf5b4166ea}" />
+    <Property Name="ClassName" Id="{439ec069-4bf7-44b5-b285-5f29e2930f44}">
+      <Declaration><![CDATA[(* Provides the class name of this function block. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{6c4a44b0-dbd5-4be5-976f-a6320e3398e4}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[ClassName REF= _ClassName;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="NamespaceName" Id="{867dc37a-0ed9-45d6-bea6-ea060a1bd13e}">
+      <Declaration><![CDATA[(* Provides the library namespace used in diagnostics. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{89880f65-19b6-4dfb-9763-7ccaf082f076}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[NamespaceName REF= CurrentNamespace.Name;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="SelfSize" Id="{0c13a633-3cb3-4dcd-a037-85bd3f8ef09e}">
+      <Declaration><![CDATA[(* Reports the byte size of this concrete instance. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY SelfSize : ULINT]]></Declaration>
+      <Get Name="Get" Id="{6944da3b-cf32-4b7e-9287-b1bea8ce820d}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[SelfSize := XSIZEOF(THIS^);]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="OnBeforeTest" Id="{5acd6324-e202-450a-aae3-94a283aa8450}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(* Initializes test state and independent deadline. *)
+METHOD PROTECTED OnBeforeTest]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Timeout := T#0S;
+_Phase := PERIODIC_TIMER_TEST_PHASE.ZERO_INTERVAL_AND_CANCEL;
+_Deadline := Tc2_System.F_GetTaskTime() + DEADLINE_TICKS;
+_TransitionStart := 0;
+_ExpectedTickCount := 0;
+_ExpectPulseCleared := FALSE;
+_SawClearedPulse := FALSE;
+_SawPositiveRemaining := FALSE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="ExecuteTest" Id="{a6fce645-82bb-4c3a-913e-0ba9b09b3787}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(* Advances one deterministic step of the contract scenario. *)
+METHOD PROTECTED ExecuteTest : TOF_Testing.TEST_CYCLE_RESULT
+VAR
+	i : ULINT;
+	now : ULINT;
+	elapsedTicks : ULINT;
+	observedElapsed : LTIME;
+	observedRemaining : LTIME;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.BUSY;
+now := Tc2_System.F_GetTaskTime();
+
+IF now >= _Deadline THEN
+	RecordFailure(message := "PeriodicTimerTest exceeded its independent deadline");
+	ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.DONE;
+	RETURN;
+END_IF
+
+CASE _Phase OF
+	PERIODIC_TIMER_TEST_PHASE.ZERO_INTERVAL_AND_CANCEL:
+		Assert.ThatString(
+			actual := _Timer.ClassName,
+			message := "ClassName must identify PeriodicTimer"
+		).IsEqualTo(expected := 'PeriodicTimer');
+		Assert.ThatString(
+			actual := _Timer.NamespaceName,
+			message := "NamespaceName must identify TOF_Timers"
+		).IsEqualTo(expected := 'TOF_Timers');
+		Assert.ThatULInt(
+			actual := _Timer.SelfSize,
+			message := "SelfSize must match the concrete PeriodicTimer"
+		).IsEqualTo(expected := XSIZEOF(_Timer));
+
+		_Timer.Interval := TOF_Core.LongTimes.MIN_VALUE;
+		Assert.ThatLongTime(
+			actual := _Timer.RemainingTime,
+			message := "Zero-interval READY RemainingTime must be LTIME#0S"
+		).IsEqualTo(expected := TOF_Core.LongTimes.MIN_VALUE);
+
+		IF NOT _Timer.Start() THEN
+			RecordFailure(message := "PeriodicTimer must accept Start with zero interval");
+			ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.DONE;
+			RETURN;
+		END_IF
+
+		Assert.ThatULInt(
+			actual := _Timer.TickCount,
+			message := "Start must reset TickCount to zero"
+		).IsEqualTo(expected := 0);
+		Assert.ThatBool(
+			actual := _Timer.Triggered,
+			message := "Start must leave Triggered clear"
+		).IsFalse();
+
+		FOR i := 1 TO 3 DO
+			_Timer.Execute();
+			Assert.ThatBool(
+				actual := _Timer.Triggered AND_THEN _Timer.State.Running,
+				message := "Zero-interval PeriodicTimer must tick once per Execute and stay RUNNING"
+			).IsTrue();
+			Assert.ThatBool(
+				actual := _Timer.Triggered,
+				message := "Reading Triggered must not consume the tick pulse"
+			).IsTrue();
+			Assert.ThatULInt(
+				actual := _Timer.TickCount,
+				message := "Zero-interval TickCount must increment by one per Execute"
+			).IsEqualTo(expected := i);
+			Assert.ThatLongTime(
+				actual := _Timer.RemainingTime,
+				message := "Zero-interval RemainingTime must stay LTIME#0S"
+			).IsEqualTo(expected := TOF_Core.LongTimes.MIN_VALUE);
+		END_FOR
+
+		Assert.ThatBool(
+			actual := _Timer.Restart(),
+			message := "Restart must succeed while running"
+		).IsTrue();
+		Assert.ThatULInt(
+			actual := _Timer.TickCount,
+			message := "Restart must reset TickCount"
+		).IsEqualTo(expected := 0);
+		Assert.ThatBool(
+			actual := _Timer.Triggered,
+			message := "Restart must clear Triggered"
+		).IsFalse();
+
+		_Timer.Execute();
+		Assert.ThatBool(actual := _Timer.Triggered, message := "Zero-interval run after Restart must tick").IsTrue();
+
+		// Dynamically switch from LTIME#0S to POSITIVE_INTERVAL while RUNNING without SetIntervalAndRestart.
+		_Timer.Interval := POSITIVE_INTERVAL;
+		_TransitionStart := now;
+		_ExpectedTickCount := _Timer.TickCount;
+		_Timer.Execute();
+		Assert.ThatBool(
+			actual := _Timer.State.Running AND_THEN NOT _Timer.Triggered,
+			message := "Switching Interval from LTIME#0S to positive while RUNNING must not tick immediately"
+		).IsTrue();
+		Assert.ThatULInt(
+			actual := _Timer.TickCount,
+			message := "First Execute after zero-to-positive transition must not increment TickCount"
+		).IsEqualTo(expected := _ExpectedTickCount);
+		_Phase := PERIODIC_TIMER_TEST_PHASE.ZERO_TO_POSITIVE_TRANSITION;
+
+	PERIODIC_TIMER_TEST_PHASE.ZERO_TO_POSITIVE_TRANSITION:
+		_Timer.Execute();
+
+		IF NOT _Timer.Triggered THEN
+			RETURN;
+		END_IF
+
+		elapsedTicks := now - _TransitionStart;
+		Assert.ThatBool(
+			actual := _Timer.State.Running,
+			message := "PeriodicTimer must stay RUNNING after zero-to-positive tick"
+		).IsTrue();
+		Assert.ThatULInt(
+			actual := _Timer.TickCount,
+			message := "Zero-to-positive tick must increment TickCount by one"
+		).IsEqualTo(expected := _ExpectedTickCount + 1);
+		Assert.ThatBool(
+			actual := elapsedTicks + TIMING_TOLERANCE_TICKS >= TO_ULINT(POSITIVE_INTERVAL) / NANOSECONDS_PER_TICK,
+			message := "Zero-to-positive transition must wait for POSITIVE_INTERVAL from zero"
+		).IsTrue();
+
+		Assert.ThatBool(actual := _Timer.Cancel(), message := "PeriodicTimer must accept Cancel").IsTrue();
+		_Timer.Execute();
+		Assert.ThatBool(
+			actual := _Timer.State.Stopped
+				AND_THEN _Timer.StopReason.ExternalCancel
+				AND_THEN NOT _Timer.Succeeded
+				AND_THEN NOT _Timer.HasError
+				AND_THEN NOT _Timer.Triggered,
+			message := "Cancel must stop PeriodicTimer cleanly without Succeeded, HasError or Triggered"
+		).IsTrue();
+
+		IF NOT _Timer.Reset() THEN
+			RecordFailure(message := "Cancelled PeriodicTimer must accept Reset");
+			ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.DONE;
+			RETURN;
+		END_IF
+
+		Assert.ThatLongTime(
+			actual := _Timer.RemainingTime,
+			message := "READY RemainingTime with positive Interval must equal Interval"
+		).IsEqualTo(expected := POSITIVE_INTERVAL);
+
+		IF NOT _Timer.SetIntervalAndRestart(interval := POSITIVE_INTERVAL) THEN
+			RecordFailure(message := "SetIntervalAndRestart must start the positive fixed-delay run");
+			ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.DONE;
+			RETURN;
+		END_IF
+
+		Assert.ThatLongTime(
+			actual := _Timer.Interval,
+			message := "SetIntervalAndRestart must assign the new Interval"
+		).IsEqualTo(expected := POSITIVE_INTERVAL);
+		Assert.ThatULInt(
+			actual := _Timer.TickCount,
+			message := "SetIntervalAndRestart must reset TickCount"
+		).IsEqualTo(expected := 0);
+		_ExpectedTickCount := 0;
+		_ExpectPulseCleared := FALSE;
+		_SawClearedPulse := FALSE;
+		_SawPositiveRemaining := FALSE;
+		_Phase := PERIODIC_TIMER_TEST_PHASE.POSITIVE_TICKS;
+
+	PERIODIC_TIMER_TEST_PHASE.POSITIVE_TICKS:
+		_Timer.Execute();
+
+		IF _ExpectPulseCleared AND_THEN _Timer.TickCount = _ExpectedTickCount THEN
+			Assert.ThatBool(
+				actual := _Timer.Triggered,
+				message := "Triggered must be cleared on a non-tick Execute following a tick"
+			).IsFalse();
+			_ExpectPulseCleared := FALSE;
+			_SawClearedPulse := TRUE;
+		END_IF
+
+		IF _Timer.Triggered THEN
+			_ExpectedTickCount := _ExpectedTickCount + 1;
+			Assert.ThatBool(
+				actual := _Timer.Triggered AND_THEN _Timer.State.Running,
+				message := "Positive tick must preserve Triggered on repeated reads and stay RUNNING"
+			).IsTrue();
+			Assert.ThatULInt(
+				actual := _Timer.TickCount,
+				message := "Positive TickCount must increase monotonically by one per tick"
+			).IsEqualTo(expected := _ExpectedTickCount);
+			_ExpectPulseCleared := TRUE;
+		ELSE
+			observedElapsed := _Timer.ElapsedTime;
+
+			IF observedElapsed > TOF_Core.LongTimes.MIN_VALUE THEN
+				observedRemaining := _Timer.RemainingTime;
+				Assert.ThatLongTime(
+					actual := observedRemaining,
+					message := "RemainingTime during positive period must stay below Interval"
+				).IsLessThan(expected := POSITIVE_INTERVAL);
+				Assert.ThatLongTime(
+					actual := observedElapsed + observedRemaining,
+					message := "ElapsedTime + RemainingTime during positive period must equal Interval"
+				).IsEqualTo(expected := POSITIVE_INTERVAL);
+				_SawPositiveRemaining := TRUE;
+			END_IF
+
+			IF _ExpectedTickCount >= TARGET_TICKS
+				AND_THEN _SawClearedPulse
+				AND_THEN _SawPositiveRemaining
+			THEN
+				_Phase := PERIODIC_TIMER_TEST_PHASE.RESTART_RESET_AND_CANCEL;
+			END_IF
+		END_IF
+
+	PERIODIC_TIMER_TEST_PHASE.RESTART_RESET_AND_CANCEL:
+		Assert.ThatBool(
+			actual := _Timer.SetIntervalAndRestart(interval := LONG_INTERVAL),
+			message := "SetIntervalAndRestart must reset a running positive PeriodicTimer"
+		).IsTrue();
+		Assert.ThatULInt(
+			actual := _Timer.TickCount,
+			message := "SetIntervalAndRestart must clear TickCount"
+		).IsEqualTo(expected := 0);
+		Assert.ThatBool(
+			actual := _Timer.Triggered,
+			message := "SetIntervalAndRestart must clear Triggered"
+		).IsFalse();
+		Assert.ThatBool(actual := _Timer.Cancel(), message := "Final Cancel must succeed").IsTrue();
+		_Timer.Execute();
+		Assert.ThatBool(
+			actual := _Timer.State.Stopped
+				AND_THEN _Timer.StopReason.ExternalCancel
+				AND_THEN NOT _Timer.Succeeded
+				AND_THEN NOT _Timer.HasError
+				AND_THEN NOT _Timer.Triggered,
+			message := "Cancelled positive PeriodicTimer must stop cleanly with Triggered cleared"
+		).IsTrue();
+		_Timer.Execute();
+		Assert.ThatBool(
+			actual := _Timer.State.Stopped AND_THEN NOT _Timer.Triggered,
+			message := "Idle Execute after Cancel must keep Triggered cleared"
+		).IsTrue();
+		ExecuteTest := TOF_Testing.TEST_CYCLE_RESULT.DONE;
+END_CASE]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="OnAfterTest" Id="{e47eb677-2d58-485c-9987-32d93ac453d4}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(* Returns the owned timer to READY before reporting the result. *)
+METHOD PROTECTED OnAfterTest]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[Assert.ThatBool(
+	actual := PrepareTimerTestForReuse(timer := _Timer),
+	message := "The periodic timer must return to READY after cleanup"
+).IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+  </POU>
+</TcPlcObject>

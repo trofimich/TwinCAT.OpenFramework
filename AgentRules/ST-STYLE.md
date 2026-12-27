@@ -31,19 +31,27 @@
 
 ### Readability and Decomposition
 
-- Optimize methods for readability: keep one clear purpose, use guard clauses / early `RETURN` for shallow nesting, and
-  declare only needed locals. Omit single-use locals when inlining stays clear and valid in TwinCAT ST, but keep them
-  to clarify intent, avoid repetition, enforce evaluation order, or isolate `VAR_OUTPUT` buffers.
-- Extract `PRIVATE` helpers ([TWINCAT.md](TWINCAT.md#member-folders)) when mixed phases, deep branching, or
-  branch-specific locals obscure the main flow — not just for line count from multiline calls, and never fragmenting
+- Keep methods focused and flat with guard clauses / early `RETURN`, declaring only needed locals. Omit single-use
+  locals when inlining stays clear and valid in ST, keeping them only to clarify intent, avoid repetition, enforce
+  evaluation order, or protect a `VAR_IN_OUT` / `VAR_OUTPUT` target against aliasing or partial mutation of
+  caller-owned/shared state on failure. When callers pass a fresh or disposable buffer (or clearing/overwriting in place
+  preserves the contract), forward `VAR_IN_OUT` / `VAR_OUTPUT` directly instead of allocating a local stack copy
+  (especially `STRING`, `WSTRING`, `ERROR_MESSAGE`, `STRUCT`, or `ARRAY`).
+- Extract `PRIVATE` helpers ([TWINCAT.md](TWINCAT.md#member-folders)) only when mixed phases, deep branching, or
+  branch-specific locals obscure the main flow — never for line count from multiline calls, and never fragmenting
   linear steps or short checks. Preserve `__TRY`/`__CATCH` and stack-unwind safety, `__POUNAME()`/`__POSITION()`
   diagnostics, and `estimated-stack-usage` budgets.
 
 ### Naming Conventions
 
 - Use maximally clear, self-explanatory names across all identifiers (no vague words or ad-hoc abbreviations like
-  `cfg`/`cnt`/`msg`; domain acronyms like `ADS`, `POU`, `PDO`, `OOM` are fine). Express contracted role and behavior,
-  not internal mechanics: distinguish configuration, state, and observation, name specific actions or failure causes
+  `cfg`/`cnt`/`msg`; domain acronyms like `ADS`, `POU`, `PDO`, `OOM` are fine). Avoid generic placeholder nouns
+  (`Item`, `Value`, `Data`, `Info`) and bare verbs without their target object (`Parse`, `Serialize`) when a concrete
+  domain entity exists in the same type/interface family (`GetArrayElement` alongside `IsArray`/`GetArrayLength`,
+  `ParseDocument` alongside `BeginDocument`/`EndDocument`). Keep terminology consistent across sibling types,
+  interfaces, and their DocGen: distinguish `*Buffer` (working/scratch buffer) from stored state, `*Size` (byte size),
+  `*Length` (character/element count), and `*Capacity` (buffer capacity). Express contracted role and behavior, not
+  internal mechanics: distinguish configuration, state, and observation, name specific actions or failure causes
   (`ThrowOnGetMessage`, not `FailMessage`), and use `directory` for file system directories. Do not rename clear
   identifiers, third-party APIs, or public APIs for style without owner approval (deviations live in `BACKLOG.md`).
 - `UPPER_SNAKE_CASE`: type aliases, structs, unions, enum types/values, data-record/descriptor FBs outside `Object`
@@ -54,7 +62,10 @@
 - `PascalCase` for all other FBs/classes (no type prefixes: `List`, `AutomationRunner`), interfaces (leading `I` +
   client-facing role noun or `-able` capability: `IAutomationComponent`), and public/protected/internal methods and
   properties; `_PascalCase` for private FB fields (`_AllocationFailed`); `camelCase` for private methods/properties
-  (`cleanupTaskMemory`, `currentState`), locals, and parameters.
+  (`cleanupTaskMemory`, `currentState`), locals, and parameters. Do not use `Abstract` or `Base` prefixes for
+  `FUNCTION_BLOCK ABSTRACT`: name abstract base FBs after their domain role paired with the corresponding interface
+  `I<Name>` / `<Name>` (e.g., `ITimer` / `Timer`, `ITask` / `Task`, `IEventLoggerAlarm` / `EventLoggerAlarm`,
+  `IAlarmGroup` / `AlarmGroup`, `IRangeAnalogValueConverter` / `RangeAnalogValueConverter`).
 - No Hungarian/type prefixes (`p`, `b`, `s`, `str`, `n`, `i`, `a`, etc.) on variables, parameters, or pointers (`data`,
   `targetWords`, `currentLength`, `newMemory`); single-letter `i`, `j`, `k` are only for simple integer loop counters,
   and TwinCAT `bInitRetains` / `bInCopyCode` are preserved in `FB_init` / `FB_exit`.
@@ -65,10 +76,8 @@
   - `Create` constructs/allocates; `Parse`/`Format` convert text <-> values; `Read`/`Write` perform stream/document/cursor
     I/O; `Validate`/`Check` verify; `Request<Action>` requests a refusable lifecycle transition; event raisers use verbs
     (`BroadcastEvent`).
-  - Side-effect-free `BOOL` predicates use `Is`, `Has`, `Can`, `Are`, `Should`, or 3rd-person verbs (`Contains`,
-    `Equals`). Use a property (`{attribute 'monitoring' := 'call'}`) instead of a method for parameterless, cheap,
-    side-effect-free, non-throwing predicates; keep a method when the predicate takes parameters (including
-    `VAR_OUTPUT`), computes or traverses non-trivially (e.g. loops), or may fail or dereference an optional target.
+  - Side-effect-free `BOOL` predicate methods use `Is`, `Has`, `Can`, `Are`, `Should`, or 3rd-person verbs (`Contains`,
+    `Equals`); see [DESIGN.md](DESIGN.md#architecture--design) for property vs method selection.
   - Hooks/handlers use `On<Event>`, `OnBefore<Phase>`, `OnAfter<Phase>` (never bare `Before*`/`After*`, nor `On*` on
     action initiators).
   - Conversions: `To<Target>` from owner/single input (`ToString`, `ToError`); `As<Target>` to reinterpret stored data
@@ -76,9 +85,12 @@
     noun-named factory/helper programs (`GenericValueFactory.FromIntValue`). `That*` assertion chains (including
     negated predicates like `IsNot*` and `DoesNotContain`) belong only to Testing assertions.
 - Properties, `VAR_OUTPUT` values, and state variables use nouns, adjectives, or state predicates (`State`, `Busy`,
-  `HasError`; boolean options/policies like `UsePersistentMemory`, `AllowAll` are allowed), never actions. Keep boolean
-  names affirmative (`IsReady`, `IsEnabled`, not `IsNotReady`, `NoError`), events past-tense (`StateChanged`), and
-  transition conditions as holding facts (`DoorClosed`, `IsTimeoutElapsed`).
+  `HasError`; boolean options/policies like `UsePersistentMemory`, `AllowAll` are allowed), never actions. On `BOOL`
+  properties and states, keep `Has*`/`Can*` for ownership and permissions and `Is*` when the name reads as a noun
+  phrase (`IsDynamicInstance`) or collides with an action verb; omit `Is` on unambiguous adjectives/participles
+  (`Configured`, `Running`, `Finished`, `BoundToIO`). Keep boolean names affirmative (`Ready`, `Enabled`, not
+  `IsNotReady`, `NoError`), events past-tense (`StateChanged`), and transition conditions as holding facts
+  (`DoorClosed`, `TimeoutElapsed`).
 - `INamed.Name` display names use `WSTRING` (80 chars) across the API, including constructor name inputs, backing
   storage, and per-test reporter name parameters (longer inputs truncate per IEC rules). Composed paths and diagnostic
   messages keep their separately documented capacities.

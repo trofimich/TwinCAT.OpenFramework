@@ -4,11 +4,15 @@
 .DESCRIPTION
     Verifies UTF-8 BOM (on .Tc* files), CRLF line endings, XML well-formedness, GUID format and uniqueness,
     nested member folder declarations (including 'Overriden ...' spelling and trailing '\'), ST/DocGen line lengths
-    (120 warning / 140 error) and prohibited XML entity escaping in DocGen, plus .plcproj <Compile> registration.
+    (120 warning / 140 error) and prohibited XML entity escaping in DocGen, .plcproj <Compile> registration, and
+    .plcproj library-reference integrity against HEAD (blocking unauthorized changes to PlaceholderReference,
+    PlaceholderResolution, LibraryReference, ProjectReference, and library identity properties).
     Never modifies any file. Exits 0 on PASS, 1 on FAIL.
 #>
 [CmdletBinding()]
 param(
+    [switch]$AllowLibraryReferenceChanges,
+
     [Parameter(Position = 0, ValueFromRemainingArguments = $true)]
     [object[]]$Paths
 )
@@ -160,6 +164,181 @@ function Test-CodeLines {
     }
 }
 
+function Get-GitHeadFileText {
+    param([string]$RelPath)
+
+    $gitPath = $RelPath -replace '\\', '/'
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = 'git'
+    $psi.Arguments = "--no-optional-locks show `"HEAD:$gitPath`""
+    $psi.WorkingDirectory = $repoRoot
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    try {
+        [void]$proc.Start()
+        $stdout = $proc.StandardOutput.ReadToEnd()
+        $null = $proc.StandardError.ReadToEnd()
+        $proc.WaitForExit()
+        if ($proc.ExitCode -ne 0) {
+            return $null
+        }
+        if ($stdout.Length -gt 0 -and [int]$stdout[0] -eq 0xFEFF) {
+            $stdout = $stdout.Substring(1)
+        }
+        return $stdout
+    } catch {
+        return $null
+    } finally {
+        $proc.Dispose()
+    }
+}
+
+function Convert-LibraryNodeToCanonicalString {
+    param([System.Xml.XmlElement]$Element)
+
+    $attrs = New-Object System.Collections.Generic.List[string]
+    foreach ($attr in $Element.Attributes) {
+        if ($attr.Name -eq 'xmlns' -or $attr.Name.StartsWith('xmlns:')) { continue }
+        $attrs.Add("$($attr.Name)=$($attr.Value)")
+    }
+    $attrs.Sort([System.StringComparer]::Ordinal)
+
+    $children = New-Object System.Collections.Generic.List[string]
+    foreach ($child in $Element.ChildNodes) {
+        if ($child.NodeType -eq [System.Xml.XmlNodeType]::Element) {
+            $children.Add("$($child.LocalName)=$($child.InnerText)")
+        }
+    }
+    $children.Sort([System.StringComparer]::Ordinal)
+
+    return "$($Element.LocalName)[$($attrs -join ';')]{{$($children -join ';')}}"
+}
+
+function Get-PlcProjLibrarySnapshot {
+    param([System.Xml.XmlDocument]$XmlDoc)
+
+    $refTypes = @('PlaceholderReference', 'PlaceholderResolution', 'LibraryReference', 'ProjectReference')
+    $refMap = @{}
+    foreach ($refType in $refTypes) {
+        foreach ($node in $XmlDoc.SelectNodes("//*[local-name()='$refType']")) {
+            $inc = $node.GetAttribute('Include')
+            $key = "${refType}|${inc}"
+            $canonical = Convert-LibraryNodeToCanonicalString -Element $node
+            if ($refMap.ContainsKey($key)) {
+                $refMap[$key] = "$($refMap[$key])||$canonical"
+            } else {
+                $refMap[$key] = $canonical
+            }
+        }
+    }
+
+    $propNames = @(
+        'LibraryReferences',
+        'VirtualLibrary',
+        'Placeholder',
+        'DefaultNamespace',
+        'LanguageModelAttributeForLibrary',
+        'Title',
+        'Company',
+        'ProjectVersion'
+    )
+    $propMap = @{}
+    foreach ($propName in $propNames) {
+        $nodes = @($XmlDoc.SelectNodes("/*[local-name()='Project']/*[local-name()='PropertyGroup']/*[local-name()='$propName']"))
+        if ($nodes.Count -gt 0) {
+            $propMap[$propName] = ($nodes | ForEach-Object { $_.InnerText }) -join '||'
+        }
+    }
+
+    return [PSCustomObject]@{
+        References = $refMap
+        Properties = $propMap
+    }
+}
+
+function Test-PlcProjLibraryIntegrity {
+    param(
+        [string]$RelPath,
+        [System.Xml.XmlDocument]$CurrentXml
+    )
+
+    # 1. Static check: OpenFramework Referenced Libraries must keep '[...]' brackets in Resolution / DefaultResolution
+    $bracketedResolutions = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($resNode in $CurrentXml.SelectNodes("//*[local-name()='PlaceholderResolution']")) {
+        $inc = $resNode.GetAttribute('Include')
+        $valNode = $resNode.SelectSingleNode("*[local-name()='Resolution']")
+        $valText = if ($valNode) { $valNode.InnerText.Trim() } else { '' }
+        if ($valText.StartsWith('[')) {
+            [void]$bracketedResolutions.Add($inc)
+        } elseif ($inc -match '^TwinCAT[_ ]Open[_ ]Framework') {
+            $errors.Add("${RelPath}: Library <PlaceholderResolution Include=""$inc""> is missing '[...]' brackets in <Resolution> ('$valText').")
+        }
+    }
+
+    foreach ($refNode in $CurrentXml.SelectNodes("//*[local-name()='PlaceholderReference']")) {
+        $inc = $refNode.GetAttribute('Include')
+        if ($inc -match '^TwinCAT_OpenFramework_') {
+            $defNode = $refNode.SelectSingleNode("*[local-name()='DefaultResolution']")
+            $defText = if ($defNode) { $defNode.InnerText.Trim() } else { '' }
+            if (-not [string]::IsNullOrEmpty($defText) -and -not $defText.StartsWith('[') -and -not $bracketedResolutions.Contains($inc)) {
+                $errors.Add("${RelPath}: Referenced library <PlaceholderReference Include=""$inc""> is missing '[...]' brackets in <DefaultResolution> ('$defText'), which converts a Referenced Library into a regular library.")
+            }
+        }
+    }
+
+    # 2. Diff check against HEAD: block unauthorized changes to library references or library identity metadata
+    $headText = Get-GitHeadFileText -RelPath $RelPath
+    if ([string]::IsNullOrEmpty($headText)) { return }
+
+    $headXml = New-Object System.Xml.XmlDocument
+    $headXml.PreserveWhitespace = $true
+    try {
+        $headXml.LoadXml($headText)
+    } catch {
+        return
+    }
+
+    $headSnap = Get-PlcProjLibrarySnapshot -XmlDoc $headXml
+    $currSnap = Get-PlcProjLibrarySnapshot -XmlDoc $CurrentXml
+
+    $allRefKeys = @($headSnap.References.Keys + $currSnap.References.Keys | Sort-Object -Unique)
+    foreach ($key in $allRefKeys) {
+        $inHead = $headSnap.References.ContainsKey($key)
+        $inCurr = $currSnap.References.ContainsKey($key)
+        $parts = $key -split '\|', 2
+        $kind = $parts[0]
+        $inc = if ($parts.Count -gt 1) { $parts[1] } else { '' }
+
+        if ($inHead -and -not $inCurr) {
+            $errors.Add("${RelPath}: Library reference <$kind Include=""$inc""> was removed (do not modify library sections in .plcproj without explicit owner authorization).")
+        } elseif (-not $inHead -and $inCurr) {
+            $errors.Add("${RelPath}: Library reference <$kind Include=""$inc""> was added (do not modify library sections in .plcproj without explicit owner authorization).")
+        } elseif ($headSnap.References[$key] -cne $currSnap.References[$key]) {
+            $errors.Add("${RelPath}: Library reference <$kind Include=""$inc""> was modified (do not modify library sections in .plcproj without explicit owner authorization).")
+        }
+    }
+
+    $allPropKeys = @($headSnap.Properties.Keys + $currSnap.Properties.Keys | Sort-Object -Unique)
+    foreach ($propName in $allPropKeys) {
+        $inHead = $headSnap.Properties.ContainsKey($propName)
+        $inCurr = $currSnap.Properties.ContainsKey($propName)
+        if ($inHead -and -not $inCurr) {
+            $errors.Add("${RelPath}: Library property <$propName> was removed from <PropertyGroup>.")
+        } elseif (-not $inHead -and $inCurr) {
+            $errors.Add("${RelPath}: Library property <$propName> was added to <PropertyGroup>.")
+        } elseif ($headSnap.Properties[$propName] -cne $currSnap.Properties[$propName]) {
+            $errors.Add("${RelPath}: Library property <$propName> was modified ('$($headSnap.Properties[$propName])' -> '$($currSnap.Properties[$propName])').")
+        }
+    }
+}
+
 $targetFiles = @(Resolve-TargetFiles -InputPaths $Paths)
 
 if ($targetFiles.Count -eq 0 -and $errors.Count -eq 0) {
@@ -216,7 +395,12 @@ foreach ($file in $targetFiles) {
         continue
     }
 
-    if (-not $isTcSource) { continue }
+    if (-not $isTcSource) {
+        if (-not $AllowLibraryReferenceChanges) {
+            Test-PlcProjLibraryIntegrity -RelPath $rel -CurrentXml $xml
+        }
+        continue
+    }
 
     if (-not $text.StartsWith('<?xml version="1.0" encoding="utf-8"?>')) {
         $warnings.Add("${rel}: Does not start with standard '<?xml version=""1.0"" encoding=""utf-8""?>' header.")

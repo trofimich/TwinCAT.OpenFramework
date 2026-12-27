@@ -11,9 +11,9 @@ boundaries between subsystems; detailed contracts live beside the declarations i
   (zero-allocation facade), `ERROR` and `ERROR_MESSAGE` (`WSTRING(Parameters.ERROR_MESSAGE_WIDE_CHAR_SIZE)` = 500),
   `System` (per-task readiness/time/cycle count), `LogManager` (task-local
   `CurrentTaskLogger`/`ExecuteCurrentTaskLogger` with per-task re-entry protection),
-  `IEventLoggerMessage`/`AbstractEventLoggerMessage`/`FixedEventLoggerMessage`/`ConfigurableEventLoggerMessage`,
-  `IAlarm`/`IEventLoggerAlarm`/`AbstractEventLoggerAlarm`/`FixedEventLoggerAlarm`/`ConfigurableEventLoggerAlarm`,
-  `IAlarmGroup`/`IConfigurableAlarmGroup`/`AbstractAlarmGroup`/`FixedAlarmGroup<N>`/`ConfigurableAlarmGroup<N>`,
+  `IEventLoggerMessage`/`EventLoggerMessage`/`FixedEventLoggerMessage`/`ConfigurableEventLoggerMessage`,
+  `IAlarm`/`IEventLoggerAlarm`/`EventLoggerAlarm`/`FixedEventLoggerAlarm`/`ConfigurableEventLoggerAlarm`,
+  `IAlarmGroup`/`IConfigurableAlarmGroup`/`AlarmGroup`/`FixedAlarmGroup<N>`/`ConfigurableAlarmGroup<N>`,
   `ISerializable` / `ISerializationReader` / `ISerializationWriter` /
   `IDeserializationContext`, base `Actions`/`Events` interfaces.
 - **`Comparison` (`TOF_Comparison`) & `Collections` (`TOF_Collections`)**:
@@ -43,20 +43,21 @@ boundaries between subsystems; detailed contracts live beside the declarations i
     preserve `child.Enabled => parent.Enabled`.
   - A state transition during the outputs phase stops further traversal of the branch outputs; during the input
     phase with `Enabled = TRUE` traversal continues.
-  - `Reset` (works only in `Enabled` and `STOPPED`) rejects a direct child call when
-    `Parent.OperationalState <> OPERATIONAL_STATE.WORKING` (while `Branch.Reset` uses the internal
-    `IChildResetTarget.ResetFromParent` to reset eligible children before the branch enters `WORKING`),
-    evaluates mandatory `IResetInterlock` guards on the component
-    and its enabled `STOPPED` descendants before invoking hooks, rechecks after reset hooks and child Reset
-    results, clears `Error` only on success, preserves `OperationalStateReason` and records denials in `ResetBlockReason`
-    without creating a `CRITICAL` error; guard exceptions are logged at `ERROR` and fail closed, terminal OOM
-    propagates. `Reset` and `OnRecover` do not consult `ExceptionHandlingPolicy` for
+  - `Reset` applies to enabled `STOPPED` components. A direct child call requires
+    `Parent.OperationalState = OPERATIONAL_STATE.WORKING`. A branch calls `ResetFromParent` on
+    `IChildAutomationComponent` to reset eligible children while the branch is still `STOPPED`.
+    Branches traverse enabled `STOPPED` children through `IChildAutomationComponent.CheckResetInterlocks`.
+    Each implemented `IResetInterlock` can deny the reset before hooks. Reset rechecks after hooks and as
+    needed after examining child Reset results. It clears `Error` only on success. A denial preserves
+    `OperationalStateReason` and records the reason in `ResetBlockReason` without creating a `CRITICAL`
+    error. Guard exceptions are logged at `ERROR` and fail closed. Terminal OOM propagates.
+    `Reset` and `OnRecover` do not consult `ExceptionHandlingPolicy` for
     their own hooks — their failure always records a `CRITICAL` error and moves/keeps the component in `STOPPED`.
     For child errors in `Branch.Reset`/`doWork`, `IChildCriticalErrorHandlingPolicy` applies
     (`Ignore`/`SetErrorAndContinue` continue traversing the remaining children); `Branch.doWork` does not call
     `OnRecover` while an enabled child has an active critical error under `SET_ERROR_AND_CONTINUE`.
   - `OnAfterChildrenInitializing` is called through `AND_THEN` only after all children are ready;
-    `InitializationTimeout` immediately replaces `T#0S` in the setter and is extended in a branch to the maximum
+    `InitializationTimeout` immediately replaces `LTIME#0S` in the setter and is extended in a branch to the maximum
     among children; `Stop` and the `advanceStoppedChildren` safety guard move `WORKING → STOPPED` regardless of
     `Enabled`, and `Enable` does not run an automatic `Reset`.
 - **`IO.Models` (`TOF_IOModels`) & `Devices.IO` (`TOF_Devices_IO`)**:
@@ -70,7 +71,11 @@ boundaries between subsystems; detailed contracts live beside the declarations i
     propagates errors via `RecordChildError`.
     [Decision](Decisions/Tasks.md#2026-12-09-unifying-taskstopreason-into-stopreason-and-implementing-ierrorprovider-on-itask) ·
     [API migration](../Guides/TaskLifecycleMigration.md)
-  - `Timers` extends `Task` for time intervals (`Timer`).
+  - `Timers` provides a shared `ITimer` / `Timer` (`EXTENDS TOF_Tasks.Task`) base for `LTIME` interval
+    timers (`Interval`, `ElapsedTime`, `RemainingTime`, `Restart`, `SetIntervalAndRestart`) and five concrete
+    roles: `DelayTimer` (`IDelayTimer`), `PausableTimer` (`IPausableTimer EXTENDS IDelayTimer`),
+    `WatchdogTimer` (`IWatchdogTimer`), `PeriodicTimer` (`IPeriodicTimer`), and `SignalStabilityTimer`
+    (`ISignalStabilityTimer`). See [Guides/Timers.md](../Guides/Timers.md).
   - `FileSystem` executes file and directory tasks asynchronously. `FileContentManager` owns open, draining the
     file queue and close. Before an online change the owner completes these operations
     ([Guides/FileSystemOnlineChange.md](../Guides/FileSystemOnlineChange.md)).

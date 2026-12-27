@@ -139,7 +139,7 @@ actual library resolution in XAE, execution on the PLC and physical I/O were not
 | Testing/GroupedTestExample | BasicTestRunner → BasicTestGroup → AdditionTest and TimingTestGroup → TimerDelayTest. Children arrays reference their own constant instances, the root has parent=0, and nested elements have their own group. The expected two results and links to all levels were added. |
 | Collections/BorrowedListExample | One constant INT survives a list write-read. To demonstrate borrowing, it is enough to change 42 to 7 and see the result without adding again. Watch symbols are clarified. |
 | Exceptions/ExceptionSnapshotExample | GetLastException and ToError execute before the task memory is cleaned. It is described which message remains in the next cycle. |
-| JSON/JsonConfigurationExample | BeginDocument opens the root object, EndDocument closes it. The node is read before a repeated Parse. The README shows the document field, the value after reading and the success flag. |
+| JSON/JsonConfigurationExample | BeginDocument opens the root object, EndDocument closes it. The node is read before a repeated ParseDocument. The README shows the document field, the value after reading and the success flag. |
 | Tasks/CyclicTimerTaskExample | Reset prepares the timer for a repeated Start. Cancel only requests a stop; Execute continues until Stopped. The README has separate passes for interval completion and cancellation. |
 | FileSystem/CheckDirectoryExample | Execute services the check until stop. The comparison of a directory with a regular file is described: both checks can succeed, but DirectoryExists differs. On error, StopMessage should be read. |
 

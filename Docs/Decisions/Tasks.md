@@ -1,5 +1,70 @@
 # Tasks and FileSystem: current decisions
 
+<a id="timers-ltime-and-specialized-timers-2026-12-27"></a>
+
+## 2026-12-27. Migrating `TOF_Timers` to `LTIME`, introducing `ITimer` / `Timer` hierarchy, and adding four specialized timers
+
+With owner approval, `TOF_Timers` remains a separate library, was migrated completely from `TIME` /
+`Tc2_Standard.TON` to `LTIME` / `Tc2_Standard.LTON` / `TOF_Core.LongTimes.MIN_VALUE` (breaking change, no
+parallel `TIME` wrappers), and was refactored onto a shared `ITimer` / `Timer` base hierarchy covering
+all five concrete timer roles (without `LongTimer` or `DeadlineTimer`):
+
+- **`ITimer` (`EXTENDS TOF_Tasks.ITask`) & `Timer` (`FUNCTION_BLOCK ABSTRACT EXTENDS TOF_Tasks.Task IMPLEMENTS ITimer`)**:
+  common root interface and base FB in `Timer/` exposing `Interval : LTIME` (get/set), `ElapsedTime : LTIME`,
+  `RemainingTime : LTIME`, `Restart() : BOOL`, and `SetIntervalAndRestart(interval : LTIME) : BOOL`.
+  `Timer` owns `_Timer : Tc2_Standard.LTON`, provides virtual default implementations of `Interval`,
+  `ElapsedTime`, `RemainingTime` (`THIS^.Interval - THIS^.ElapsedTime` with underflow protection), and `OnReset`
+  (`_Timer(IN := FALSE)`), and implements `PRIVATE prepareRestart`, `FINAL Restart`, and `FINAL
+  SetIntervalAndRestart` (`THIS^.Interval := interval;` after `prepareRestart()`). Eliminates duplicated
+  restart/reset/remaining-time plumbing across concrete timers while leaving `OnBeforeStart` and `OnRunning` to
+  each concrete role.
+- **`DelayTimer` (`IDelayTimer EXTENDS ITimer`)**: replaces the former concrete `Timer` as the one-shot delay role
+  (`Elapsed`, `Triggered`), extending `Timer`. Anchors positive intervals in `OnBeforeStart`; zero interval
+  completes on the first `Execute()`.
+- **`PausableTimer` (`IPausableTimer EXTENDS IDelayTimer`)**: extends `DelayTimer` with non-persistent (RAM
+  only) `Pause`/`Resume` and overflow-safe `LTIME` accumulation across repeated pauses; `OnStopping` clears
+  `_Paused` so cancelling while paused never leaves `Paused = TRUE` in `STOPPED`.
+- **`WatchdogTimer` (`IWatchdogTimer EXTENDS ITimer`)**: extends `Timer` (inheriting `_Timer`,
+  `Restart`, `SetIntervalAndRestart`, and `SUPER^.OnReset()`). Rejects `Interval <= LTIME#0S` via
+  `ThrowArgumentValueNotSupported` in `OnBeforeStart` (so `Start`, `Restart`, and `SetIntervalAndRestart` with
+  `<= LTIME#0S` return `FALSE`); latches `_ActiveInterval` on `Start` and accepted `Feed` so changing `Interval`
+  to `LTIME#0S` while running cannot trigger a false immediate timeout; `Feed` refuses `Interval <= LTIME#0S`
+  without altering the active countdown; expiration in `OnRunning` returns `TASK_PROCESSING_STATE.ERROR` with
+  `stopReasonMessage` (no throw/catch inside `Task`).
+- **`PeriodicTimer` (`IPeriodicTimer EXTENDS ITimer`)**: extends `Timer` (inheriting `_Timer`,
+  `ElapsedTime`, `RemainingTime`, `Restart`, `SetIntervalAndRestart`, and calling `SUPER^.OnReset()`). Implements
+  **fixed-delay only** (no `MissedTicks`, no fixed-rate), consistent with `LinearRamp`, `MoveFromToActivity`, and
+  `IntersectionController`. Stays `RUNNING` until `Cancel()`; `Triggered` is cleared on the next `Execute()`, in
+  `OnStopping()`, `OnReset()`, `OnBeforeStart()`, and `Restart()`. `LTIME#0S` resets `LTON` and ticks once per
+  `Execute()`, so switching from `LTIME#0S` to a positive `Interval` while running starts the new period cleanly
+  from zero.
+- **`SignalStabilityTimer` (`ISignalStabilityTimer EXTENDS ITimer`)**: extends `Timer` (inheriting
+  `_Timer`, `Interval`, `ElapsedTime`, `RemainingTime`, `Restart`, `SetIntervalAndRestart`, and `OnReset`).
+  Exposes `Signal`, `TargetState` (default `TRUE`), `Stable`, and `Triggered`. `OnBeforeStart` resets `LTON`
+  without arming it; inherited `OnReset` resets `LTON` while preserving `Interval`, `TargetState`, and `Signal`.
+
+See [Guides/Timers.md](../../Guides/Timers.md).
+
+<a id="task-check-start-permission-2026-12-26"></a>
+
+## 2026-12-26. Replacing `ITaskRunAdmission` with `ITask.CheckStartPermission`
+
+With owner approval, `TOF_Tasks.ITaskRunAdmission` (`CanStartRun`) was deleted and replaced by
+`ITask.CheckStartPermission(VAR_OUTPUT refuseReason : TOF_Core.ERROR_MESSAGE) : BOOL` directly on `ITask` and as a
+non-`FINAL` method on `Task` returning `TRUE` by default. No `CanStart`, `CanCancel`, or `CanReset` properties were
+added.
+
+- `CheckStartPermission` is a read-only, non-throwing check independent of `State.Ready`; `Reset` does not reopen
+  permission.
+- `Task.Start()` enforces it in `READY` before `OnBeforeStart()`, and `Task.Reset()` enforces it in `STOPPED` before
+  `OnReset()` and clearing run state (leaving `READY` `Reset()` as a no-op returning `TRUE`). Refusal preserves
+  `StopReason`, `HasError`, and `Error`.
+- A private safe-call helper converts an empty denial reason or a callback exception to refusal using
+  `"Task start permission denied"` (or the exception message when available) without clearing terminal OOM.
+
+Compatibility (breaking change): direct `ITask` implementations must add `CheckStartPermission`; consumers referencing
+`ITaskRunAdmission` must migrate to `ITask.CheckStartPermission` / overriding `Task.CheckStartPermission`.
+
 <a id="task-stop-reason-and-error-provider-2026-12-09"></a>
 
 ## 2026-12-09. Unifying TaskStopReason into StopReason and implementing IErrorProvider on ITask
@@ -224,9 +289,9 @@ and their integration with `Loggers`.
   `"Task '<Name>' stopping failed"`, or the fixed `Start`/`Reset` refusal text is used, preserving any fatal
   allocation latch.
 - **`Timer` (`TOF_Timers.Timer`)**:
-  - A positive `Interval` starts TON in `Start` (`Triggered` in the same `Execute` that detected `TON.Q`). A
+  - A positive `Interval` starts LTON in `Start` (`Triggered` in the same `Execute` that detected `LTON.Q`). A
     refused `Start` that already performed the base preparation leaves no stale anchor: the next accepted
-    `Start` clears retained TON timing and re-anchors the interval at zero.
+    `Start` clears retained LTON timing and re-anchors the interval at zero.
   - A zero `Interval` is evaluated in the first `Execute` after `Start` and immediately yields
     `Elapsed`/`Triggered`.
   - `ITimer` exposes `Restart` for repeating the configured interval and `SetIntervalAndRestart` for applying a
@@ -255,17 +320,16 @@ and their integration with `Loggers`.
   `RemoveEmptyDirectory`, `CheckDirectoryExists`, `CreateDirectoryIfNotExists`, `RemoveEmptyDirectoryIfExists`) drain
   the pending native FB in `OnStopping` until `NOT bBusy` (with a one-shot abort edge for enumeration where needed)
   without starting new I/O.
-- `IFileHandleResourceBindingTarget.SetFileHandleResource` (internal, used by `FileContentManager.Enqueue`) and
+- `IFileContentTask.SetFileContentManager` (internal, used by `FileContentManager.Enqueue`) and
   `IFileContentTask.ClearFileBinding` allow setting/clearing the binding only in `READY` (raising
   `InvalidStateException` otherwise); for a detached `STOPPED` child the caller must perform `Reset`.
 - `FileContentManager.Enqueue` validates the child (`ArgumentNotSpecifiedException`, `InvalidStateException` if not
-  `READY`, `ArgumentTypeNotSupportedException`) before inserting into the queue and binds `FileHandleResource` only
-  after insertion succeeds.
+  `READY`) before inserting into the queue and binds the child to itself only after insertion succeeds.
 - Configuration property setters on `FileContentManager` and all `FileSystem` tasks require `State.Ready` (raising
   `InvalidStateException` otherwise); `FileContentManager.Reset` clears the queue while preserving all configured
   inputs (`FilePath`, `ModeFlags`, `PathType`, `AmsNetId`, `Timeout`), matching all standalone tasks.
 - `IFileSystemTask.AmsNetId` is read-only at the interface level: standalone file/directory tasks expose a writable
-  `AmsNetId` property on their concrete FBs, while `FileContentTask` reads `AmsNetId` from its bound `FileHandleResource`.
+  `AmsNetId` property on their concrete FBs, while `FileContentTask` reads `AmsNetId` from its bound `FileContentManager`.
 - `WriteBytes` checks `cbWrite = cbWriteLen`; a short write without `bError` produces `ERROR`/`FAILURE` diagnostics
   without automatic completion of the write.
 - **Preparation for online change**: active file tasks, `FileContentManager`, `SimpleTextFileLogger` and `QueuedLogger`

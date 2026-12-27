@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="WideStrings" Id="{a08ca29b-58ac-448f-9daf-cbacb656ba72}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -1607,18 +1607,23 @@ InternalJoin := InternalJoin AND NOT DynamicMemoryManager.HasAllocationFailed;]]
       <Declaration><![CDATA[(*
 Replaces matching substrings in the supplied text buffer.
 
-Replaces exact, case-sensitive, non-overlapping occurrences in place. An empty oldSubstring succeeds without
-changes and sets replacementCount to zero. An empty newSubstring deletes matched text. Zero maxReplacements
-means no replacement limit; skipReplacements skips the first matching occurrences. Returns FALSE if a memory
-operation fails or the result does not fit. Replacement is not atomic. If the next replacement would exceed
-buffer capacity, it is not performed; completed replacements remain, replacementCount reports their count, and
-the valid source remains null-terminated. These guarantees concern capacity failure with valid input buffers,
-not invalid memory access. The caller supplies live buffers of the correct encoding; sourceString must be
-writable and its size must include space for the terminator.
+Replaces exact, case-sensitive, non-overlapping occurrences in place. Rejects an invalid source descriptor
+or a buffer overlap between sourceString and oldSubstring or newSubstring before writing (setting
+buffersOverlapped to TRUE and replacementCount to zero). An empty oldSubstring succeeds without changes
+and sets replacementCount to zero. An empty newSubstring deletes matched text. Zero maxReplacements means
+no replacement limit; skipReplacements skips the first matching occurrences. Stops with countOverflowed
+set to TRUE and returns FALSE before applying a 65,536th replacement, leaving 65,535 null-terminated
+replacements and replacementCount = 65535. Returns FALSE if a memory operation fails or the result does not
+fit. Replacement is not atomic on capacity or count-limit failure: completed replacements remain,
+replacementCount reports their count, and the valid source remains null-terminated. The caller supplies
+live buffers of the correct encoding; sourceString must be writable and its size must include space for
+the terminator.
 *)
 // oldSubstring — Text to replace; empty performs no replacements.
 // newSubstring — Replacement text; empty deletes each selected match.
 // replacementCount — Number of completed replacements.
+// buffersOverlapped — TRUE when sourceString overlaps oldSubstring or newSubstring.
+// countOverflowed — TRUE when another match would exceed the UINT replacementCount limit (65535).
 METHOD INTERNAL InternalReplaceInSource : BOOL
 VAR_INPUT
 	sourceString : __SYSTEM.AnyType;
@@ -1629,6 +1634,8 @@ VAR_INPUT
 END_VAR
 VAR_OUTPUT
 	replacementCount : UINT;
+	buffersOverlapped : BOOL;
+	countOverflowed : BOOL;
 END_VAR
 VAR
 	sourceStringMemorySize : UDINT;
@@ -1650,20 +1657,46 @@ END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[InternalReplaceInSource := FALSE;
 replacementCount := 0;
+buffersOverlapped := FALSE;
+countOverflowed := FALSE;
+
+IF sourceString.pValue = Memory.NULL_ADDRESS
+	OR_ELSE sourceString.diSize < TO_DINT(CHAR_SIZE)
+THEN
+	RETURN;
+END_IF
+
+sourceStringMemorySize := TO_UDINT(sourceString.diSize);
 oldSubstringLength := InternalGetLength(value := oldSubstring) * CHAR_SIZE;
+newSubstringLength := InternalGetLength(value := newSubstring) * CHAR_SIZE;
+
+IF buffersOverlap(
+		firstAddress := sourceString.pValue,
+		firstSize := sourceStringMemorySize,
+		secondAddress := oldSubstring,
+		secondSize := oldSubstringLength + CHAR_SIZE
+	)
+	OR_ELSE buffersOverlap(
+		firstAddress := sourceString.pValue,
+		firstSize := sourceStringMemorySize,
+		secondAddress := newSubstring,
+		secondSize := newSubstringLength + CHAR_SIZE
+	)
+THEN
+	buffersOverlapped := TRUE;
+	RETURN;
+END_IF
 
 IF oldSubstringLength = 0 THEN
 	InternalReplaceInSource := TRUE;
 	RETURN;
 END_IF
 
-sourceStringMemorySize := TO_UDINT(sourceString.diSize);
 sourceStringLength := InternalGetLength(value := sourceString.pValue) * CHAR_SIZE;
 
 handledString := sourceString.pValue;
 handledStringLength := sourceStringLength;
 
-newSubstringLength := InternalGetLength(value := newSubstring) * CHAR_SIZE;
 checkMemorySize := oldSubstringLength < newSubstringLength;
 
 WHILE handledStringLength >= oldSubstringLength DO
@@ -1686,6 +1719,11 @@ WHILE handledStringLength >= oldSubstringLength DO
 		CONTINUE;		
 	END_IF
 	
+	IF replacementCount = UnsignedInt16.MAX_VALUE THEN
+		countOverflowed := TRUE;
+		RETURN;
+	END_IF
+
 	handledString := handledString + (substringPosition * CHAR_SIZE) - CHAR_SIZE;
 	handledStringLength := handledStringLength - (substringPosition * CHAR_SIZE) + CHAR_SIZE;
 
@@ -2163,18 +2201,20 @@ PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
 Replaces exact, case-sensitive, non-overlapping occurrences in place. An empty oldSubstring succeeds without
 changes and sets replacementCount to zero. An empty newSubstring deletes matched text. Zero maxReplacements
 means no replacement limit; skipReplacements skips the first matching occurrences. Raises
-NotSupportedException for an incompatible source type and TargetVariableMemoryOverflowException if replacement
-cannot complete. Replacement is not atomic. If the next replacement would exceed buffer capacity, it is not
-performed; completed replacements remain, replacementCount reports their count, and the valid source remains
-null-terminated. These guarantees concern capacity failure with valid input buffers, not invalid memory
-access. The caller supplies live buffers of the correct encoding; sourceString must be writable and its size
-must include space for the terminator.
-Known runtime type classes appear by their TYPE_ names; unknown values retain their decimal codes.
+NotSupportedException for an incompatible source type, when sourceString overlaps oldSubstring or newSubstring
+(leaving sourceString unchanged), or when more than 65,535 replacements would be performed (stopping before
+the 65,536th replacement). Raises TargetVariableMemoryOverflowException for an invalid source descriptor or
+when the next replacement would exceed buffer capacity. On capacity or count-limit failure, completed
+replacements remain and the valid source remains null-terminated. On exception unwind, TwinCAT does not copy
+VAR_OUTPUT arguments back to the caller, so the caller's replacementCount variable is not updated; use
+TryReplaceInSource to observe replacementCount on failure. The caller supplies live buffers of the correct
+encoding; sourceString must be writable and its size must include space for the terminator. Known runtime
+type classes appear by their TYPE_ names; unknown values retain their decimal codes.
 </description>
 *)
 //!<param name="oldSubstring">Text to replace; empty performs no replacements.</param>
 //!<param name="newSubstring">Replacement text; empty deletes each selected match.</param>
-//!<param name="replacementCount">Number of completed replacements.</param>
+//!<param name="replacementCount">Number of completed replacements on normal return; not updated on exception.</param>
 METHOD ReplaceInSource
 VAR_INPUT
 	sourceString : ANY_STRING;
@@ -2190,11 +2230,9 @@ END_VAR
 VAR_OUTPUT
 	replacementCount : UINT;
 END_VAR
-VAR	
-	
-	replaceResult : BOOL; 
-END_VAR
 VAR
+	buffersOverlapped : BOOL;
+	countOverflowed : BOOL;
 	formattedExceptionMessage : WSTRING(255);
 END_VAR]]></Declaration>
       <Implementation>
@@ -2219,8 +2257,30 @@ IF NOT InternalReplaceInSource(
 	newSubstring := ADR(newSubstring),
 	maxReplacements := maxReplacements,
 	skipReplacements := skipReplacements,
-	replacementCount => replacementCount
+	replacementCount => replacementCount,
+	buffersOverlapped => buffersOverlapped,
+	countOverflowed => countOverflowed
 ) THEN
+	IF buffersOverlapped THEN
+		Exceptions.ThrowNotSupported(
+			sourceNamespaceName := NamespaceName,
+			sourceClassName := ClassName,
+			sourcePOUName := __POUNAME(),
+			sourcePosition := __POSITION(),
+			message := "Overlapping source and substring buffers are not supported"
+		);
+	END_IF
+
+	IF countOverflowed THEN
+		Exceptions.ThrowNotSupported(
+			sourceNamespaceName := NamespaceName,
+			sourceClassName := ClassName,
+			sourcePOUName := __POUNAME(),
+			sourcePosition := __POSITION(),
+			message := "Replacement count exceeds UINT maximum (65535)"
+		);
+	END_IF
+
 	Exceptions.ThrowTargetVariableMemoryOverflow(
 		sourceNamespaceName := NamespaceName,
 		sourceClassName := ClassName,
@@ -2239,18 +2299,20 @@ END_IF]]></ST>
 Replaces exact, case-sensitive, non-overlapping occurrences in place. An empty oldSubstring succeeds without
 changes and sets replacementCount to zero. An empty newSubstring deletes matched text. Zero maxReplacements
 means no replacement limit; skipReplacements skips the first matching occurrences. Raises
-NotSupportedException for an incompatible source type and TargetVariableMemoryOverflowException if replacement
-cannot complete. Replacement is not atomic. If the next replacement would exceed buffer capacity, it is not
-performed; completed replacements remain, replacementCount reports their count, and the valid source remains
-null-terminated. These guarantees concern capacity failure with valid input buffers, not invalid memory
-access. The caller supplies live buffers of the correct encoding; sourceString must be writable and its size
-must include space for the terminator.
-Known runtime type classes appear by their TYPE_ names; unknown values retain their decimal codes.
+NotSupportedException for an incompatible source type, when sourceString overlaps oldSubstring or newSubstring
+(leaving sourceString unchanged), or when more than 65,535 replacements would be performed (stopping before
+the 65,536th replacement). Raises TargetVariableMemoryOverflowException for an invalid source descriptor or
+when the next replacement would exceed buffer capacity. On capacity or count-limit failure, completed
+replacements remain and the valid source remains null-terminated. On exception unwind, TwinCAT does not copy
+VAR_OUTPUT arguments back to the caller, so the caller's replacementCount variable is not updated; use
+TryReplaceInSource255 to observe replacementCount on failure. The caller supplies live buffers of the correct
+encoding; sourceString must be writable and its size must include space for the terminator. Known runtime
+type classes appear by their TYPE_ names; unknown values retain their decimal codes.
 </description>
 *)
 //!<param name="oldSubstring">Text to replace; empty performs no replacements.</param>
 //!<param name="newSubstring">Replacement text; empty deletes each selected match.</param>
-//!<param name="replacementCount">Number of completed replacements.</param>
+//!<param name="replacementCount">Number of completed replacements on normal return; not updated on exception.</param>
 METHOD ReplaceInSource255
 VAR_INPUT
 	sourceString : ANY_STRING;
@@ -2262,11 +2324,9 @@ END_VAR
 VAR_OUTPUT
 	replacementCount : UINT;
 END_VAR
-VAR	
-	
-	replaceResult : BOOL; 
-END_VAR
 VAR
+	buffersOverlapped : BOOL;
+	countOverflowed : BOOL;
 	formattedExceptionMessage : WSTRING(255);
 END_VAR]]></Declaration>
       <Implementation>
@@ -2291,8 +2351,30 @@ IF NOT InternalReplaceInSource(
 	newSubstring := ADR(newSubstring),
 	maxReplacements := maxReplacements,
 	skipReplacements := skipReplacements,
-	replacementCount => replacementCount
+	replacementCount => replacementCount,
+	buffersOverlapped => buffersOverlapped,
+	countOverflowed => countOverflowed
 ) THEN
+	IF buffersOverlapped THEN
+		Exceptions.ThrowNotSupported(
+			sourceNamespaceName := NamespaceName,
+			sourceClassName := ClassName,
+			sourcePOUName := __POUNAME(),
+			sourcePosition := __POSITION(),
+			message := "Overlapping source and substring buffers are not supported"
+		);
+	END_IF
+
+	IF countOverflowed THEN
+		Exceptions.ThrowNotSupported(
+			sourceNamespaceName := NamespaceName,
+			sourceClassName := ClassName,
+			sourcePOUName := __POUNAME(),
+			sourcePosition := __POSITION(),
+			message := "Replacement count exceeds UINT maximum (65535)"
+		);
+	END_IF
+
 	Exceptions.ThrowTargetVariableMemoryOverflow(
 		sourceNamespaceName := NamespaceName,
 		sourceClassName := ClassName,
@@ -2783,14 +2865,15 @@ __ENDTRY]]></ST>
 <description>
 Replaces exact, case-sensitive, non-overlapping occurrences in place. An empty oldSubstring succeeds without
 changes and sets replacementCount to zero. An empty newSubstring deletes matched text. Zero maxReplacements
-means no replacement limit; skipReplacements skips the first matching occurrences. Returns FALSE for an
-incompatible source type or if replacement cannot complete. Replacement is not atomic. If the next replacement
-would exceed buffer capacity, it is not performed; completed replacements remain, replacementCount reports
-their count, and the valid source remains null-terminated. These guarantees concern capacity failure with
-valid input buffers, not invalid memory access. The caller supplies live buffers of the correct encoding;
-sourceString must be writable and its size must include space for the terminator. Catches exceptions and
-returns FALSE; terminal allocation state is preserved for the task boundary. Partial writes are not rolled
-back. Valid buffer lifetime and capacity remain caller preconditions.
+means no replacement limit; skipReplacements skips the first matching occurrences. Returns FALSE without
+modifying sourceString (with replacementCount = 0) for an incompatible source type, an invalid descriptor, or
+when sourceString overlaps oldSubstring or newSubstring. Returns FALSE before applying a 65,536th replacement
+(leaving 65,535 null-terminated replacements and replacementCount = 65535) or when the next replacement would
+exceed buffer capacity. On capacity or count-limit failure, completed replacements remain, replacementCount
+reports their count, and the valid source remains null-terminated. The caller supplies live buffers of the
+correct encoding; sourceString must be writable and its size must include space for the terminator. Catches
+exceptions and returns FALSE; terminal allocation state is preserved for the task boundary. Partial writes
+are not rolled back. Valid buffer lifetime and capacity remain caller preconditions.
 </description>
 *)
 //!<param name="oldSubstring">Text to replace; empty performs no replacements.</param>
@@ -2837,14 +2920,15 @@ __ENDTRY]]></ST>
 <description>
 Replaces exact, case-sensitive, non-overlapping occurrences in place. An empty oldSubstring succeeds without
 changes and sets replacementCount to zero. An empty newSubstring deletes matched text. Zero maxReplacements
-means no replacement limit; skipReplacements skips the first matching occurrences. Returns FALSE for an
-incompatible source type or if replacement cannot complete. Replacement is not atomic. If the next replacement
-would exceed buffer capacity, it is not performed; completed replacements remain, replacementCount reports
-their count, and the valid source remains null-terminated. These guarantees concern capacity failure with
-valid input buffers, not invalid memory access. The caller supplies live buffers of the correct encoding;
-sourceString must be writable and its size must include space for the terminator. Catches exceptions and
-returns FALSE; terminal allocation state is preserved for the task boundary. Partial writes are not rolled
-back. Valid buffer lifetime and capacity remain caller preconditions.
+means no replacement limit; skipReplacements skips the first matching occurrences. Returns FALSE without
+modifying sourceString (with replacementCount = 0) for an incompatible source type, an invalid descriptor, or
+when sourceString overlaps oldSubstring or newSubstring. Returns FALSE before applying a 65,536th replacement
+(leaving 65,535 null-terminated replacements and replacementCount = 65535) or when the next replacement would
+exceed buffer capacity. On capacity or count-limit failure, completed replacements remain, replacementCount
+reports their count, and the valid source remains null-terminated. The caller supplies live buffers of the
+correct encoding; sourceString must be writable and its size must include space for the terminator. Catches
+exceptions and returns FALSE; terminal allocation state is preserved for the task boundary. Partial writes
+are not rolled back. Valid buffer lifetime and capacity remain caller preconditions.
 </description>
 *)
 //!<param name="oldSubstring">Text to replace; empty performs no replacements.</param>
@@ -2879,6 +2963,42 @@ END_VAR
 __CATCH
 	TryReplaceInSource255 := FALSE;
 __ENDTRY]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="buffersOverlap" Id="{6f662b24-2333-438e-99ed-a8689b75dcd9}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Reports whether two byte ranges overlap in memory without address overflow.
+
+Returns FALSE when either address is null or either byte size is zero.
+*)
+METHOD PRIVATE buffersOverlap : BOOL
+VAR_INPUT
+	firstAddress : PVOID;
+	firstSize : UDINT;
+	secondAddress : PVOID;
+	secondSize : UDINT;
+END_VAR
+VAR
+	firstStart : ULINT;
+	secondStart : ULINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF firstAddress = Memory.NULL_ADDRESS
+	OR_ELSE secondAddress = Memory.NULL_ADDRESS
+	OR_ELSE firstSize = 0
+	OR_ELSE secondSize = 0
+THEN
+	RETURN;
+END_IF
+
+firstStart := TO_ULINT(firstAddress);
+secondStart := TO_ULINT(secondAddress);
+
+IF secondStart >= firstStart THEN
+	buffersOverlap := (secondStart - firstStart) < TO_ULINT(firstSize);
+ELSE
+	buffersOverlap := (firstStart - secondStart) < TO_ULINT(secondSize);
+END_IF]]></ST>
       </Implementation>
     </Method>
   </POU>

@@ -40,15 +40,14 @@ block only dependent work; continue independent work.
 | `Sources/`, `Concepts/`, `Guides/`, `README.md`, `TECHNICAL_DESCRIPTION.md`, `Tags.txt`, `Icons/`, `Screenshots/`, `CompiledLibraries/` | PLC sources, concepts/guides, public/publication metadata, images, and Git-ignored build output |
 
 Update designated files rather than creating competing TODO/backlog/status/plan files. Initialize `Audit/` files only
-when needed and never invent missing decisions or results; when continuing work, cross-check `Audit/` and `BACKLOG.md`
-claims against the base revision and current files:
+when needed, never invent missing decisions or results, and cross-check `Audit/` and `BACKLOG.md` claims against the
+base revision and current files when continuing work:
 - `Audit/PLAN.md`: any plan request authorizes writing `Audit/PLAN.md` as `Чернетка` (ask before overwriting an
-  unfinished plan; never keep plans only in chat or tool-private artifacts). Update phase progress on disk per
-  `Audit/README.md` (`[x]`/`[>]`/`[ ]`, base revision, status, chat decisions not in `git diff`), and delete it once
-  all phases pass review and pending Build 4026 checks move to `Audit/VALIDATION.md`.
-- `Audit/VALIDATION.md` & `Audit/Reports/<topic>.md`: queue unexecuted Build 4026 owner checks for recent changes in
-  `VALIDATION.md`, removing entries on owner `PASS` and deleting the file when empty; delete temporary `Reports/` files
-  once findings are fixed or triaged to `BACKLOG.md`.
+  unfinished plan; never keep plans only in chat or tool-private artifacts). Track phase progress on disk per
+  `Audit/README.md` (`[x]`/`[>]`/`[ ]`, base revision, status, chat decisions not in `git diff`), and delete `PLAN.md`
+  once all phases pass review and unexecuted Build 4026 checks are queued in `Audit/VALIDATION.md`.
+- `Audit/VALIDATION.md` & `Audit/Reports/<topic>.md`: remove `VALIDATION.md` entries on owner `PASS` and delete the
+  file when empty; delete temporary `Reports/` files once findings are fixed or triaged to `BACKLOG.md`.
 
 ## Language, terms, and authorizations
 
@@ -68,9 +67,10 @@ claims against the base revision and current files:
 
 ## Scope and design
 
-- Write the simplest code satisfying the contract: do not add unrequested functions, members, patterns, abstractions, or
-  handling beyond mandatory contract and TwinCAT safety rules. Do not rewrite existing code without direct need;
-  preserve owner changes and separate refactoring, optimization, and behavior changes.
+- Solve only the authorized task with the smallest direct change satisfying the contract and TwinCAT safety/determinism
+  rules: reuse existing framework types and patterns first, and do not add unrequested features, speculative
+  interfaces/base FBs/hooks, configuration flags, wrapper layers, or handling for impossible states. Do not rewrite
+  working code without direct need; preserve owner changes and separate refactoring, optimization, and behavior changes.
 - Preserve settled decisions unless new evidence or explicit instructions justify reopening them.
 - Fix issues necessary for correctness within the authorized task (explain any necessary scope expansion before
   dependent changes; do not silently turn a task into a repository-wide refactor). Record independent findings in
@@ -87,11 +87,8 @@ claims against the base revision and current files:
   activation, or DocGen generation, and do not stage, commit/amend, push, reset, checkout, restore, or stash in Git.
   Reading, searching, Git `status`/`diff`/`log`/`show`, and running the read-only static file checker
   `.agents/skills/deliver-change/scripts/Test-TwinCatFiles.ps1` are permitted.
-- Cover new behavior and fixed defects with contract-driven regression tests per `AgentRules/TESTING-AND-AUDIT.md` in
-  the dedicated `tester` phase (authorized by plan approval) and queue Build 4026 runtime/XAE checks in
-  `Audit/VALIDATION.md`.
-- Verify every delivery in a fresh read-only `reviewer` context against `AgentRules/*`, `Test-TwinCatFiles.ps1`, bounded
-  dynamic allocation and execution time (PLC determinism), and rollback/review pointers, resolving confirmed in-scope
-  failures before handing back to the owner.
+- Cover new behavior and fixed defects with contract-driven regression tests (`tester` phase, authorized by plan
+  approval) and verify every delivery in a fresh read-only `reviewer` context against `AgentRules/*` and
+  `Test-TwinCatFiles.ps1`, resolving confirmed in-scope issues before handing back to the owner.
 - Verification evidence applies only to its recorded revision. Distinguish reasoning, static review, compilation, and
   runtime evidence; never present unexecuted verification as passed or claim independent/owner review without evidence.

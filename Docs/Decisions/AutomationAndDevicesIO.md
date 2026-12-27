@@ -72,10 +72,10 @@ The owner approved extending LightsStateName to full INTERSECTION_LIGHTS_STATE n
     invoking reset hooks, recording `"Parent component (<Name>) is <State>"` in `ResetBlockReason`; post-hook
     rechecks enforce the same condition. Parent `IResetInterlock` guards remain excluded from direct child
     `Reset` per the 2026-12-22 decision.
-  - **Parent-orchestrated `Reset`:** because a branch remains `STOPPED` until its children and reset hooks
-    succeed, `BranchAutomationComponent.Reset` invokes children via the hidden internal interface
-    `IChildResetTarget.ResetFromParent`, bypassing only the parent-state check without changing public
-    `IAutomationComponent`.
+  - **Parent-orchestrated `Reset`.** A branch remains `STOPPED` until its children and reset hooks succeed.
+    `BranchAutomationComponent.Reset` invokes a library-only child reset operation that bypasses only the
+    parent-state check. The [2026-12-28 decision](#2026-12-28-internal-child-reset-contract) records where
+    this operation is declared.
   - **Execution/bypass axis (`Enabled`):** `InputLeafAutomationComponent.ProcessInput`,
     `OutputLeafAutomationComponent.ProcessOutput`, `InputOutputLeafAutomationComponent.ProcessInput`/`ProcessOutput`,
     and `CompositeAutomationComponent.ProcessInput`/`ProcessOutput` enforce `Enabled` themselves (and
@@ -88,3 +88,16 @@ The owner approved extending LightsStateName to full INTERSECTION_LIGHTS_STATE n
   keeping the cyclic `advanceStoppedChildren` guard as the sole enforcement (rejected because it allowed a
   spurious `STOPPED -> WORKING -> STOPPED` cycle), and adding a parameter to public `IAutomationComponent.Reset`
   (rejected to preserve the public contract).
+
+## 2026-12-28. Internal child reset contract
+
+**Status.** The owner approved the interface consolidation in chat.
+
+- `IChildAutomationComponent` declares `CheckResetInterlocks` and `ResetFromParent` as internal methods.
+  Both operations are required for every child, so branch reset calls them directly on enabled `STOPPED`
+  children. The previous design discovered two separate hidden interfaces for these operations.
+- `IResetInterlock` remains an optional role. Each implemented guard can deny the reset during
+  `CheckResetInterlocks`. The leaf and branch base FBs supply the required child methods to their
+  descendants. A direct implementation of `IChildAutomationComponent` or a derived interface must supply
+  both operations. Application code requests recovery through `Reset`, which enforces the parent-state
+  rule for direct child calls.

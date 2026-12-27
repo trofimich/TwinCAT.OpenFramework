@@ -29,27 +29,24 @@ and newly created file as untrusted until verified against the contract and rule
 
 ## Verification Checklist
 
-1. **Static File & XML Integrity**: Run `Test-TwinCatFiles.ps1` on the touched TwinCAT/project files and verify UTF-8
-   BOM, CRLF line endings, well-formed XML, unique GUIDs, `<Folder>` / `FolderPath` consistency (exact `Overriden ...`,
-   `Methods to override`, `Service ...` with trailing `\`), and `.plcproj` `<Compile Include="...">` registration
-   without unintended `.tsproj`/`.sln` or Referenced Library alterations.
-2. **Contract & Architecture (`DESIGN.md`)**: Match against `Audit/PLAN.md` and `Docs/Decisions/*`; no unauthorized
-   public API changes or bloat; property vs method rules (`{attribute 'monitoring' := 'call'}`, `{attribute 'hide'}`
-   constraints); complete DocGen on public/protected contracts without XML entity escaping (`&lt;`, `&gt;`, `&amp;`).
-3. **TwinCAT 4026 Safety & Determinism (`TWINCAT.md`)**:
-   - Bounded dynamic allocation and cycle execution time.
-   - `FB_init`/`FB_exit`/`FB_reinit` no-throw + `bInCopyCode` relocation safety + `{attribute 'no_copy'}` /
-     `{attribute 'no_assign'}` correctness.
-   - CDS-94841 stack-FB safety when exceptions escape; concrete pointer type on `__NEW`/`__DELETE`; `Exception.Clone`
-     auto-disposal registration; `Try*` no-throw and terminal OOM latch preservation.
-   - Exact override/interface signatures, `THIS^.` shadowing protection, `REF=` + `__ISVALIDREF`, typed locals for
-     interface comparisons and `ANY` arguments, `_ClassName` (`VAR_STAT` vs `VAR`) and `no_explicit_call`.
-4. **ST Style (`ST-STYLE.md`)**: Typed enum state machines, tab indentation, multiline control flow, named arguments,
-   120/140 char limits, naming (`UPPER_SNAKE_CASE`, `PascalCase`, `_PascalCase`, `camelCase`, no Hungarian prefixes,
-   verb-led methods, affirmative booleans).
-5. **Test Coverage & Rigor (`TESTING-AND-AUDIT.md`)**: Contract-derived assertions, repeatability after reset, positive
-   fault-injection controls, cleanup before completion, no explicit `FB_init`/`FB_exit` calls, accurate `<N>` in
-   `TestGroup<N>`/`TestRunner<N>`, and complete Build 4026 checks queued in `Audit/VALIDATION.md`.
+1. **Static File & Project Integrity**: Run `Test-TwinCatFiles.ps1` on touched TwinCAT/project files and verify all
+   `TWINCAT.md` XML, BOM/CRLF, GUID, member-folder, and `.plcproj`/`.tsproj`/`.sln` rules — explicitly flagging any
+   unauthorized diff in `.plcproj` library reference sections (`PlaceholderReference`, `PlaceholderResolution`,
+   `LibraryReference`, `ProjectReference`) or `<PropertyGroup>` library metadata.
+2. **Scope, Contracts & Anti-Overengineering (`DESIGN.md`)**: Exact match with `Audit/PLAN.md` and `Docs/Decisions/*`;
+   flag unauthorized APIs, speculative types/interfaces/`PROTECTED` hooks/flags, premature `PRIVATE` helper splits,
+   redundant internal guards for guaranteed invariants, unnecessary local stack buffer copies, and any `DESIGN.md`
+   property/method, `{attribute 'hide'}`, or TE1030 DocGen violations.
+3. **TwinCAT 4026 Safety & Determinism (`TWINCAT.md`)**: Verify bounded allocation and per-cycle execution time,
+   lifecycle/`bInCopyCode`/`FB_reinit`/`no_copy`/`no_assign` safety, CDS-94841 stack-FB rules, `Try*` and terminal OOM
+   latch guarantees, `Exception.Clone` registration, and all Build 4026 typing/metadata rules.
+4. **ST Style (`ST-STYLE.md`)**: Verify enum state machines, formatting, named arguments, 120/140 limits, decomposition,
+   and naming conventions. When auditing naming, evaluate the semantic clarity and terminology symmetry of **all**
+   identifiers — including public and inherited interface methods/properties (never pass an ambiguous or inconsistent
+   name solely because it matches `.TcIO`; flag interface naming defects separately for owner decision).
+5. **Test Coverage & Minimalism (`TESTING-AND-AUDIT.md`)**: Verify contract-derived assertions, minimal direct fixtures
+   (`SingleCycleTest` vs `MultiCycleTest`, no speculative test abstractions or duplicate-path bloat), reset
+   repeatability, positive controls, cleanup, `TestGroup<N>`/`TestRunner<N>` counts, and `Audit/VALIDATION.md` coverage.
 
 ## Output Format
 

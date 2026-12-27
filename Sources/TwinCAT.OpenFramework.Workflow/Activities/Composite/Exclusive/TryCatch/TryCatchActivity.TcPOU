@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="TryCatchActivity" Id="{a1c6778a-1c1f-42dd-a420-c513f7979378}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -77,6 +77,8 @@ VAR
 
 	{attribute 'hide'}
 	_PendingError : TOF_Core.ERROR;
+
+	_ResettingChild : IActivity;
 END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
@@ -367,8 +369,8 @@ PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
     </Property>
     <Method Name="OnFailing" Id="{512f05df-0445-4e6a-92ba-d64f99448d3d}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(*!
-<summary>Advances the Try child's stopping or failure cleanup after a stop failure.</summary>
-<description>Advances at most once per scan in the owning PLC task. A child still running after a failed
+<summary>Drains a failed reset target before considering the previous Try or Catch phase.</summary>
+<description>During FAILED_STOP cleanup, advances Try at most once per scan. A child still running after a failed
 cancel request remains attached while busy. Keeps the initial combined failure in FailError and logs later
 cleanup exceptions. Catch is skipped for this run.</description>
 <param name="startFailing">TRUE on initial failure handling; FALSE on cyclic execution.</param>
@@ -384,7 +386,21 @@ VAR
 	stopError : TOF_Core.ERROR;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF _Phase <> TRY_CATCH_PHASE.FAILED_STOP THEN
+        <ST><![CDATA[IF _ResettingChild <> 0 THEN
+	OnFailing := AdvanceChildFailure(
+		activeChild := _ResettingChild,
+		startFailing := startFailing,
+		resetInProgress := TRUE
+	);
+
+	IF OnFailing = ACTIVITY_FAILING_STATE.WORK_FAILED THEN
+		_ResettingChild := 0;
+	END_IF
+
+	RETURN;
+END_IF
+
+IF _Phase <> TRY_CATCH_PHASE.FAILED_STOP THEN
 	OnFailing := SUPER^.OnFailing(startFailing := startFailing);
 	RETURN;
 END_IF
@@ -443,11 +459,11 @@ END_IF]]></ST>
     </Method>
     <Method Name="OnResetting" Id="{5b92043f-7a56-4812-8b93-2f93c74a1504}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(*!
-<summary>Resets TryActivity and CatchActivity to PASSIVE_READY and clears phase, pending error, and CurrentActivity.</summary>
+<summary>Resets TryActivity before CatchActivity and clears pending state on success.</summary>
 <description>
 Drives any active or stopped child branches back to <c>PASSIVE_READY</c>, clears stored phase and stop-cancel
 state as well as any retained <c>ERROR</c> snapshot, resets the phase to <c>RUNNING_TRY</c>, and clears
-<c>CurrentActivity</c>.
+<c>CurrentActivity</c> only on success. A failure retains the reset target for cleanup.
 </description>
 <param name="startResetting">TRUE on the first Execute after RequestReset.</param>
 *)
@@ -456,19 +472,21 @@ VAR_INPUT
 	startResetting : BOOL;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF _TryActivity <> 0 AND_THEN _TryActivity.State <> WORKFLOW_ELEMENT_STATE.PASSIVE_READY THEN
-	IF ResetChildActivity(childActivity := _TryActivity) = ACTIVITY_RESETTING_STATE.WORK_IN_PROGRESS THEN
-		OnResetting := ACTIVITY_RESETTING_STATE.WORK_IN_PROGRESS;
-		RETURN;
-	END_IF
+        <ST><![CDATA[_ResettingChild := _TryActivity;
+
+IF ResetChildActivity(childActivity := _ResettingChild) = ACTIVITY_RESETTING_STATE.WORK_IN_PROGRESS THEN
+	OnResetting := ACTIVITY_RESETTING_STATE.WORK_IN_PROGRESS;
+	RETURN;
 END_IF
 
-IF _CatchActivity <> 0 AND_THEN _CatchActivity.State <> WORKFLOW_ELEMENT_STATE.PASSIVE_READY THEN
-	IF ResetChildActivity(childActivity := _CatchActivity) = ACTIVITY_RESETTING_STATE.WORK_IN_PROGRESS THEN
-		OnResetting := ACTIVITY_RESETTING_STATE.WORK_IN_PROGRESS;
-		RETURN;
-	END_IF
+_ResettingChild := _CatchActivity;
+
+IF ResetChildActivity(childActivity := _ResettingChild) = ACTIVITY_RESETTING_STATE.WORK_IN_PROGRESS THEN
+	OnResetting := ACTIVITY_RESETTING_STATE.WORK_IN_PROGRESS;
+	RETURN;
 END_IF
+
+_ResettingChild := 0;
 
 clearPendingState();
 _CurrentActivity := 0;

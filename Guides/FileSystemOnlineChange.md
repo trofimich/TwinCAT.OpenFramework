@@ -45,10 +45,16 @@ If cleanup fails, gets stuck, or you are not sure it completed, fix the underlyi
 or server problem before running online change — the library does not retry automatically.
 Only perform online change once all file operations and handles are cleanly closed.
 
-`FileHandleResourceManager.FB_exit` is only a last-resort fallback. It cannot wait for
+`FileContentManager.FB_exit` is only a last-resort fallback. It cannot wait for
 TwinCAT's async close to finish and cannot move an open handle to a new copy during
 online change. If you follow the steps above, files are already closed long before
 `FB_exit` runs.
+
+A child binding retained across online change depends on TwinCAT automatically updating
+references and the manager keeping the same ADS symbol name and type. If either condition
+is uncertain, wait for the manager to finish stopping, then remove the child from the queue
+before online change. Call `ClearFileBinding()` on a `READY` child or `Reset()` on a detached
+`STOPPED` child. After online change, enqueue the child again when it is `READY`.
 
 ## Resume safely after online change
 
