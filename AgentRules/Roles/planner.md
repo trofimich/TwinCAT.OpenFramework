@@ -31,10 +31,8 @@ Read only the files relevant to the task before drafting the plan:
 
 Follow the `Audit/README.md` template (`Базова ревізія: <sha>`, `Статус: Чернетка`, `## Уточнення з чату`, `## Кроки`):
 
-- **Minimal Design (No Overengineering)**: Propose the smallest direct solution that satisfies the requested behavior
-  and reuses existing framework types/mechanisms. Do not propose speculative base FBs, interfaces (beyond required
-  `__QUERYINTERFACE` role checks), `PROTECTED` hooks, generic parameters, wrapper layers, or configuration modes/flags
-  without a concrete current caller or contract requirement.
+- **Minimal Design**: Apply `DESIGN.md`. Reuse existing mechanisms and justify any new abstraction with a current
+  caller or contract requirement.
 - **Contract & Design Summary**: State exact target files/types, public or protected API signatures, preconditions,
   failure/post-failure behavior, Online Change / ownership / determinism constraints, and backward-compatibility impact.
   Cross-check proposed public/interface method, property, and parameter names for domain clarity, non-vague nouns, and

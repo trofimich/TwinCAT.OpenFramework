@@ -363,7 +363,8 @@ Completed := TRUE;]]></ST>
       <Declaration><![CDATA[(*
 Verifies that every Try method of ConfigurableEventLoggerAlarm and ConfigurableEventLoggerMessage returns FALSE
 without raising while the fatal allocation latch is set. Native objects are created before the latch as a positive
-control, so the latched calls reach the created-object paths. Both objects stay created until reinitialization.
+control, so the latched calls reach the created-object paths. Also checks native exception retrieval under the
+same latch without allocating a diagnostic exception. Both native objects stay created until reinitialization.
 *)
 METHOD PRIVATE runEventLoggerTryLatchedOom
 VAR
@@ -373,6 +374,9 @@ VAR
 	alarmSourceName : STRING(255);
 	messageSourceName : STRING(255);
 	unexpectedSuccess : STRING(255);
+	latchedException : TOF_Core.IException;
+	nativeException : TOF_Core.ISystemException;
+	retrievalPassed : BOOL;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF NOT _EventLoggerOomAlarm.TryConfigure(
@@ -404,6 +408,18 @@ __CATCH
 __ENDTRY
 
 __TRY
+	// Model an already captured native OOM code; no dependence on runtime code remapping.
+	IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
+		latchedException := TOF_Core.ExceptionManager.GetLastException(
+			exceptionCode := __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY,
+			catchPointNamespaceName := NamespaceName,
+			catchPointPOUName := __POUNAME(),
+			catchPointPosition := __POSITION()
+		);
+		retrievalPassed := __QUERYINTERFACE(latchedException, nativeException)
+			AND_THEN nativeException.ExceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY;
+	END_IF
+
 	IF _EventLoggerOomAlarm.TryRaise() THEN
 		unexpectedSuccess := 'Alarm.TryRaise';
 	END_IF
@@ -487,6 +503,7 @@ LatchSet := TOF_Core.DynamicMemoryManager.HasAllocationFailed;
 
 Passed := NOT EscapedOom
 	AND_THEN LatchSet
+	AND_THEN retrievalPassed
 	AND_THEN unexpectedSuccess = ''
 	AND_THEN alarmArguments = 0
 	AND_THEN messageArguments = 0
@@ -497,7 +514,9 @@ Passed := NOT EscapedOom
 
 IF NOT Passed THEN
 	IF EscapedOom THEN
-		Diagnostic := 'An EventLogger Try method raised an exception while the allocation latch was set';
+		Diagnostic := 'Exception retrieval or an EventLogger Try method raised while the allocation latch was set';
+	ELSIF NOT retrievalPassed THEN
+		Diagnostic := 'GetLastException must return the supplied native OOM code while the allocation latch is set';
 	ELSIF unexpectedSuccess <> '' THEN
 		Diagnostic := TOF_Core.Strings.Concat255(
 			unexpectedSuccess,

@@ -36,6 +36,9 @@
 - Avoid speculative extensibility: introduce a new interface, base FB, `PROTECTED` override hook, generic parameter,
   wrapper layer, or configuration flag/fallback only when required by an explicit contract, multiple concrete
   implementations/callers, or runtime role discovery (`__QUERYINTERFACE`) — stating its cost and compatibility impact.
+- Do not introduce or retain forwarding-only methods that merely call another method without adding meaningful
+  encapsulation, polymorphism, a distinct contract, or a material readability benefit. Call the existing operation
+  directly when those benefits are absent; do not mechanically remove useful short methods.
 - Handle missing dependencies by agreed role: missing mandatory operand -> configuration error; missing optional action
   -> no-op; missing optional local handler -> delegate failure to the outer handler (neither success nor indefinite
   waiting); an empty composition is not equivalent to a null element inside it. Keep `Configure` and setters consistent
@@ -52,13 +55,14 @@
   `IActivity`).
 - Expose externally needed values (including for ADS clients) through the public API: use properties when an FB
   implements any interface (even if used only with `__QUERYINTERFACE`), and `VAR_OUTPUT` only on FBs without interfaces.
-- Use a property only for a parameterless, cheap, side-effect-free, non-throwing read (attribute, state, metadata, or
-  simple predicate) — always marked `{attribute 'monitoring' := 'call'}`, including on `INTERFACE` declarations — and
-  a method if an operation takes parameters, computes/allocates non-trivially, mutates state, or may fail (including
-  dereferencing an optional target). Add `{attribute 'hide'}` only to FB backing fields whose full value is exposed by a
-  property (directly for scalars/enums/interfaces/strings, or via `POINTER TO` / `REFERENCE TO` for composites) — never
-  to partially exposed composites (sub-fields, counts, delegation) or to `Tc3_EventLogger.FB_TcSourceInfo`, where it
-  breaks default symbol path generation ([Core.md](../Docs/Decisions/Core.md)).
+- Keep property getters parameterless, cheap, side-effect-free and non-throwing (attributes, state, metadata or simple
+  predicates). Mark properties with `{attribute 'monitoring' := 'call'}`, including on `INTERFACE` declarations.
+  Use methods for parameterized reads, non-trivial computation or allocation, state-changing actions and fallible reads
+  (including dereferencing an optional target).
+- For FB backing fields, add `{attribute 'hide'}` only when a property exposes the full value directly for scalars,
+  enums, interfaces or strings, or via `POINTER TO` / `REFERENCE TO` for composites. Never hide partially exposed
+  composites (sub-fields, counts, delegation) or `Tc3_EventLogger.FB_TcSourceInfo`, where hiding breaks default symbol
+  path generation ([Core.md](../Docs/Decisions/Core.md)).
 - Treat objects as single-task unless cross-task guarantees are documented beside the API (call-local storage alone does
   not establish concurrency safety); for shared cross-task state, document synchronized vs externally synchronized
   operations.

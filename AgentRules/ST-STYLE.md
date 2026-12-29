@@ -31,12 +31,12 @@
 
 ### Readability and Decomposition
 
-- Keep methods focused and flat with guard clauses / early `RETURN`, declaring only needed locals. Omit single-use
-  locals when inlining stays clear and valid in ST, keeping them only to clarify intent, avoid repetition, enforce
-  evaluation order, or protect a `VAR_IN_OUT` / `VAR_OUTPUT` target against aliasing or partial mutation of
-  caller-owned/shared state on failure. When callers pass a fresh or disposable buffer (or clearing/overwriting in place
-  preserves the contract), forward `VAR_IN_OUT` / `VAR_OUTPUT` directly instead of allocating a local stack copy
-  (especially `STRING`, `WSTRING`, `ERROR_MESSAGE`, `STRUCT`, or `ARRAY`).
+- Keep methods focused and flat with guards and early `RETURN`. Inline single-use relay locals when ST permits and
+  clarity, evaluation order, types and exception semantics are preserved. Keep locals that clarify intent or avoid repetition.
+- Forward `VAR_IN_OUT` / `VAR_OUTPUT` buffers directly when fresh, disposable or safe to overwrite in place. Keep a
+  local copy when needed to prevent aliasing or partial mutation of caller-owned or shared state on failure.
+- Reuse owned FB values when lifetime and semantics match. Keep separate state, snapshots or meaningful names when
+  they protect correctness or improve readability.
 - Extract `PRIVATE` helpers ([TWINCAT.md](TWINCAT.md#member-folders)) only when mixed phases, deep branching, or
   branch-specific locals obscure the main flow — never for line count from multiline calls, and never fragmenting
   linear steps or short checks. Preserve `__TRY`/`__CATCH` and stack-unwind safety, `__POUNAME()`/`__POSITION()`
@@ -69,8 +69,9 @@
 - No Hungarian/type prefixes (`p`, `b`, `s`, `str`, `n`, `i`, `a`, etc.) on variables, parameters, or pointers (`data`,
   `targetWords`, `currentLength`, `newMemory`); single-letter `i`, `j`, `k` are only for simple integer loop counters,
   and TwinCAT `bInitRetains` / `bInCopyCode` are preserved in `FB_init` / `FB_exit`.
-- Executable members (methods, actions, functions, including `test*`/`check*`/`assert*` and prefixed `InternalAppend`,
-  `safeCall*`) must start with a verb phrase (`GetConfigurationValueType`, never a bare noun):
+- Name methods, actions and functions with a verb phrase (`GetConfigurationValueType`, `test*`, `check*`, `assert*`).
+  After a qualifier, start the operation with a verb (`InternalAppend`, `safeCall*`). Use the special forms below for
+  predicates, hooks, conversions and assertion chains.
   - `Get` returns an existing/mapped value (invalid/missing input may raise); `Find` searches (absence expected);
     `Try<Verb>` follows the Try contract ([TWINCAT.md](TWINCAT.md#try-methods-and-terminal-oom)).
   - `Create` constructs/allocates; `Parse`/`Format` convert text <-> values; `Read`/`Write` perform stream/document/cursor

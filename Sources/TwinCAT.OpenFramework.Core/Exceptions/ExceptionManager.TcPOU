@@ -10,9 +10,10 @@ License: https://opensource.org/license/mit
 (*!
 <summary>Transports exceptions with a separate payload and native wrapper for each cyclic PLC task.</summary>
 <description>
-Exception objects must not cross task boundaries. Throw/GetLastException/ReThrowLastException require cyclic
+Task-owned exception objects must not cross task boundaries. Throw and ReThrowLastException require cyclic
 context; do not throw from FB_init. Cleanup affects only the current task. Clone its static native wrapper
-before callbacks that can handle another native error. Per-task array bounds use System.TASK_COUNT.
+before callbacks that can handle another native error. GetLastException also supports non-cyclic context with an
+immutable diagnostic fallback. Per-task array bounds use System.TASK_COUNT.
 </description>
 *)
 
@@ -24,6 +25,7 @@ VAR
 
 	_Exceptions : ARRAY [1..System.TASK_COUNT] OF IException;
 	_SystemExceptions : ARRAY [1..System.TASK_COUNT] OF SystemException;
+	_UnavailableException : UnavailableException;
 END_VAR
 ]]></Declaration>
     <Implementation>
@@ -117,42 +119,15 @@ _SystemExceptions[taskIndex].CopyDiagnosticTo(target := snapshot);
 CopySharedSystemException := TRUE;]]></ST>
       </Implementation>
     </Method>
-    <Method Name="CopyToError" Id="{c71a49e2-3f8b-4a51-9d24-6e81b20c5f93}">
-      <Declaration><![CDATA[(*!
-<summary>Copies the current diagnostic values of a live exception into an ERROR snapshot.</summary>
-<description>
-Each call invokes ToError with the supplied severity, including repeated calls for the same instance.
-The caller owns the resulting snapshot and keeps the source exception live and stable during conversion.
-An invalid target reference or null exception is ignored.
-</description>
-<param name="exception">Live exception to convert.</param>
-<param name="targetError">Destination ERROR snapshot.</param>
-<param name="severity">Severity assigned to targetError.</param>
-*)
-METHOD CopyToError
-VAR_INPUT
-	exception : IReadOnlyException;
-END_VAR
-VAR_IN_OUT
-	targetError : ERROR;
-END_VAR
-VAR_INPUT
-	severity : ERROR_SEVERITY;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[IF exception = 0 OR_ELSE NOT __ISVALIDREF(targetError) THEN
-	RETURN;
-END_IF
-
-exception.ToError(targetError := targetError, severity := severity);]]></ST>
-      </Implementation>
-    </Method>
     <Method Name="GetLastException" Id="{e2be0c6d-d285-4e57-9453-ace2efe79ed7}">
       <Declaration><![CDATA[(*!
-<summary>Returns the framework payload or the shared SystemException configured for this catch.</summary>
+<summary>Returns a non-null diagnostic for the supplied catch without raising exceptions.</summary>
 <description>
-The result is borrowed and stays within the current cyclic task. A native code already lost by the runtime
-cannot be reconstructed here.
+Always returns a non-null borrowed IException without raising exceptions, allocating, invoking user callbacks,
+or changing the fatal allocation latch. In cyclic context the result stays within the current task.
+Outside the generated cyclic task table the immutable fallback reports unavailable diagnostics without
+claiming an original code, source, catch point or timestamps; Clear does nothing on that fallback.
+A native code already lost by the runtime cannot be reconstructed here.
 <table>
 <tr><th>Result</th><th>What determines its lifetime</th></tr>
 <tr><td>Framework payload, including a <c>SystemException</c> propagated by <c>Throw</c>.</td>
@@ -161,6 +136,9 @@ keeps its captured metadata.</td></tr>
 <tr><td>Shared static <c>SystemException</c> for a native catch.</td>
 <td>The next native catch in this task overwrites the same wrapper. Clone it before a callback that can
 handle another native error if you still need an exception object within this cycle.</td></tr>
+<tr><td>Immutable fallback for an unsupported task context.</td>
+<td>Borrowed for inspection; the static object is never configured or cleared. Copy diagnostics into
+<c>ERROR</c> rather than retaining the reference.</td></tr>
 </table>
 <note type="information">
 For diagnostics needed after cleanup, use <c>ToError</c> while the exception is live. A framework clone
@@ -180,9 +158,10 @@ VAR
 	taskIndex : DINT;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[taskIndex := DynamicMemoryManager.GetCurrentTaskIndex();
+        <ST><![CDATA[taskIndex := System.GetCurrentTaskIndex();
 
-IF taskIndex = 0 THEN
+IF taskIndex < 1 OR_ELSE taskIndex > System.TASK_COUNT THEN
+	GetLastException := _UnavailableException;
 	RETURN;
 END_IF
 

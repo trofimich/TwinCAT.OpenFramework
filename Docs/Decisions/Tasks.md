@@ -234,9 +234,9 @@ sees the final `FAILURE` of a child for the first time during `OnStopping`, it c
 The next child remains `READY`.
 
 `FileContentManager` retains the drain result until the submitted open completes and, if a handle exists, the
-one-shot submitted close completes. After a terminal exception of close, the physical result is unknown.
-If a child also failed, the summary text identifies both failures even when details are truncated.
-A regular `close.bError` is logged with `nErrId` under the current best-effort contract.
+one-shot submitted close completes. A native `close.bError` is logged with `nErrId` under the best-effort
+contract and does not replace a child failure. Native close reports failures through outputs rather than
+exceptions (owner-confirmed for Build 4026, 2026-12-29); the physical result on an error is unknown.
 
 ## Plan step 3 — completion, restart and I/O
 
@@ -253,8 +253,8 @@ cover these paths.
   child instances.
 - FileSystem fits sequential control of asynchronous I/O and the file lifetime. The DocGen of
   `FileContentManager.OnStopping` was clarified: first the child is drained, then the outstanding open, and after that
-  close starts. A regular close error is logged, and an exception finishes the attempt with a separate error.
-  A short write is a failure. Physical closing requires independent observation.
+  close starts. Native close errors are logged under the best-effort contract. A short write is a failure.
+  Physical closing requires independent observation.
 - `QueuedLogger` fits when several tasks send diagnostics to one backend. Enqueueing
   means only that the message was accepted. Processing happens once in the owner task; the backend is called outside
   the lock. No new guarantees are established for cross-task access to other loggers or for online change.
@@ -306,25 +306,44 @@ and their integration with `Loggers`.
 - `OnStopping` requests `Cancel` of the active child and advances it by one `Execute` per call. After draining, it
   propagates any child failure not yet recorded via `RecordChildError` and returns `ERROR` without changing
   `StopReason`. The next child remains `READY`.
-- `Reset` from `STOPPED` clears the list and the reference to the current task without `Reset` or removal of children
-  (`READY` — no-op, `RUNNING` — rejected).
-- `Enqueue` requires `READY` and uniqueness; children have borrowed lifetime. `ClearWaitingTasks` in `RUNNING` keeps
-  only the actual current task.
+- `Reset` from `STOPPED` removes the list entries and the current reference without resetting or deleting children
+  (`READY` - no-op, `RUNNING` - rejected). Entry capacity is retained for reuse.
+- `Enqueue` requires `READY` and uniqueness; children have borrowed lifetime. `ClearWaitingTasks` in `RUNNING`
+  (including `STOPPING`) keeps only the actual current task, if present.
+- `OnTaskRemoved(task : ITask)` is a protected, non-throwing hook invoked once per normal removal, including successful
+  completion and clearing. The base does nothing; overrides must not mutate the queue, execute/reset the child or
+  reenter queue operations. Clear removes entries from the tail. Destruction releases owned list storage without
+  invoking hooks on borrowed child addresses.
 
 ## FileSystem and Online Change
 
 - `FileContentManager` owns the handle and lends it to children until their I/O completes.
-  A regular `close.bError` is logged under the best-effort contract. An exception during close ends the
-  attempt with the final `FAILURE`, and the physical result requires independent confirmation.
+  A native `close.bError` is logged under the best-effort contract; physical closure on an error requires
+  independent confirmation. The general `Task.OnStopping` exception contract remains unchanged.
 - All 7 file operations and directory tasks (`LoadFile`, `DeleteFile`, `RenameFile`, `CreateDirectory`,
   `RemoveEmptyDirectory`, `CheckDirectoryExists`, `CreateDirectoryIfNotExists`, `RemoveEmptyDirectoryIfExists`) drain
   the pending native FB in `OnStopping` until `NOT bBusy` (with a one-shot abort edge for enumeration where needed)
   without starting new I/O.
-- `IFileContentTask.SetFileContentManager` (internal, used by `FileContentManager.Enqueue`) and
-  `IFileContentTask.ClearFileBinding` allow setting/clearing the binding only in `READY` (raising
-  `InvalidStateException` otherwise); for a detached `STOPPED` child the caller must perform `Reset`.
+- On 2026-12-29 the owner approved manager-only binding: a file-content child is bound to the manager exactly
+  while in its queue. The internal `IFileContentManagerBinding` role supplies `SetFileContentManager` and
+  `ClearFileBinding`, neither allocating, throwing nor changing task state. The concrete
+  `FileContentManager.OnTaskRemoved` override unbinds a child immediately after removal. Successful completion
+  removes the child; failure or cancellation can leave entries bound until a later `ClearWaitingTasks` or
+  manager `Reset`. Child Reset does not manage binding, and READY manager Reset is a no-op.
+- On 2026-12-29 the owner confirmed that Build 4026 does not allow the concrete `FileContentTask.SetFileContentManager`
+  implementation to be `METHOD INTERNAL` even with an INTERNAL interface method. The separate hidden
+  `INTERFACE INTERNAL` role therefore retains unqualified interface methods and hidden public `METHOD FINAL`
+  implementations on `FileContentTask`. Hiding them is not language-level access control; consumers must not call them.
 - `FileContentManager.Enqueue` validates the child (`ArgumentNotSpecifiedException`, `InvalidStateException` if not
-  `READY`) before inserting into the queue and binds the child to itself only after insertion succeeds.
+  `READY` or already bound to this or another manager, `ArgumentTypeNotSupportedException` if the internal binding role
+  is absent) before inserting into the queue and binds the child only after insertion succeeds. Descendants must not
+  bypass this admission through `EnqueueTask`.
+- **Breaking change**: `ClearFileBinding` is no longer on `IFileContentTask`. Use normal removal rather than manual
+  unbinding. After removal, `BoundToFile` is FALSE, `FilePath` and `AmsNetId` are empty and `FileHandle` is zero.
+  The child retains its existing state and results; prepare it before re-enqueueing.
+- Before destroying either the manager or its children, finish I/O and clear the queue while both are alive.
+  `FileContentManager.FB_exit` is only a best-effort close fallback. `List.FB_exit` frees list-owned storage
+  without invoking task removal hooks. Copy-code exit does not clear the queue or its bindings.
 - Configuration property setters on `FileContentManager` and all `FileSystem` tasks require `State.Ready` (raising
   `InvalidStateException` otherwise); `FileContentManager.Reset` clears the queue while preserving all configured
   inputs (`FilePath`, `ModeFlags`, `PathType`, `AmsNetId`, `Timeout`), matching all standalone tasks.
@@ -333,7 +352,9 @@ and their integration with `Loggers`.
 - `WriteBytes` checks `cbWrite = cbWriteLen`; a short write without `bError` produces `ERROR`/`FAILURE` diagnostics
   without automatic completion of the write.
 - **Preparation for online change**: active file tasks, `FileContentManager`, `SimpleTextFileLogger` and `QueuedLogger`
-  must be fully drained and stopped to `STOPPED` before the online change is performed
+  must be fully drained and stopped to `STOPPED` before the online change is performed. Clear all manager queues,
+  including those in `READY`, then prepare and enqueue children again after online change; relocation of nonempty
+  queues is not guaranteed
   ([Guides/FileSystemOnlineChange.md](../../Guides/FileSystemOnlineChange.md)).
 
 ## 2026-11-29. SimpleTextFileLogger package buffer choice

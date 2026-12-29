@@ -45,9 +45,13 @@ preserved, and confirmed the current equal-name and empty-component outputs on 2
 Namespace and class inputs use default `STRING`; POU-name inputs and a single qualified POU path use
 `STRING(128)`. `ERROR.TopSource` and `ERROR.RootSource`, plus `READ_ONLY_ERROR.GetSource` when combining both
 layers, use `STRING(255)`.
-`Exception.GetFullPOUName` delegates to it, `ERROR.FillSingle` delegates to it, and `Task.RecordChildError` calls
+`Exception.GetFullPOUName` originally delegated to it, `ERROR.FillSingle` delegates to it, and `Task.RecordChildError` calls
 it directly instead of creating a synthetic `ERROR` with `EPOCH` timestamps; the private `Task.formatSource`
 wrapper was removed. Source diagnostics now carry the exception-name form and the 128-character bound.
+
+Update (2026-12-29): the owner approved removing the protected forwarding method
+`Exception.GetFullPOUName`; exception implementations now call `Exceptions.FormatSource` directly with the same
+arguments and result capacity. The formatting contract above is unchanged.
 
 Rejected alternatives: keeping the synthetic `ERROR` (hidden dependency and an unnecessary object), duplicating
 the concatenation in `Task` (two formatting rules), a generic `Strings` helper (the diagnostic-specific format
@@ -98,6 +102,10 @@ may reuse an already copied `ERROR` if such an optimization becomes necessary ba
 Direct copying without an identity cache is implemented, and a regression was added in
 `AggregateExceptionPropagationTest`.
 
+Update (2026-12-29): the owner approved removing `ExceptionManager.CopyToError` without a compatibility wrapper.
+Call `IReadOnlyException.ToError` directly on a live, non-null exception, keeping it stable during conversion.
+The freshness, severity and independent snapshot guarantees above stay unchanged.
+
 <a id="registration-context-native-error-2026-11-30"></a>
 
 ## 2026-11-30. Rejection of registration outside a cyclic context
@@ -143,7 +151,7 @@ TOF_Core.DynamicMemoryManager.CleanupMemory();
 ## Representation, zero-allocation throwing and nesting
 
 - **Static facade `TOF_Core.Exceptions`**: `FormatSource` builds the bounded `namespace.class.method()` diagnostic
-  source without allocation; `Exception.GetFullPOUName` delegates to it. `ThrowStandard`,
+  source without allocation; exception implementations call it directly. `ThrowStandard`,
   `ThrowArgumentNotSpecified`, `ThrowArgumentOutOfRange`, `ThrowDataMemberNotSpecified`, `ThrowNullReference` and
   others format the message in a fixed stack buffer without a dynamic `StringBuilder`/`WideStringBuilder`.
 - `ERROR_MESSAGE` = `WSTRING(Parameters.ERROR_MESSAGE_WIDE_CHAR_SIZE)` (by default **500** wide characters; the excess
@@ -333,3 +341,23 @@ The owner approved the following decisions in chat.
   and for the moment the command is restored after `Reset`.
 
 The Runner boundary is implemented and the DocGen of the wait time is refined.
+
+## 2026-12-29. Non-throwing GetLastException and native FB error reporting
+
+The owner confirmed that `ExceptionManager.GetLastException` must always return a non-null
+`IException` without raising, allocating or calling user code (assuming valid memory). It uses the
+calling cyclic task index with explicit bounds checks, retains the separate framework payload and native
+wrapper in each task, and neither raises nor changes the fatal allocation latch. Native capture reads
+the cached local and UTC clock values, not the clock acquisition path.
+
+Outside the generated cyclic task table the manager returns a static internal `UnavailableException`.
+This object has a fixed non-empty message, no captured original code or location, and default timestamps.
+`Clear` is a no-op; source references remain read-only by contract. No task slot is read or overwritten.
+Explicit cloning follows the usual cyclic task allocation and auto-disposal contract, outside the
+no-throw retrieval operation. The throwing context requirements of `Throw`, `ReThrowLastException` and
+`DynamicMemoryManager` are unchanged.
+
+Standard Beckhoff FBs report operational errors through their outputs or HRESULT, rather than raising
+exceptions in Build 4026 (owner-confirmed). Remove exception handlers that only wrap such native calls;
+keep handlers protecting framework exceptions, callbacks and genuine throwing cleanup or formatting
+operations. Native file-close status and EventLogger HRESULT checks remain in place.

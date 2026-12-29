@@ -36,16 +36,10 @@ Read in full before editing:
 
 Verify every touched file against the rule files above before returning:
 
-- **Minimal Fixtures & Registration (`TESTING-AND-AUDIT.md`)**: Direct scenarios without overengineered test helpers or
-  redundant combinatorial cases (`SingleCycleTest` unless multi-cycle progression is under test); registered in owning
-  `TestGroup<N>` / `TestRunner<N>` `Children` (accurate `<N>`) and `TwinCAT_OpenFramework_Tests.plcproj` in place.
-- **Contract Rigor (`TESTING-AND-AUDIT.md`)**: Repeatable after runner reset; covers normal, boundary, and failure paths
-  plus post-failure invariants; positive fault-injection controls, bounded waits, and cleanup before completion; no
-  explicit `FB_init`/`FB_exit` calls in ST (`FB_reinit()` covered in ST; `bInCopyCode = TRUE` and runtime/XAE checks
-  queued in `Audit/VALIDATION.md`).
-- **TwinCAT, Style & File Integrity (`ST-STYLE.md`, `TWINCAT.md`)**: Plain ST comments (never DocGen) in
-  `Tests`/`Samples`/`HowTo`; typed local variables for `ANY` assertion inputs and runtime subrange guards; tabs, named
-  arguments, 120/140 line limits, UTF-8 BOM + CRLF, and unique GUIDs (verified via `Test-TwinCatFiles.ps1`).
+- Check minimal, repeatable fixtures, project registration and accurate `TestGroup<N>` / `TestRunner<N>` child counts.
+- Verify normal, boundary, failure and post-failure assertions, positive controls, bounded waits and cleanup.
+  Cover `FB_reinit()` in ST and queue relocation (`bInCopyCode = TRUE`) and pending XAE/runtime checks.
+- For applicable files only, run the static checker with explicit paths per `AgentRules/Roles/reviewer.md`.
 
 ## Handoff Output
 

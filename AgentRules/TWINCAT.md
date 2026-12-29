@@ -9,6 +9,11 @@
   arguments, preconditions, and terminal OOM; do not relax checks or bulk-replace agreed exceptions with error codes,
   and justify new `Throw` or `TRY/CATCH` usage (propagation, handling, or no-throw guarantee; see
   [Rational Exception Handling](../Concepts/Exceptions/ExceptionsConcept.md#when-to-use-exceptions)).
+- Standard Beckhoff FBs signal operational failures via outputs or HRESULT. Check these results without a dedicated
+  `TRY/CATCH`. This guarantee does not extend to OpenFramework or arbitrary third-party code.
+- With valid memory, `ExceptionManager.GetLastException` returns a non-null diagnostic without throwing, allocating
+  or calling callbacks. Skip catches solely for retrieval. Keep necessary handlers for subsequent inspection,
+  cloning, propagation and callbacks.
 - Every `CATCH` must recover, clean up, convert to a result/diagnostic, or rethrow with context, and define
   post-exception state if execution continues (catching alone does not restore invariants).
 - `__TRY ... __FINALLY ... __ENDTRY` requires `__CATCH` to compile, and `__FINALLY` is skipped if `__CATCH` raises a
@@ -90,6 +95,13 @@
 
 ## TwinCAT
 
+### Native FB state
+
+- Reuse native FB command and status inputs/outputs only when their semantics match the required lifecycle. For
+  edge-triggered FBs, distinguish an active request (`bBusy`) from a submitted request whose terminal result has
+  not yet been consumed. Preserve rearming, polling, result consumption and cleanup before releasing borrowed
+  resources.
+
 ### Declarations and Metadata
 
 - Mark every new FB and `PROGRAM` (never `FUNCTION`) with
@@ -112,8 +124,10 @@
 ### Compiler and Typing Rules
 
 - A public `INTERFACE` can declare `METHOD INTERNAL` and `PROPERTY INTERNAL`. These members are callable through the
-  interface within its library. See `IFileContentTask.SetFileContentManager` for the method pattern. Check visibility
-  through the concrete FB separately when the operation must be restricted to the library.
+  interface within its library. See `IChildAutomationComponent.CheckResetInterlocks` for the method pattern. Check
+  concrete FB visibility separately. An `INTERNAL` interface method does not guarantee that the implementing FB
+  accepts `METHOD INTERNAL`. Where required, use a hidden `INTERFACE INTERNAL` with unqualified methods and hidden
+  public `METHOD FINAL` implementations. Hiding does not enforce access control ([Tasks.md](../Docs/Decisions/Tasks.md)).
 - Match signatures of implemented interface and overridden base members exactly, including parameter names, types, and
   sections (see Lifecycle Methods for derived `FB_init`).
 - Do not redeclare fields already defined in a base FB (notably `_ClassName`).

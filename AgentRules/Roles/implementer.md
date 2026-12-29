@@ -32,17 +32,9 @@ Read in full before editing:
 
 Verify every touched file against the rule files above before returning:
 
-- **Scope & Simplicity (`DESIGN.md`, `ST-STYLE.md`)**: Simplest direct code matching `Audit/PLAN.md`; no unrequested
-  types, members, `PROTECTED` hooks, flags, premature `PRIVATE` helper splits, redundant internal guards for already
-  guaranteed invariants, or unnecessary local stack buffer copies.
-- **TwinCAT 4026 Safety & Determinism (`TWINCAT.md`)**: Bounded allocation and per-cycle time; non-throwing lifecycle
-  methods with `bInCopyCode` / `FB_reinit` / `no_copy` correctness; CDS-94841 stack-FB safety; `Try*` no-throw and
-  terminal OOM latch rules; `Exception.Clone` auto-disposal; exact signatures, `THIS^.` qualification, `REF=` /
-  `__ISVALIDREF`, typed locals for interface comparisons and `ANY` inputs, `_ClassName`, and `no_explicit_call`.
-- **Contracts, Style & File Integrity (`DESIGN.md`, `ST-STYLE.md`, `TWINCAT.md`)**: Complete TE1030 DocGen on
-  public/protected contracts (raw `<`, `>`, `&`); naming, tabs, named arguments, and 120/140 line limits; UTF-8 BOM +
-  CRLF, unique GUIDs, exact `Overriden ...` / `Methods to override` / `Service ...` folders with trailing `\`, and
-  in-place `.plcproj` edits (verified via `Test-TwinCatFiles.ps1`; never touch `.tsproj`/`.sln` without authorization).
+- Match the approved scope, contracts and DocGen. Check affected callers and avoid unnecessary changes.
+- Trace relevant failure, ownership and lifecycle paths under Build 4026. Verify ST style and project integrity.
+- For applicable files only, run the static checker with explicit paths per `AgentRules/Roles/reviewer.md`.
 
 ## Handoff Output
 

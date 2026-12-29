@@ -325,7 +325,8 @@ factory. Ownership of clones, native exceptions and terminal OOM require separat
 - FromParts returns an empty descriptor before policy handling when the address or size is zero.
   The previous description skipped this condition. The DocGen was refined. In CopiesRepresentation each condition was
   checked with separate input data and across all four result fields.
-- CopyTo and TryCopyTo pass data to internalCopyTo with MEMMOVE only after checking the addresses and size equality.
+- CopyTo and TryCopyTo originally passed data to internalCopyTo with MEMMOVE only after checking
+  the addresses and size equality.
   The new CopiesRepresentation scenario covers both directions of the size mismatch in TryCopyTo,
   destination retention, DWORD → REAL by bit representation, the same address and partial overlap
   to the right (CopyTo) and to the left (TryCopyTo). The expected bytes are set explicitly.
@@ -334,8 +335,11 @@ factory. Ownership of clones, native exceptions and terminal OOM require separat
   area. The two copying APIs have different size requirements, so the scenarios check them separately.
 
 A static review was performed, and the new test was connected to GenericValueTestGroup and the Tests project.
-The code of the working operations was not changed. The next separate topic is the lifetime and transfer of
+The code of the working operations was not changed at that time. The next separate topic is the lifetime and transfer of
 responsibility for Release when copying a descriptor that references owned storage.
+
+Update (2026-12-29): the owner approved removing the private forwarding method internalCopyTo. CopyTo and TryCopyTo
+now call MEMMOVE directly after the same address and size checks, retaining the TryCopyTo exception boundary.
 
 ## Current Core composition and the pass beyond GENERIC_VALUE
 

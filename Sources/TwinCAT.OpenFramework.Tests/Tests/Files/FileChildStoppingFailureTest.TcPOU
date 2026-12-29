@@ -8,7 +8,7 @@ License: https://opensource.org/license/mit
 *)
 
 (*
-Checks that a manager preserves a child stopping failure and closes the file after the child drains.
+Checks clearing of waiting entries while a child is active and preserves its stopping failure after draining.
 Uses a real open and close with a synthetic child failure.
 *)
 
@@ -63,6 +63,25 @@ IF NOT _CancelRequested AND_THEN _Child.State.Running THEN
 		condition := _Manager.FileHandle <> 0 AND_THEN _Child.FileHandle = _Manager.FileHandle,
 		message := "Active child must have the manager's open handle before Cancel"
 	);
+	CheckScenario(
+		condition := _Manager.PendingTaskCount = 2 AND_THEN _Waiting.BoundToFile AND_THEN _Child.BoundToFile,
+		message := "Both active and waiting children must be queued and bound before RUNNING clear"
+	);
+	_Manager.ClearWaitingTasks();
+	CheckScenario(
+		condition := _Manager.PendingTaskCount = 1 AND_THEN NOT _Waiting.BoundToFile
+			AND_THEN _Waiting.State.Ready AND_THEN _Waiting.FileHandle = 0
+			AND_THEN _Child.BoundToFile AND_THEN _Child.FileHandle = _Manager.FileHandle
+			AND_THEN _Child.State.Running AND_THEN _Manager.RunningSubstate.Processing,
+		message := "RUNNING clear must unbind the waiting child and preserve the active bound child"
+	);
+
+	IF _ScenarioFailure <> "" THEN
+		RETURN;
+	END_IF
+
+	// Re-enqueue the same READY task to cover clear during STOPPING with a current entry.
+	_Manager.Enqueue(fileHandleTask := _Waiting);
 	_CancelRequested := _Manager.Cancel();
 	CheckScenario(condition := _CancelRequested, message := "Manager must accept Cancel with an active child");
 	RETURN;
@@ -71,7 +90,20 @@ END_IF
 CheckScenario(condition := _Waiting.State.Ready, message := "The next file task must stay READY");
 
 IF _CancelRequested AND_THEN _Child.State.Running THEN
-	_PendingCleanupObserved := TRUE;
+	IF NOT _PendingCleanupObserved THEN
+		CheckScenario(
+			condition := _Manager.PendingTaskCount = 2 AND_THEN _Waiting.BoundToFile AND_THEN _Child.BoundToFile,
+			message := "Both retained children must remain bound before STOPPING clear"
+		);
+		_Manager.ClearWaitingTasks();
+		_PendingCleanupObserved := TRUE;
+	END_IF
+
+	CheckScenario(
+		condition := _Manager.PendingTaskCount = 1 AND_THEN NOT _Waiting.BoundToFile
+			AND_THEN _Waiting.State.Ready AND_THEN _Waiting.FileHandle = 0 AND_THEN _Child.BoundToFile,
+		message := "STOPPING clear must unbind only the waiting task while the current child remains bound"
+	);
 	CheckScenario(
 		condition := _Child.RunningSubstate.Stopping AND_THEN _Manager.State.Running
 			AND_THEN _Manager.RunningSubstate.Stopping
@@ -117,6 +149,22 @@ CheckScenario(
 	condition := _Manager.State.Stopped AND_THEN _Manager.StopReason.ExternalCancel
 		AND_THEN _Manager.HasError AND_THEN _Manager.FileHandle = 0,
 	message := "Idle Execute after stopping must keep the manager stopped without a handle"
+);
+
+CheckScenario(
+	condition := _Manager.PendingTaskCount = 1 AND_THEN _Child.BoundToFile
+		AND_THEN _Child.FilePath = _Directory.FirstFilePath AND_THEN NOT _Waiting.BoundToFile,
+	message := "STOPPED manager must retain the failed current binding until clear"
+);
+_Manager.ClearWaitingTasks();
+CheckScenario(
+	condition := _Manager.PendingTaskCount = 0 AND_THEN NOT _Child.BoundToFile
+		AND_THEN _Child.FileHandle = 0 AND_THEN _Child.FilePath = '' AND_THEN _Child.AmsNetId = ''
+		AND_THEN _Child.State.Stopped AND_THEN _Child.StopReason.ExternalCancel
+		AND_THEN _Child.HasError AND_THEN _Child.Error.TopMessage = "File child stopping failed"
+		AND_THEN _Manager.State.Stopped AND_THEN _Manager.HasError
+		AND_THEN _Manager.StopReason.ExternalCancel AND_THEN _Manager.Error.TopMessage = "File child stopping failed",
+	message := "STOPPED clear must unbind the failed child without resetting either error or state"
 );
 
 AdvanceScenario := _ScenarioFailure = "";]]></ST>

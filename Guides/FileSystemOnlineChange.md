@@ -35,9 +35,9 @@ and closing: there should be no pending open, read, write, directory listing, or
 call, and no open file handle left behind.
 
 Read both stop reasons and check the file diagnostics. A native close error is logged
-as a best-effort outcome. An exception during close publishes a separate final failure
-and ends the attempt. In either case `FileHandle = 0` only describes the manager's
-logical bookkeeping. Confirm physical closure independently before treating an error
+as a best-effort outcome; it does not replace a child failure. Native file close reports
+errors through its outputs rather than exceptions. `FileHandle = 0` only describes the
+manager's logical bookkeeping. Confirm physical closure independently before treating an error
 as resolved. For a Windows target, an exclusive file-open probe can be used after
 checking that the same probe detects the known-open file on that target.
 
@@ -50,11 +50,14 @@ TwinCAT's async close to finish and cannot move an open handle to a new copy dur
 online change. If you follow the steps above, files are already closed long before
 `FB_exit` runs.
 
-A child binding retained across online change depends on TwinCAT automatically updating
-references and the manager keeping the same ADS symbol name and type. If either condition
-is uncertain, wait for the manager to finish stopping, then remove the child from the queue
-before online change. Call `ClearFileBinding()` on a `READY` child or `Reset()` on a detached
-`STOPPED` child. After online change, enqueue the child again when it is `READY`.
+After I/O has finished and the manager has stopped, call `ClearWaitingTasks()` on each
+manager, including managers in `READY`. This removes any retained entries and clears
+their bindings without resetting the children. The same step is required before either a
+manager or its children are destroyed: finish I/O and clear the queue while all borrowed
+objects are still alive. Destruction releases the list's own storage without invoking
+removal hooks on borrowed addresses. Copy-code exit does not remove entries or clear
+bindings. Relocation of a nonempty queue is not guaranteed; after online change,
+prepare and enqueue children again when they are `READY`.
 
 ## Resume safely after online change
 
@@ -65,8 +68,8 @@ queue — it does **not** reset the child tasks themselves. Set `StopWhenNoPendi
 back to your normal operating value before restarting.
 
 Cancelling or failing a task can leave waiting entries in the queue until you remove
-them or reset the manager. Removing a child from the queue does not clear the data
-buffer pointer it is holding: call `Reset()` on a `STOPPED` child to clear that
+them or reset the manager. These removals clear the child's binding to the manager,
+but do not clear the data buffer pointer it is holding: call `Reset()` on a `STOPPED` child to clear that
 reference (`Reset()` on a `READY` child does nothing, so clear or replace a removed
 `READY` child's buffer reference manually before freeing the old buffer). Do not keep
 old raw TwinCAT file handles after closing.

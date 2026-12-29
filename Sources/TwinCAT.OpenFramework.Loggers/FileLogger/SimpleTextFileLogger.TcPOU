@@ -86,6 +86,7 @@ VAR
 	_DirectoryExists : BOOL;
 
 	// Native file lifecycle and active batch transfer state.
+	// Open/write bExecute stays TRUE until the terminal result is consumed, even when bBusy is already FALSE.
 	{attribute 'hide'}
 	_FileOpen : Tc2_System.FB_FileOpen;
 	{attribute 'hide'}
@@ -93,15 +94,7 @@ VAR
 	{attribute 'hide'}
 	_FileClose : Tc2_System.FB_FileClose;
 	{attribute 'hide'}
-	_CurrentFilePath : Tc2_System.T_MaxString;
-	{attribute 'hide'}
 	_FileHandle : UINT;
-	{attribute 'hide'}
-	_FileOpenPending : BOOL;
-	{attribute 'hide'}
-	_FileWritePending : BOOL;
-	{attribute 'hide'}
-	_FileCloseSubmitted : BOOL;
 
 	{attribute 'hide'}
 	_RecordsPerFile : UINT;
@@ -223,7 +216,7 @@ IF NOT drainPendingFileIo(allowFailureTransition := FALSE) THEN
 	RETURN;
 END_IF
 
-IF NOT advanceFileClose(allowFailureTransition := FALSE) THEN
+IF NOT advanceFileClose() THEN
 	RETURN;
 END_IF
 
@@ -234,7 +227,7 @@ END_IF
 _FileWrite.pWriteBuff := TOF_Core.Memory.NULL_ADDRESS;
 _FileWrite.cbWriteLen := TOF_Core.UnsignedInt32.ZERO;
 _SendBuffer.Clear(releaseDynamicMemory := TRUE);
-_CurrentFilePath := '';
+_FileOpen.sPathName := '';
 _CleanupPending := FALSE;]]></ST>
       </Implementation>
     </Method>
@@ -243,67 +236,22 @@ _CleanupPending := FALSE;]]></ST>
 Submits and polls one-shot file closure. Returns TRUE when no handle or close request remains pending.
 *)
 METHOD PRIVATE advanceFileClose : BOOL
-VAR_INPUT
-	allowFailureTransition : BOOL;
-END_VAR
 VAR
-	submitClose : BOOL;
 	diagnosticMessage : TOF_Core.ERROR_MESSAGE;
-	exceptionCode : __SYSTEM.ExceptionCode;
-	exception : TOF_Core.IException;
-	exceptionMessage : TOF_Core.ERROR_MESSAGE;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF _FileHandle = 0 THEN
-	_FileCloseSubmitted := FALSE;
 	advanceFileClose := TRUE;
 	RETURN;
 END_IF
 
-__TRY
-	submitClose := NOT _FileCloseSubmitted;
-	// Mark before calling the native block so an exception never reissues an uncertain close.
-	_FileCloseSubmitted := TRUE;
-	_FileClose(hFile := _FileHandle, bExecute := submitClose);
-__CATCH(exceptionCode)
-	_FileHandle := 0;
-	_FileCloseSubmitted := FALSE;
-	advanceFileClose := TRUE;
-
-	IF allowFailureTransition THEN
-		diagnosticMessage := "File close failed with unknown physical outcome";
-
-		__TRY
-			exception := TOF_Core.ExceptionManager.GetLastException(
-				exceptionCode := exceptionCode,
-				catchPointNamespaceName := NamespaceName,
-				catchPointPOUName := __POUNAME(),
-				catchPointPosition := __POSITION()
-			);
-			exceptionMessage := exception.GetMessage();
-
-			IF exceptionMessage <> TOF_Core.WideStrings.EMPTY THEN
-				diagnosticMessage := TOF_Core.WideStrings.Concat255(
-					"File close failed with unknown physical outcome: ",
-					exceptionMessage
-				);
-			END_IF
-		__CATCH
-			// Preserve the fallback diagnostic and any terminal allocation latch.
-		__ENDTRY
-
-		enterFailedState(message := diagnosticMessage);
-	END_IF
-
-	RETURN;
-__ENDTRY
+_FileClose(hFile := _FileHandle, bExecute := NOT _FileClose.bBusy);
 
 IF _FileClose.bBusy THEN
 	RETURN;
 END_IF
 
 _FileHandle := 0;
-_FileCloseSubmitted := FALSE;
 advanceFileClose := TRUE;
 
 IF _FileClose.bError THEN
@@ -311,7 +259,7 @@ IF _FileClose.bError THEN
 		"Error while closing file (native error code ",
 		TO_WSTRING(_FileClose.nErrId),
 		"): '",
-		TO_WSTRING(_CurrentFilePath),
+		TO_WSTRING(_FileOpen.sPathName),
 		"'"
 	);
 	TOF_Core.LogManager.TryLogMessage(
@@ -332,24 +280,12 @@ END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[advanceFileOpen := TRUE;
 
-IF NOT _FileOpenPending THEN
+IF NOT _FileOpen.bExecute THEN
 	RETURN;
 END_IF
 
-_FileOpen(bExecute := TRUE);
-
-IF _FileOpen.bError OR_ELSE (NOT _FileOpen.bBusy AND_THEN _FileOpen.hFile = 0) THEN
-	_FileOpenPending := FALSE;
-	failedMessage := TOF_Core.WideStrings.Concat255(
-		"Error while opening file (native error code ",
-		TO_WSTRING(_FileOpen.nErrId),
-		"): '",
-		TO_WSTRING(_CurrentFilePath),
-		"'"
-	);
-	enterFailedState(message := failedMessage);
-	advanceFileOpen := FALSE;
-	RETURN;
+IF _FileOpen.bBusy THEN
+	_FileOpen(bExecute := TRUE);
 END_IF
 
 IF _FileOpen.bBusy THEN
@@ -357,7 +293,21 @@ IF _FileOpen.bBusy THEN
 	RETURN;
 END_IF
 
-_FileOpenPending := FALSE;
+_FileOpen.bExecute := FALSE;
+
+IF _FileOpen.bError OR_ELSE _FileOpen.hFile = 0 THEN
+	failedMessage := TOF_Core.WideStrings.Concat255(
+		"Error while opening file (native error code ",
+		TO_WSTRING(_FileOpen.nErrId),
+		"): '",
+		TO_WSTRING(_FileOpen.sPathName),
+		"'"
+	);
+	enterFailedState(message := failedMessage);
+	advanceFileOpen := FALSE;
+	RETURN;
+END_IF
+
 _FileHandle := _FileOpen.hFile;
 
 IF _SendBuffer.Length > 0 THEN
@@ -375,24 +325,12 @@ END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[advanceFileWrite := TRUE;
 
-IF NOT _FileWritePending THEN
+IF NOT _FileWrite.bExecute THEN
 	RETURN;
 END_IF
 
-_FileWrite(bExecute := TRUE);
-
-IF _FileWrite.bError THEN
-	_FileWritePending := FALSE;
-	failedMessage := TOF_Core.WideStrings.Concat255(
-		"Error while writing bytes to file (native error code ",
-		TO_WSTRING(_FileWrite.nErrId),
-		"): '",
-		TO_WSTRING(_CurrentFilePath),
-		"'"
-	);
-	enterFailedState(message := failedMessage);
-	advanceFileWrite := FALSE;
-	RETURN;
+IF _FileWrite.bBusy THEN
+	_FileWrite(bExecute := TRUE);
 END_IF
 
 IF _FileWrite.bBusy THEN
@@ -400,7 +338,20 @@ IF _FileWrite.bBusy THEN
 	RETURN;
 END_IF
 
-_FileWritePending := FALSE;
+_FileWrite.bExecute := FALSE;
+
+IF _FileWrite.bError THEN
+	failedMessage := TOF_Core.WideStrings.Concat255(
+		"Error while writing bytes to file (native error code ",
+		TO_WSTRING(_FileWrite.nErrId),
+		"): '",
+		TO_WSTRING(_FileOpen.sPathName),
+		"'"
+	);
+	enterFailedState(message := failedMessage);
+	advanceFileWrite := FALSE;
+	RETURN;
+END_IF
 
 IF _FileWrite.cbWrite <> _FileWrite.cbWriteLen THEN
 	failedMessage := TOF_Core.WideStrings.Concat255(
@@ -450,7 +401,7 @@ IF NOT advanceFileOpen() THEN
 END_IF
 
 IF _FileHandle <> 0 AND_THEN _RecordsPerFile >= _MaxRecordsPerFile AND_THEN _QueueCount > 0 THEN
-	IF NOT advanceFileClose(allowFailureTransition := TRUE) THEN
+	IF NOT advanceFileClose() THEN
 		RETURN;
 	END_IF
 
@@ -481,7 +432,7 @@ IF _State = SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED THEN
 	RETURN;
 END_IF
 
-IF NOT advanceFileClose(allowFailureTransition := TRUE) THEN
+IF NOT advanceFileClose() THEN
 	RETURN;
 END_IF
 
@@ -492,7 +443,7 @@ END_IF
 _FileWrite.pWriteBuff := TOF_Core.Memory.NULL_ADDRESS;
 _FileWrite.cbWriteLen := TOF_Core.UnsignedInt32.ZERO;
 _SendBuffer.Clear(releaseDynamicMemory := TRUE);
-_CurrentFilePath := '';
+_FileOpen.sPathName := '';
 _RecordsPerFile := 0;
 _State := SIMPLE_TEXT_FILE_LOGGER_STATE.STOPPED;]]></ST>
       </Implementation>
@@ -604,9 +555,9 @@ PROPERTY FINAL Busy : BOOL]]></Declaration>
 		AND_THEN _State <> SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED)
 	OR_ELSE _CleanupPending
 	OR_ELSE _QueueCount > TOF_Core.UnsignedInt32.ZERO
-	OR_ELSE _FileOpenPending
-	OR_ELSE _FileWritePending
-	OR_ELSE _FileCloseSubmitted;]]></ST>
+	OR_ELSE _FileOpen.bExecute
+	OR_ELSE _FileWrite.bExecute
+	OR_ELSE _FileClose.bBusy;]]></ST>
         </Implementation>
       </Get>
     </Property>
@@ -739,14 +690,16 @@ VAR
 	diagnosticMessage : TOF_Core.ERROR_MESSAGE;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF _FileWritePending THEN
-	_FileWrite(bExecute := FALSE);
+        <ST><![CDATA[IF _FileWrite.bExecute THEN
+	IF _FileWrite.bBusy THEN
+		_FileWrite(bExecute := TRUE);
+	END_IF
 
 	IF _FileWrite.bBusy THEN
 		RETURN;
 	END_IF
 
-	_FileWritePending := FALSE;
+	_FileWrite.bExecute := FALSE;
 
 	IF allowFailureTransition THEN
 		IF _FileWrite.bError THEN
@@ -754,7 +707,7 @@ END_VAR]]></Declaration>
 				"Error while writing bytes to file (native error code ",
 				TO_WSTRING(_FileWrite.nErrId),
 				"): '",
-				TO_WSTRING(_CurrentFilePath),
+				TO_WSTRING(_FileOpen.sPathName),
 				"'"
 			);
 			enterFailedState(message := diagnosticMessage);
@@ -774,21 +727,23 @@ END_VAR]]></Declaration>
 	END_IF
 END_IF
 
-IF _FileOpenPending THEN
-	_FileOpen(bExecute := FALSE);
+IF _FileOpen.bExecute THEN
+	IF _FileOpen.bBusy THEN
+		_FileOpen(bExecute := TRUE);
+	END_IF
 
 	IF _FileOpen.bBusy THEN
 		RETURN;
 	END_IF
 
-	_FileOpenPending := FALSE;
+	_FileOpen.bExecute := FALSE;
 
 	IF _FileOpen.bError THEN
 		diagnosticMessage := TOF_Core.WideStrings.Concat255(
 			"Pending file open failed (native error code ",
 			TO_WSTRING(_FileOpen.nErrId),
 			"): '",
-			TO_WSTRING(_CurrentFilePath),
+			TO_WSTRING(_FileOpen.sPathName),
 			"'"
 		);
 		TOF_Core.LogManager.TryLogMessage(
@@ -934,14 +889,9 @@ VAR_INPUT
 	bInCopyCode : BOOL; // TRUE: the instance is exited for online-change copy code
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF NOT bInCopyCode AND_THEN _FileHandle <> 0 AND_THEN NOT _FileCloseSubmitted THEN
-	_FileCloseSubmitted := TRUE;
-	__TRY
-		_FileClose(bExecute := FALSE);
-		_FileClose(hFile := _FileHandle, bExecute := TRUE);
-	__CATCH
-		// A lifecycle callback cannot retry or propagate a failed emergency submission.
-	__ENDTRY
+        <ST><![CDATA[IF NOT bInCopyCode AND_THEN _FileHandle <> 0 AND_THEN NOT _FileClose.bBusy THEN
+	_FileClose(bExecute := FALSE);
+	_FileClose(hFile := _FileHandle, bExecute := TRUE);
 	_FileHandle := 0;
 END_IF]]></ST>
       </Implementation>
@@ -1111,15 +1061,15 @@ METHOD FINAL RequestReset : BOOL]]></Declaration>
 		OR_ELSE _CleanupPending
 		OR_ELSE _QueueCount > TOF_Core.UnsignedInt32.ZERO
 		OR_ELSE _DirectoryStep <> TEXT_FILE_LOGGER_DIRECTORY_STEP.IDLE
-		OR_ELSE _FileOpenPending
-		OR_ELSE _FileWritePending
-		OR_ELSE _FileCloseSubmitted
+		OR_ELSE _FileOpen.bExecute
+		OR_ELSE _FileWrite.bExecute
+		OR_ELSE _FileClose.bBusy
 		OR_ELSE _FileHandle <> 0
 	THEN
 		RETURN;
 	END_IF
 
-	_CurrentFilePath := '';
+	_FileOpen.sPathName := '';
 	_FileWrite.pWriteBuff := TOF_Core.Memory.NULL_ADDRESS;
 	_FileWrite.cbWriteLen := TOF_Core.UnsignedInt32.ZERO;
 	_SendBuffer.Clear(releaseDynamicMemory := TRUE);
@@ -1182,7 +1132,6 @@ METHOD PRIVATE startFileWrite]]></Declaration>
 _FileWrite.hFile := _FileHandle;
 _FileWrite.pWriteBuff := _SendBuffer.DataAddress;
 _FileWrite.cbWriteLen := TO_UDINT(_SendBuffer.Length);
-_FileWritePending := TRUE;
 _FileWrite(bExecute := TRUE);]]></ST>
       </Implementation>
     </Method>
@@ -1533,15 +1482,12 @@ METHOD PRIVATE writeNextQueuedBatch]]></Declaration>
 IF _FileHandle = 0 THEN
 	_RecordsPerFile := 0;
 	_LogFileCounter := _LogFileCounter + 1;
-	_CurrentFilePath := createCurrentFilePath();
+	_FileOpen.sPathName := createCurrentFilePath();
 
 	appendQueuedBatch(includeBom := TRUE);
 
 	_FileClose(bExecute := FALSE);
-	_FileCloseSubmitted := FALSE;
 	_FileOpen(bExecute := FALSE);
-	_FileOpen.sPathName := _CurrentFilePath;
-	_FileOpenPending := TRUE;
 	_FileOpen(bExecute := TRUE);
 ELSE
 	appendQueuedBatch(includeBom := FALSE);

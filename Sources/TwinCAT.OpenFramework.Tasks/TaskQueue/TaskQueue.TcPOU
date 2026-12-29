@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="TaskQueue" Id="{022231a9-4d5c-485f-8036-933ca5fa0b31}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -14,7 +14,8 @@ License: https://opensource.org/license/mit
 One owner advances the queue. The queue borrows each child and controls its lifecycle while enqueued.
 Keep children alive, enqueue each only once and require <c>READY</c> at enqueue time. Only one child is active.
 The queue owns the list storage. It removes successful children and retains unsuccessful current and waiting
-entries until cleared or reset. An empty queue keeps running unless <c>StopWhenNoPendingTasks</c> is <c>TRUE</c>.
+entries until cleared or reset. Every normal removal invokes OnTaskRemoved once with the live child.
+An empty queue keeps running unless <c>StopWhenNoPendingTasks</c> is <c>TRUE</c>.
 A descendant selects storage when extending the queue. For example, <c>EXTENDS TaskQueue<8></c>
 reserves eight entry slots in the instance. Zero selects dynamic storage.
 <h2>Stop and reuse</h2>
@@ -28,7 +29,9 @@ sets the queue's <c>StopReason</c> to <c>FAILURE</c> and its <c>Error</c>.
 Resetting a stopped queue drops its references. The children remain alive in their existing states.
 Their owner prepares them before re-enqueueing. Use <c>ClearWaitingTasks</c> to empty a queue in <c>READY</c>.
 </note>
-Descendants overriding queue hooks must preserve the inherited queue operations.
+Descendants overriding queue hooks must preserve the inherited queue operations. Before destroying a queue
+or its children, finish stopping and clear its entries while every borrowed child is still alive. Instance
+destruction releases the list storage without invoking OnTaskRemoved.
 </description>
 *)
 
@@ -59,6 +62,7 @@ END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
     </Implementation>
+    <Folder Name="Methods to override" Id="{dd20a3b5-73ff-41ef-9a2f-c41c9c91ce3d}" />
     <Folder Name="Overriden methods" Id="{87373d04-36a2-4d28-add4-3c2f57bc7828}" />
     <Folder Name="Service methods" Id="{06274e03-41d8-4565-8c9c-96cb34fe5d89}" />
     <Method Name="ClearWaitingTasks" Id="{b798e4c5-1ea0-4f4b-9332-cbb30319d82c}">
@@ -66,23 +70,32 @@ END_VAR]]></Declaration>
 <summary>Removes waiting entries without resetting or deleting child objects.</summary>
 <description>
 While RUNNING, including STOPPING, retains the current entry if present and removes the rest. Otherwise clears
-all entries and the current reference, including a retained unsuccessful child after STOPPED. Does not request
-cancellation.
+all entries and the current reference, including a retained unsuccessful child after STOPPED. Removes from
+the tail and invokes OnTaskRemoved after each removal. Retains allocated entry capacity for reuse. Does not
+request cancellation.
 </description>
 *)
 METHOD FINAL ClearWaitingTasks
 VAR
+	firstIndexToRemove : DINT;
 	i : DINT;
+	removedTask : ITask;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF NOT State.Running OR_ELSE _CurrentTask = 0 THEN
-	_SubTasks.Clear();
-	_CurrentTask := 0;
-ELSE	
-	FOR i := _SubTasks.Length - 1 TO 1 BY -1 DO
-		_SubTasks.RemoveAt(index := i);
-	END_FOR
-END_IF]]></ST>
+        <ST><![CDATA[IF State.Running AND_THEN _CurrentTask <> 0 THEN
+	firstIndexToRemove := 1;
+END_IF
+
+FOR i := _SubTasks.Length - 1 TO firstIndexToRemove BY -1 DO
+	removedTask := getTaskByIndex(index := i);
+	_SubTasks.RemoveAt(index := i);
+
+	IF i = 0 THEN
+		_CurrentTask := 0;
+	END_IF
+
+	OnTaskRemoved(task := removedTask);
+END_FOR]]></ST>
       </Implementation>
     </Method>
     <Property Name="Dynamic" Id="{727bf4f8-9fc7-43d2-9ab0-0a3863438e60}">
@@ -101,9 +114,10 @@ PROPERTY FINAL Dynamic : BOOL]]></Declaration>
         </Implementation>
       </Get>
     </Property>
-    <Method Name="EnqueueTask" Id="{dd1edab2-2601-428c-93c5-93955d43eb2f}" FolderPath="Service methods\">
+    <Method Name="EnqueueTask" Id="{dd1edab2-2601-428c-93c5-93955d43eb2f}">
       <Declaration><![CDATA[(*!
-<summary>Appends a prepared borrowed task to the FIFO.</summary>
+<summary>Appends a prepared borrowed task to the FIFO. 
+Protected and shoud be used by public method in descendats with task argument of the specific type</summary>
 <description>
 Null raises ArgumentNotSpecifiedException. READY and uniqueness are caller preconditions, not checked here.
 Keep the child alive and do not start, execute, cancel or reset it independently while queued. Removal
@@ -202,15 +216,15 @@ END_IF]]></ST>
       <Declaration><![CDATA[(*!
 <summary>Clears a stopped queue for reuse.</summary>
 <description>
-Releases list storage and drops current and waiting references without resetting or deleting children. Their
-owner prepares them before re-enqueueing. Base Reset clears stop diagnostics. READY Reset does not invoke this
-hook; use ClearWaitingTasks to empty a READY queue. Descendants must preserve this step.
+Removes current and waiting entries via ClearWaitingTasks without resetting or deleting children. Their
+owner prepares them before re-enqueueing. Entry capacity is retained for reuse. Base Reset clears stop
+diagnostics. READY Reset does not invoke this hook; use ClearWaitingTasks to empty a READY queue.
+Descendants must preserve this step.
 </description>
 *)
 METHOD PROTECTED OnReset]]></Declaration>
       <Implementation>
-        <ST><![CDATA[_SubTasks.Clear();
-_CurrentTask := 0;
+        <ST><![CDATA[ClearWaitingTasks();
 _ChildFailureReportedDuringProcessing := FALSE;]]></ST>
       </Implementation>
     </Method>
@@ -327,6 +341,24 @@ ELSE
 END_IF]]></ST>
       </Implementation>
     </Method>
+    <Method Name="OnTaskRemoved" Id="{adaa3566-d2b6-4bc8-9e1a-7f54b3ffd442}" FolderPath="Methods to override\">
+      <Declaration><![CDATA[(*!
+<summary>Notifies descendants after one borrowed task has been removed.</summary>
+<description>
+Called exactly once per entry removed through normal queue operation, including successful completion and
+clearing. The removed task is still alive. The default does nothing. Overrides must not throw, execute or
+reset the child, mutate the queue, or reenter queue operations. This hook is not called during instance destruction.
+</description>
+*)
+//! <param name="task">Live borrowed child that has just been removed.</param>
+METHOD PROTECTED OnTaskRemoved
+VAR_INPUT
+	task : ITask;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[]]></ST>
+      </Implementation>
+    </Method>
     <Property Name="PendingTaskCount" Id="{2038ab95-2e50-4179-a754-1d1cc97697ad}">
       <Declaration><![CDATA[(*!
 <summary>Reports the number of entries still retained by the queue.</summary>
@@ -351,13 +383,15 @@ Removes the first queue entry and clears the current reference.
 Used after successful child completion. Compacts remaining list entries without resetting or deleting the
 child; the caller retains its object and may inspect its stopped result. Does not start the next child.
 *)
-METHOD PRIVATE removeCurrentTask]]></Declaration>
+METHOD PRIVATE removeCurrentTask
+VAR
+	removedTask : ITask;
+END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF _SubTasks.Length > 0 THEN
-	_SubTasks.RemoveAt(index := 0);
-END_IF
-
-_CurrentTask := 0;]]></ST>
+        <ST><![CDATA[removedTask := _CurrentTask;
+_SubTasks.RemoveAt(index := 0);
+_CurrentTask := 0;
+OnTaskRemoved(task := removedTask);]]></ST>
       </Implementation>
     </Method>
     <Property Name="StopWhenNoPendingTasks" Id="{88898ba4-339d-4e7d-ad5c-2ad26acedd0e}">

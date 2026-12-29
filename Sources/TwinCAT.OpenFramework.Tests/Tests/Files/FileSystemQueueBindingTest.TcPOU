@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="FileSystemQueueBindingTest" Id="{e64dec38-42ac-4d21-b84e-f6d9f7a41558}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -8,7 +8,7 @@ License: https://opensource.org/license/mit
 *)
 
 (*
-Checks null enqueue, borrowed binding and READY/RUNNING/STOPPED rebinding rules without opening a file.
+Checks manager-owned binding, duplicate rejection and queue removal without opening a file.
 
 The fixture belongs to the runner task and is kept between runs. The test drives no native file requests.
 *)
@@ -32,6 +32,7 @@ VAR CONSTANT
 END_VAR
 VAR
 	_Manager : TOF_FileSystem.FileContentManager(name := "binding manager");
+	_OtherManager : TOF_FileSystem.FileContentManager(name := "other binding manager");
 	_Read : TOF_FileSystem.ReadBytesFromFile(name := "bound read");
 END_VAR]]></Declaration>
     <Implementation>
@@ -41,10 +42,10 @@ END_VAR]]></Declaration>
     <Folder Name="Service methods" Id="{6438bc31-543d-4670-a00d-631853b8aaf6}" />
     <Method Name="ExecuteTest" Id="{b090f15a-b02b-4e9b-9925-d1be3816639d}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(*
-Checks queue membership, the live borrowed binding and state-dependent rebinding without opening a file.
+Checks membership and the live borrowed binding, including removal before any native request.
 
-The child is removed from the queue before it is driven directly, then cancelled before Execute can submit I/O.
-Rejected changes in RUNNING and STOPPED must preserve the existing binding.
+Starting and cancelling before Execute exercises RUNNING and STOPPING without a current child.
+The read task is driven independently only after both queues are verified empty.
 *)
 METHOD PROTECTED ExecuteTest
 VAR
@@ -52,10 +53,6 @@ VAR
 	caught : TOF_Core.IException;
 	missingArgument : TOF_Core.IArgumentNotSpecifiedException;
 	thrown : BOOL;
-	started : BOOL;
-	cancelled : BOOL;
-	actualFilePath : Tc2_System.T_MaxString;
-	actualAmsNetId : Tc2_System.T_AmsNetID;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[__TRY
@@ -78,177 +75,178 @@ Assert.ThatBool(actual := thrown, message := "Null enqueue must raise an excepti
 Assert.ThatDInt(actual := _Manager.PendingTaskCount, message := "Null enqueue must leave the queue empty").IsEqualTo(
 	expected := 0
 );
-
 Assert.ThatBool(
-	actual := _Read.BoundToFile,
-	message := "Fresh child must not report an active file binding"
-).IsFalse();
-actualAmsNetId := _Read.AmsNetId;
-Assert.ThatString(
-	actual := actualAmsNetId,
-	message := "Unbound child must expose an empty AmsNetId"
-).IsEqualTo(expected := '');
+	actual := NOT _Read.BoundToFile AND_THEN _Read.FilePath = '' AND_THEN _Read.AmsNetId = ''
+		AND_THEN _Read.FileHandle = 0 AND_THEN _Read.State.Ready,
+	message := "Fresh child must be READY and expose no file binding"
+).IsTrue();
 
 _Manager.FilePath := INITIAL_FILE_PATH;
 _Manager.AmsNetId := INITIAL_AMS_NET_ID;
+_OtherManager.FilePath := INITIAL_FILE_PATH;
+_OtherManager.AmsNetId := INITIAL_AMS_NET_ID;
+_Read.Timeout := T#2S;
 _Manager.Enqueue(fileHandleTask := _Read);
-Assert.ThatBool(
-	actual := _Read.BoundToFile,
-	message := "Enqueue must bind the child to the manager resource"
-).IsTrue();
 Assert.ThatDInt(actual := _Manager.PendingTaskCount, message := "Enqueue must add the child").IsEqualTo(expected := 1);
-actualFilePath := _Read.FilePath;
-Assert.ThatString(
-	actual := actualFilePath,
-	message := "Enqueue must expose the manager's configured file path through the child"
-).IsEqualTo(expected := INITIAL_FILE_PATH);
-actualAmsNetId := _Read.AmsNetId;
-Assert.ThatString(
-	actual := actualAmsNetId,
-	message := "Enqueue must expose the manager's configured AmsNetId through the child"
-).IsEqualTo(expected := INITIAL_AMS_NET_ID);
-
-_Manager.ClearWaitingTasks();
-Assert.ThatDInt(actual := _Manager.PendingTaskCount, message := "ClearWaitingTasks must remove the child").IsEqualTo(
-	expected := 0
-);
-
-IF _Manager.PendingTaskCount <> 0 THEN
-	RETURN;
-END_IF
+Assert.ThatBool(
+	actual := _Read.BoundToFile AND_THEN _Read.FilePath = INITIAL_FILE_PATH
+		AND_THEN _Read.AmsNetId = INITIAL_AMS_NET_ID AND_THEN _Read.FileHandle = 0,
+	message := "Enqueue must expose the manager configuration without opening the file"
+).IsTrue();
 
 _Manager.FilePath := UPDATED_FILE_PATH;
 _Manager.AmsNetId := UPDATED_AMS_NET_ID;
-_Read.Timeout := T#2S;
-actualFilePath := _Read.FilePath;
-Assert.ThatString(
-	actual := actualFilePath,
-	message := "A removed child must retain a live view of the manager's resource"
-).IsEqualTo(expected := UPDATED_FILE_PATH);
-actualAmsNetId := _Read.AmsNetId;
-Assert.ThatString(
-	actual := actualAmsNetId,
-	message := "A removed child must retain a live AmsNetId view of the manager's resource"
-).IsEqualTo(expected := UPDATED_AMS_NET_ID);
-
-Assert.ThatBool(actual := _Read.Reset(), message := "READY Reset is allowed").IsTrue();
 Assert.ThatBool(
-	actual := _Read.BoundToFile,
-	message := "READY Reset must preserve the live binding"
+	actual := _Read.BoundToFile AND_THEN _Read.FilePath = UPDATED_FILE_PATH
+		AND_THEN _Read.AmsNetId = UPDATED_AMS_NET_ID,
+	message := "Queued child must observe changes to its manager configuration"
 ).IsTrue();
-actualFilePath := _Read.FilePath;
-Assert.ThatString(
-	actual := actualFilePath,
-	message := "READY Reset must preserve the live binding"
-).IsEqualTo(expected := UPDATED_FILE_PATH);
 
-_Read.ClearFileBinding();
+checkRebindingRejected(manager := _Manager, phase := "Duplicate in the same manager", expectedCount := 1);
+checkRebindingRejected(manager := _OtherManager, phase := "Duplicate in a different manager", expectedCount := 0);
 Assert.ThatBool(
-	actual := _Read.BoundToFile,
-	message := "ClearFileBinding must clear a READY binding"
-).IsFalse();
-actualFilePath := _Read.FilePath;
-Assert.ThatString(
-	actual := actualFilePath,
-	message := "ClearFileBinding must clear the exposed file path"
-).IsEqualTo(expected := '');
-actualAmsNetId := _Read.AmsNetId;
-Assert.ThatString(
-	actual := actualAmsNetId,
-	message := "ClearFileBinding must clear the exposed AmsNetId"
-).IsEqualTo(expected := '');
+	actual := _Manager.State.Ready AND_THEN _OtherManager.State.Ready
+		AND_THEN _Manager.PendingTaskCount = 1 AND_THEN _OtherManager.PendingTaskCount = 0
+		AND_THEN _Read.State.Ready AND_THEN _Read.BoundToFile
+		AND_THEN _Read.FilePath = UPDATED_FILE_PATH AND_THEN _Read.AmsNetId = UPDATED_AMS_NET_ID,
+	message := "Duplicate rejection must preserve both queues and the original READY binding"
+).IsTrue();
 
-_Manager.Enqueue(fileHandleTask := _Read);
+Assert.ThatBool(actual := _Manager.Reset(), message := "READY manager must accept Reset").IsTrue();
+Assert.ThatBool(
+	actual := _Manager.State.Ready AND_THEN _Manager.PendingTaskCount = 1
+		AND_THEN _Read.State.Ready AND_THEN _Read.BoundToFile,
+	message := "READY manager Reset must retain the queued binding"
+).IsTrue();
+
 _Manager.ClearWaitingTasks();
-Assert.ThatDInt(actual := _Manager.PendingTaskCount, message := "Child must be unqueued before direct Start").IsEqualTo(
-	expected := 0
-);
+Assert.ThatBool(
+	actual := _Manager.PendingTaskCount = 0 AND_THEN _Read.State.Ready
+		AND_THEN NOT _Read.BoundToFile AND_THEN _Read.FilePath = '' AND_THEN _Read.AmsNetId = ''
+		AND_THEN _Read.FileHandle = 0 AND_THEN _Read.Timeout = T#2S,
+	message := "READY clear must remove the binding without resetting or changing the child"
+).IsTrue();
 
-IF _Manager.PendingTaskCount <> 0 THEN
+_OtherManager.Enqueue(fileHandleTask := _Read);
+Assert.ThatBool(
+	actual := _OtherManager.PendingTaskCount = 1 AND_THEN _Read.BoundToFile
+		AND_THEN _Read.FilePath = INITIAL_FILE_PATH AND_THEN _Read.AmsNetId = INITIAL_AMS_NET_ID,
+	message := "Removed task must be reusable in a different manager"
+).IsTrue();
+
+IF NOT _OtherManager.Start() THEN
+	Assert.ThatBool(actual := FALSE, message := "Manager must accept Start before RUNNING clear").IsTrue();
 	RETURN;
 END_IF
 
-started := _Read.Start();
-Assert.ThatBool(actual := started, message := "Prepared child must accept Start").IsTrue();
+_OtherManager.ClearWaitingTasks();
+Assert.ThatBool(
+	actual := _OtherManager.State.Running AND_THEN _OtherManager.RunningSubstate.Processing
+		AND_THEN _OtherManager.PendingTaskCount = 0 AND_THEN NOT _Read.BoundToFile AND_THEN _Read.State.Ready,
+	message := "RUNNING clear before first Execute must remove all waiting entries"
+).IsTrue();
 
-IF NOT started THEN
+_OtherManager.Enqueue(fileHandleTask := _Read);
+
+IF NOT _OtherManager.Cancel() THEN
+	Assert.ThatBool(actual := FALSE, message := "Manager must accept Cancel before STOPPING clear").IsTrue();
 	RETURN;
 END_IF
 
-checkRebindingRejected(phase := "RUNNING");
+_OtherManager.ClearWaitingTasks();
+Assert.ThatBool(
+	actual := _OtherManager.State.Running AND_THEN _OtherManager.RunningSubstate.Stopping
+		AND_THEN _OtherManager.PendingTaskCount = 0 AND_THEN NOT _Read.BoundToFile AND_THEN _Read.State.Ready,
+	message := "STOPPING clear before first Execute must remove all waiting entries"
+).IsTrue();
 
-cancelled := _Read.Cancel();
-Assert.ThatBool(actual := cancelled, message := "Prepared child must accept pre-submission cancellation").IsTrue();
+_OtherManager.Execute();
+Assert.ThatBool(actual := _OtherManager.State.Stopped, message := "Manager must stop without native I/O").IsTrue();
 
-IF NOT cancelled THEN
+IF NOT _OtherManager.State.Stopped OR_ELSE NOT _OtherManager.Reset() THEN
+	Assert.ThatBool(actual := FALSE, message := "Stopped manager must accept Reset").IsTrue();
+	RETURN;
+END_IF
+
+_OtherManager.Enqueue(fileHandleTask := _Read);
+
+IF NOT _OtherManager.Start() OR_ELSE NOT _OtherManager.Cancel() THEN
+	Assert.ThatBool(actual := FALSE, message := "Manager must accept Start and Cancel before first Execute").IsTrue();
+	RETURN;
+END_IF
+
+_OtherManager.Execute();
+Assert.ThatBool(
+	actual := _OtherManager.State.Stopped AND_THEN _OtherManager.PendingTaskCount = 1
+		AND_THEN _Read.BoundToFile AND_THEN _Read.State.Ready,
+	message := "Cancellation without a current task must retain the waiting binding"
+).IsTrue();
+
+IF NOT _OtherManager.Reset() THEN
+	Assert.ThatBool(actual := FALSE, message := "Manager must accept STOPPED Reset").IsTrue();
+	RETURN;
+END_IF
+
+Assert.ThatBool(
+	actual := _OtherManager.State.Ready AND_THEN _OtherManager.PendingTaskCount = 0
+		AND_THEN _Read.State.Ready AND_THEN NOT _Read.BoundToFile AND_THEN _Read.FilePath = ''
+		AND_THEN _Read.AmsNetId = '' AND_THEN _Read.FileHandle = 0,
+	message := "STOPPED Reset must remove retained waiting entries without resetting children"
+).IsTrue();
+
+IF _Manager.PendingTaskCount <> 0 OR_ELSE _OtherManager.PendingTaskCount <> 0 OR_ELSE _Read.BoundToFile THEN
+	RETURN;
+END_IF
+
+IF NOT _Read.Start() THEN
+	Assert.ThatBool(actual := FALSE, message := "Unqueued read must accept Start").IsTrue();
+	RETURN;
+END_IF
+
+checkRebindingRejected(manager := _Manager, phase := "RUNNING child", expectedCount := 0);
+
+IF _Manager.PendingTaskCount <> 0 OR_ELSE _Read.BoundToFile THEN
+	RETURN;
+END_IF
+
+IF NOT _Read.Cancel() THEN
+	Assert.ThatBool(actual := FALSE, message := "Read must accept cancellation before first Execute").IsTrue();
 	RETURN;
 END_IF
 
 _Read.Execute();
-Assert.ThatBool(actual := _Read.State.Stopped, message := "Cancelled child must reach STOPPED").IsTrue();
+Assert.ThatBool(actual := _Read.State.Stopped, message := "Cancelled read must stop").IsTrue();
 
 IF NOT _Read.State.Stopped THEN
 	RETURN;
 END_IF
 
-checkRebindingRejected(phase := "STOPPED");
-Assert.ThatBool(actual := _Read.Reset(), message := "Cancelled child must accept Reset").IsTrue();
-Assert.ThatBool(
-	actual := _Read.BoundToFile,
-	message := "STOPPED Reset must clear the resource binding"
-).IsFalse();
-actualAmsNetId := _Read.AmsNetId;
-Assert.ThatString(
-	actual := actualAmsNetId,
-	message := "STOPPED Reset must clear the exposed AmsNetId"
-).IsEqualTo(expected := '');]]></ST>
+checkRebindingRejected(manager := _Manager, phase := "STOPPED child", expectedCount := 0);]]></ST>
       </Implementation>
     </Method>
     <Method Name="checkRebindingRejected" Id="{0e854f32-f945-4f79-aad4-783891a0882b}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
-Checks that clearing, enqueueing or configuring outside READY raises InvalidStateException and preserves state.
-phase — Identifies the child lifecycle phase in assertion messages.
+Checks the rejection of an invalid enqueue and, outside READY, a Timeout change.
 *)
 METHOD PRIVATE checkRebindingRejected
 VAR_INPUT
+	manager : REFERENCE TO TOF_FileSystem.FileContentManager;
 	phase : WSTRING;
+	expectedCount : DINT;
 END_VAR
 VAR
 	exceptionCode : __SYSTEM.ExceptionCode;
 	caught : TOF_Core.IException;
 	invalidState : TOF_Core.IInvalidStateException;
-	thrown : BOOL;
 	enqueueThrown : BOOL;
 	configThrown : BOOL;
-	actualFilePath : Tc2_System.T_MaxString;
+	childState : TOF_Tasks.TASK_STATE;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[__TRY
-	_Read.ClearFileBinding();
-__CATCH(exceptionCode)
-	thrown := TRUE;
-	caught := TOF_Core.ExceptionManager.GetLastException(
-		exceptionCode := exceptionCode,
-		catchPointNamespaceName := NamespaceName,
-		catchPointPOUName := __POUNAME(),
-		catchPointPosition := __POSITION()
-	);
-	Assert.ThatBool(
-		actual := __QUERYINTERFACE(caught, invalidState),
-		message := TOF_Core.WideStrings.Concat255(phase, " clearing must raise InvalidStateException")
-	).IsTrue();
-__ENDTRY
-
-Assert.ThatBool(
-	actual := thrown,
-	message := TOF_Core.WideStrings.Concat255(phase, " clearing must be rejected")
-).IsTrue();
-
-invalidState := 0;
-caught := 0;
+        <ST><![CDATA[childState := _Read.State.Value;
 
 __TRY
-	_Manager.Enqueue(fileHandleTask := _Read);
+	manager.Enqueue(fileHandleTask := _Read);
 __CATCH(exceptionCode)
 	enqueueThrown := TRUE;
 	caught := TOF_Core.ExceptionManager.GetLastException(
@@ -265,12 +263,20 @@ __ENDTRY
 
 Assert.ThatBool(
 	actual := enqueueThrown,
-	message := TOF_Core.WideStrings.Concat255(phase, " enqueue of non-READY child must be rejected")
+	message := TOF_Core.WideStrings.Concat255(phase, " enqueue must be rejected")
 ).IsTrue();
 Assert.ThatDInt(
-	actual := _Manager.PendingTaskCount,
-	message := TOF_Core.WideStrings.Concat255(phase, " enqueue refusal must leave queue empty")
-).IsEqualTo(expected := 0);
+	actual := manager.PendingTaskCount,
+	message := TOF_Core.WideStrings.Concat255(phase, " enqueue refusal must preserve queue size")
+).IsEqualTo(expected := expectedCount);
+Assert.ThatBool(
+	actual := _Read.State.Value = childState,
+	message := TOF_Core.WideStrings.Concat255(phase, " enqueue refusal must preserve child state")
+).IsTrue();
+
+IF childState = TOF_Tasks.TASK_STATE.READY THEN
+	RETURN;
+END_IF
 
 invalidState := 0;
 caught := 0;
@@ -296,44 +302,46 @@ Assert.ThatBool(
 	message := TOF_Core.WideStrings.Concat255(phase, " configuration change must be rejected")
 ).IsTrue();
 Assert.ThatBool(
-	actual := _Read.Timeout = T#2S,
-	message := TOF_Core.WideStrings.Concat255(phase, " configuration refusal must preserve Timeout")
-).IsTrue();
-Assert.ThatBool(
-	actual := _Read.BoundToFile,
-	message := TOF_Core.WideStrings.Concat255(phase, " clearing refusal must preserve the resource binding")
-).IsTrue();
-actualFilePath := _Read.FilePath;
-Assert.ThatString(
-	actual := actualFilePath,
-	message := TOF_Core.WideStrings.Concat255(phase, " rebinding refusal must preserve the bound file path")
-).IsEqualTo(expected := UPDATED_FILE_PATH);]]></ST>
+	actual := _Read.Timeout = T#2S AND_THEN NOT _Read.BoundToFile
+		AND_THEN _Read.FilePath = '' AND_THEN _Read.AmsNetId = '' AND_THEN _Read.FileHandle = 0,
+	message := TOF_Core.WideStrings.Concat255(phase, " refusal must preserve Timeout and the unbound resource view")
+).IsTrue();]]></ST>
       </Implementation>
     </Method>
     <Method Name="OnAfterTest" Id="{4b08f9f0-776e-4e65-9d35-ab427d7948e7}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(*
-Removes any waiting child and restores the read fixture.
-
-The manager is never started. Teardown can clear the borrowed binding after the child returns to READY.
+Clears both queues while all FBs are alive and restores the fixtures.
+No processing Execute is allowed; native requests must never be submitted by this test.
 *)
 METHOD PROTECTED OnAfterTest]]></Declaration>
       <Implementation>
         <ST><![CDATA[_Manager.ClearWaitingTasks();
+_OtherManager.ClearWaitingTasks();
+
+IF _OtherManager.State.Running THEN
+	IF _OtherManager.RunningSubstate.Stopping OR_ELSE _OtherManager.Cancel() THEN
+		_OtherManager.Execute();
+	END_IF
+END_IF
 
 IF _Read.State.Running THEN
-	IF _Read.StopReason.ExternalCancel OR_ELSE _Read.Cancel() THEN
+	IF _Read.RunningSubstate.Stopping OR_ELSE _Read.Cancel() THEN
 		_Read.Execute();
 	END_IF
 END_IF
 
 Assert.ThatBool(
-	actual := _Read.Reset(),
-	message := "Read task must be ready after cleanup"
+	actual := _Read.Reset() AND_THEN _Read.State.Ready AND_THEN NOT _Read.BoundToFile,
+	message := "Read must be READY and unbound after cleanup"
 ).IsTrue();
-
-IF _Read.State.Ready AND_THEN _Read.BoundToFile THEN
-	_Read.ClearFileBinding();
-END_IF]]></ST>
+Assert.ThatBool(
+	actual := _Manager.Reset() AND_THEN _Manager.PendingTaskCount = 0,
+	message := "First manager must be ready with an empty queue after cleanup"
+).IsTrue();
+Assert.ThatBool(
+	actual := _OtherManager.Reset() AND_THEN _OtherManager.PendingTaskCount = 0,
+	message := "Other manager must be ready with an empty queue after cleanup"
+).IsTrue();]]></ST>
       </Implementation>
     </Method>
     <Property Name="ClassName" Id="{fa45ff1a-0cbc-4039-ae78-0fbe6dbab6ae}">

@@ -6,13 +6,9 @@ is owner-confirmed; do not override it based on documentation or assumptions.
 
 ## Multi-agent roles and required context
 
-All paths below are relative to the repository root. To prevent context bloat and drift across tools (Antigravity,
-Codex, OpenCode), multi-step changes and audits are split across isolated subagents with zero shared chat memory:
-
-- **Primary / Coordinator session**: Follow `.agents/skills/deliver-change/SKILL.md`. Keep the main conversation lean by
-  delegating each phase (`planner` -> owner approval -> `implementer` -> `tester` -> `reviewer`) to a fresh subagent.
-- **Specialized subagent session**: Follow your assigned protocol in `AgentRules/Roles/{planner,implementer,tester,reviewer}.md`
-  and stay strictly within that role's boundaries.
+Paths are repository-relative. For multi-step changes and audits, the coordinator follows
+`.agents/skills/deliver-change/SKILL.md` and delegates each phase to a fresh, isolated subagent.
+Each subagent follows `AgentRules/Roles/<role>.md` within its assigned boundaries.
 
 Before planning, editing, or reviewing dependent work, read the mandatory rule files for your active role/work in full:
 
@@ -35,19 +31,23 @@ block only dependent work; continue independent work.
 | `BACKLOG.md` | Single persistent backlog of tasks, unrelated findings, and long-deferred bench/hardware checks |
 | `Docs/ARCHITECTURE.md`, `Docs/Decisions/` | Architecture map (read before architectural work) and durable approved decisions, contracts, alternatives, and confirmed platform facts with date/scope/rationale (read before changing contracts; no unapproved proposals or transient build/test status) |
 | `Docs/Glossary.md`, `Docs/DocGen.md`, `Docs/TestsAndExamples.md` | Shared vocabulary, DocGen reference, and test/example split |
-| `Audit/` | Local, Git-ignored ephemeral handoff buffer (overwrite-or-delete; templates in `Audit/README.md`, the only file left when idle) |
+| `Audit/` | Local handoff files ignored by Git except the template guide `Audit/README.md` |
 | `Tools/` | Developer utilities outside PLC rules (change only on explicit instruction; preserve `Tools/OpenFramework.TestCli` CLI contract and exit codes) |
 | `Sources/`, `Concepts/`, `Guides/`, `README.md`, `TECHNICAL_DESCRIPTION.md`, `Tags.txt`, `Icons/`, `Screenshots/`, `CompiledLibraries/` | PLC sources, concepts/guides, public/publication metadata, images, and Git-ignored build output |
 
 Update designated files rather than creating competing TODO/backlog/status/plan files. Initialize `Audit/` files only
 when needed, never invent missing decisions or results, and cross-check `Audit/` and `BACKLOG.md` claims against the
-base revision and current files when continuing work:
-- `Audit/PLAN.md`: any plan request authorizes writing `Audit/PLAN.md` as `Чернетка` (ask before overwriting an
-  unfinished plan; never keep plans only in chat or tool-private artifacts). Track phase progress on disk per
-  `Audit/README.md` (`[x]`/`[>]`/`[ ]`, base revision, status, chat decisions not in `git diff`), and delete `PLAN.md`
-  once all phases pass review and unexecuted Build 4026 checks are queued in `Audit/VALIDATION.md`.
-- `Audit/VALIDATION.md` & `Audit/Reports/<topic>.md`: remove `VALIDATION.md` entries on owner `PASS` and delete the
-  file when empty; delete temporary `Reports/` files once findings are fixed or triaged to `BACKLOG.md`.
+base revision and current files when continuing work. Follow `Audit/README.md` for templates and cleanup.
+
+These safeguards take precedence over conflicting delivery steps in `deliver-change`:
+
+- A plan request authorizes a draft in `Audit/PLAN.md` (`Чернетка`). Ask before overwriting any unfinished plan.
+  Track progress and chat decisions on disk at each phase transition.
+- Owner approval in chat or recorded with evidence remains valid across sessions, including equivalent status wording.
+  Resume the approved task at its first unfinished phase without renewed approval or replaying completed or reverted edits.
+- After approval, pause delivery only for an unauthorized behavior, contract or public API change, or an in-scope
+  finding still unresolved after two automatic repair cycles.
+- Run the static checker only with explicit paths to applicable files in scope, as specified in the reviewer protocol.
 
 ## Language, terms, and authorizations
 
@@ -58,19 +58,12 @@ base revision and current files when continuing work:
   questions.
 - Write code, comments, identifiers, commit messages, and DocGen in English; keep local `Audit/` files in Ukrainian.
 - Owner: project author who authorizes plans/contracts and runs Build 4026 verifications.
-- Agreed plan/contract: owner-approved in chat or recorded with approval evidence. An audit request authorizes
-  analysis/reporting only, and a contract alone does not authorize code/contract edits. Once a plan is approved, execute
-  the full delivery pipeline (`implementer` -> `tester` -> `reviewer`, including up to 2 automatic review-repair cycles)
-  without intermediate pauses — pausing only if fixing an issue requires an unauthorized new behavior or public API
-  change. Approval remains valid across sessions (continue unfinished approved phases without re-asking approval or
-  replaying completed/reverted edits).
+- An audit authorizes analysis and reporting only. Contract approval alone does not authorize code or contract edits.
 
 ## Scope and design
 
-- Solve only the authorized task with the smallest direct change satisfying the contract and TwinCAT safety/determinism
-  rules: reuse existing framework types and patterns first, and do not add unrequested features, speculative
-  interfaces/base FBs/hooks, configuration flags, wrapper layers, or handling for impossible states. Do not rewrite
-  working code without direct need; preserve owner changes and separate refactoring, optimization, and behavior changes.
+- Make the smallest direct change satisfying the approved scope and technical rules. Preserve owner changes, reuse
+  existing patterns, avoid unnecessary rewrites and keep refactoring, optimization and behavior changes separate.
 - Preserve settled decisions unless new evidence or explicit instructions justify reopening them.
 - Fix issues necessary for correctness within the authorized task (explain any necessary scope expansion before
   dependent changes; do not silently turn a task into a repository-wide refactor). Record independent findings in
@@ -87,8 +80,8 @@ base revision and current files when continuing work:
   activation, or DocGen generation, and do not stage, commit/amend, push, reset, checkout, restore, or stash in Git.
   Reading, searching, Git `status`/`diff`/`log`/`show`, and running the read-only static file checker
   `.agents/skills/deliver-change/scripts/Test-TwinCatFiles.ps1` are permitted.
-- Cover new behavior and fixed defects with contract-driven regression tests (`tester` phase, authorized by plan
-  approval) and verify every delivery in a fresh read-only `reviewer` context against `AgentRules/*` and
-  `Test-TwinCatFiles.ps1`, resolving confirmed in-scope issues before handing back to the owner.
+- Cover new behavior and fixed defects with contract-driven regression tests authorized by plan approval.
+  Every delivery requires fresh read-only review against `AgentRules/*` and resolution of confirmed in-scope issues
+  before completion.
 - Verification evidence applies only to its recorded revision. Distinguish reasoning, static review, compilation, and
   runtime evidence; never present unexecuted verification as passed or claim independent/owner review without evidence.
