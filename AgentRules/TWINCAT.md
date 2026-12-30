@@ -24,14 +24,23 @@
 ### Try Methods and Terminal OOM
 
 - Try method: any method starting with `Try` (regardless of case or visibility). No exception may escape it, including
-  from nested calls or callbacks; verify cleanup, ownership, and post-failure state against this contract.
-- Terminal OOM: failed dynamic allocation after which normal execution cycles must not continue.
-  `DynamicMemoryManager.RaiseAllocationFailure` sets the application-wide fatal allocation latch before raising; only
-  application reinitialization clears it (never manual reset). On terminal OOM, a Try method returns failure with the
-  latch left set.
-- `DynamicMemoryManager.RaiseIfAllocationFailed` throws while the latch is set; call it at every task boundary outside
-  Try methods and recoverable handlers (`AutomationRunner` calls it for managed tasks; other tasks must call it
-  explicitly).
+  from nested calls or callbacks; verify cleanup, ownership, and post-failure state against this contract. If a Try
+  method directly catches terminal OOM, it returns failure, sets contracted outputs, and releases owned resources. If a
+  nested operation already handled OOM, the outer Try method relies on that operation's actual result — the global latch
+  alone does not force `FALSE`, clear outputs, or trigger rollback (in particular, a completed release may return
+  `TRUE`).
+- Terminal OOM: failed dynamic allocation after which subsequent PLC cycles must not continue.
+  `DynamicMemoryManager.EnsureAllocated` / `AllocateBytes` / `RaiseAllocationFailure` detect null immediately, set the
+  application-wide fatal allocation latch, and raise `RTSEXCPT_OUT_OF_MEMORY`; only application reinitialization clears
+  it (never manual reset). Successful allocations do not read the latch. After a caught OOM, remaining work in the
+  current cycle (later roots, error policies, I/O, logging, cleanup) may still execute before the final task boundary
+  raises `RTSEXCPT_OUT_OF_MEMORY`.
+- `DynamicMemoryManager.RaiseIfAllocationFailed` throws while the latch is set; call it outside Try methods and
+  recoverable handlers at both task boundaries — at task entry before work and as the final action after handlers and
+  `CleanupMemory` (`AutomationRunner.Execute` and standalone `TestRunner.Execute(cleanupTaskMemory := TRUE)` enforce
+  both boundaries; standalone tasks and `TestRunner.Execute(cleanupTaskMemory := FALSE)` hosts must call both
+  explicitly). Do not poll `HasAllocationFailed` or `RaiseIfAllocationFailed` internally across methods, phases, or
+  `__CATCH` blocks.
 
 ### Lifecycle Methods
 
@@ -69,8 +78,10 @@
   field or managed heap storage, restricting locals to passive types (`ERROR_MESSAGE`) or FBs with trivial `FB_exit`.
 - `__DELETE(ptr)` calls `FB_exit` only via a concrete `POINTER TO FB_Type`; deleting via `PVOID` or an interface frees
   memory without `FB_exit`.
-- Store `__NEW(DerivedFB)` in `POINTER TO DerivedFB` (`POINTER TO BaseFB` fails with C0032), and check for null/OOM
-  before dereferencing into an interface (`itf := derivedPtr^`) or base reference.
+- Store `__NEW(DerivedFB)` in `POINTER TO DerivedFB` (`POINTER TO BaseFB` fails with C0032), and verify immediately via
+  `DynamicMemoryManager.EnsureAllocated` (or a local rollback branch calling `RaiseAllocationFailure` when state must
+  be restored before raising) before dereferencing into an interface (`itf := derivedPtr^`) or base reference. Use
+  `DynamicMemoryManager.AllocateBytes` for dynamic byte buffers.
 - If `FB_exit` violates its contract during `TryRelease`, the helper clears the passed pointer/interface and returns
   `FALSE` without guaranteeing deallocation or clearing aliases; never use or re-delete that object via other
   references.

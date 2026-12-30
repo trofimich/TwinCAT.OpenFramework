@@ -40,7 +40,7 @@ Keep three safety rules in mind:
 
 * **`Try` methods never throw.** Even if something inside a `Try` method fails (including nested calls or user callbacks), the method must catch the error and return `FALSE` instead of letting an exception escape.
 * **Lifecycle methods (`FB_init`, `FB_exit`, `FB_reinit`) never throw.** Do not create or throw exceptions inside them.
-* **Running out of memory stops the program.** If the PLC runs out of dynamic memory (when `__NEW` fails), `DynamicMemoryManager` sets a global out-of-memory flag. A `Try` method still returns `FALSE` without clearing that flag, and `DynamicMemoryManager.RaiseIfAllocationFailed()` at the end of the cycle raises the error outside normal `__TRY`/`__CATCH` recovery blocks so the program does not keep running in a broken state on the next PLC cycle.
+* **Running out of memory stops the program at the task boundary.** If the PLC runs out of dynamic memory (when `__NEW` fails), `DynamicMemoryManager.EnsureAllocated` / `AllocateBytes` / `RaiseAllocationFailure` sets a global out-of-memory flag and raises `RTSEXCPT_OUT_OF_MEMORY` immediately. A `Try` method contains directly caught OOM without clearing that flag, and remaining work in the current cycle may finish before `DynamicMemoryManager.RaiseIfAllocationFailed()` at the end of the cycle raises the error outside normal `__TRY`/`__CATCH` recovery blocks. Calling `RaiseIfAllocationFailed()` again at task entry blocks subsequent cycles until application reinitialization.
 
 ### What the Framework Adds
 
@@ -81,7 +81,7 @@ Handles passing exceptions inside the current cyclic PLC task:
 
 * Saves the active framework exception separately for each PLC task
 * Returns that exception — or a task-local `SystemException` — from `GetLastException`
-* Passes along an existing exception via `Throw`; `ReThrowLastException` captures the current catch point and rethrows it
+* Passes along an existing exception via `Throw`; `RethrowLastException` captures the current catch point and rethrows it
 
 How references behave if you hold on to one:
 
@@ -95,7 +95,7 @@ Never pass exception references to another PLC task.
 ### 3.3 System and Timestamps
 
 * `TOF_Core.System.Execute()` updates the calling task's cached time
-* Wait for `SystemDataValid` before using that time
+* Wait for `SystemTimeReady` before using that time
 * Framework exceptions record the time when `Throw` is called; built-in TwinCAT errors (`SystemException`) record the time when `GetLastException` catches them
 * Cloning keeps those saved timestamps intact
 
@@ -169,7 +169,7 @@ Implementation:
 ```iecst
 TOF_Core.System.Execute();
 
-IF TOF_Core.System.SystemDataValid THEN
+IF TOF_Core.System.SystemTimeReady THEN
 	__TRY
 		IF requestException THEN
 			requestException := FALSE;
@@ -199,18 +199,17 @@ END_IF
 
 caughtException := 0;
 
-TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
-
 TOF_Core.ExceptionManager.Cleanup();
 TOF_Core.DynamicMemoryManager.CleanupMemory();
+TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 ```
 
-Always run those last three lines at the very end of the PLC task cycle, after all code that reads exceptions, and outside any `__TRY`/`__CATCH` block that ignores errors:
+In a standalone task, call `TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed()` outside `__TRY`/`__CATCH` both at task entry before doing work and as the final action after all handlers and cleanup:
 
-* `RaiseIfAllocationFailed()` checks the global out-of-memory flag. Even if an earlier `Try` method or `__CATCH` block hid the error, this call stops the task instead of letting the program continue in a broken state on the next cycle. Cleanup does not clear that flag.
-* `ExceptionManager.Cleanup()` and `DynamicMemoryManager.CleanupMemory()` free the temporary exception objects created during this cycle. (Keep in mind that formatting error text, such as `ToError`, can also fail if memory runs out.)
+* `ExceptionManager.Cleanup()` and `DynamicMemoryManager.CleanupMemory()` free the temporary exception objects created during this cycle. Cleanup does not clear the global out-of-memory flag.
+* `RaiseIfAllocationFailed()` checks the global out-of-memory flag. Even if an earlier `Try` method or `__CATCH` block caught the error, the final check stops the task after cleanup, and the entry check blocks any next cycle until application reinitialization.
 
-If you use `AutomationRunner.Execute()`, it already runs `TOF_Core.System.Execute()` and all three end-of-cycle steps automatically. Just call `Runner.Execute()` outside any `__TRY`/`__CATCH` block that swallows errors, and do not keep `IException` references after `Execute()` returns.
+If you use `AutomationRunner.Execute()`, it already runs the entry `RaiseIfAllocationFailed()`, `TOF_Core.System.Execute()`, `CleanupMemory()`, and the final `RaiseIfAllocationFailed()` automatically. Just call `Runner.Execute()` outside any `__TRY`/`__CATCH` block that swallows errors, and do not keep `IException` references after `Execute()` returns.
 
 ---
 

@@ -115,7 +115,7 @@ Extends `Timer` as a dead-man switch: expiration is a **failure**, not normal co
   against `Interval` when disarmed).
 - If the active interval elapses without a `Feed()`, `OnRunning` returns `TASK_PROCESSING_STATE.ERROR` with
   `"Watchdog timer '<Name>' expired"` (no exception throw/catch inside `Execute`).
-- On timeout: `State.Stopped = TRUE`, `StopReason.Failure = TRUE`, `HasError = TRUE`, `TimedOut = TRUE`,
+- On timeout: `State.Stopped = TRUE`, `StopReason.Failed = TRUE`, `HasError = TRUE`, `TimedOut = TRUE`,
   and `Succeeded = FALSE`.
 
 ```st

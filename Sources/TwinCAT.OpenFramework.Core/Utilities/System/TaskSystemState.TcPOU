@@ -11,7 +11,7 @@ License: https://opensource.org/license/mit
 <summary>Maintains system time and ADS request state for one cyclic PLC task.</summary>
 <description>
 Implementation detail of System. Each array element belongs exclusively to its task; do not call or read an
-instance from other tasks. Storage is static. Outputs are cached until the next Execute; SystemDataValid
+instance from other tasks. Storage is static. Outputs are cached until the next Execute; SystemTimeReady
 latches initial time and timezone readiness. Timezone configuration is acquired during initial preparation and
 is not periodically refreshed after a known timezone is obtained. Apply OS timezone configuration changes by
 reinitializing the PLC application. No exception objects are allocated.
@@ -23,7 +23,7 @@ FUNCTION_BLOCK FINAL TaskSystemState
 VAR_OUTPUT	
 	SystemTimeZoneId : Tc2_Utilities.E_TimeZoneID := Tc2_Utilities.E_TimeZoneID.eTimeZoneID_Invalid;
 	//! <summary>ADS error of the last completed timezone request, or zero after a successful read.</summary>
-	TimeZoneAdsErrorId : UDINT;	
+	SystemTimeZoneAdsErrorId : UDINT;	
 	SystemTimeZoneInformation : Tc2_Utilities.ST_TimeZoneInformation;		
 			
 	SystemLocalDateTime : LDATE_AND_TIME;			
@@ -39,14 +39,17 @@ VAR_OUTPUT
 	reinitialization. Obtaining the local AMS Net ID is not required.
 	</description>
 	*)
-	SystemDataValid : BOOL;
+	SystemTimeReady : BOOL;
+	//! <summary>Indicates that a known timezone (Standard or Daylight) has been obtained and cached.</summary>
+	TimeZoneValid : BOOL;
 END_VAR
 VAR	
-	_GetLocalAmsNetId : FB_GetLocalAmsNetId;
+	{attribute 'hide'} 
+	_LocalAmsNetIdRequest : Tc2_Utilities.FB_GetLocalAmsNetId;
+	{attribute 'hide'} 
 	_LocalSystemTime : Tc2_Utilities.FB_LocalSystemTime; 
 	{attribute 'hide'} 
-	_GetTimeZone : Tc2_Utilities.FB_GetTimeZoneInformation;
-	_TimeZoneReady : BOOL;
+	_TimeZoneRequest : Tc2_Utilities.FB_GetTimeZoneInformation;
 	{attribute 'hide'} 
 	_LocalTimeToUtcTime : FB_TzSpecificLocalTimeToSystemTime;	
 END_VAR]]></Declaration>
@@ -66,43 +69,43 @@ obtained, the cached rules are retained until application reinitialization.
 
 METHOD Execute]]></Declaration>
       <Implementation>
-        <ST><![CDATA[_GetLocalAmsNetId(bExecute := TRUE);
+        <ST><![CDATA[_LocalAmsNetIdRequest(bExecute := TRUE);
 
-IF NOT _TimeZoneReady THEN
-	_GetTimeZone(bExecute := TRUE, tTimeout := T#1S);
+IF NOT TimeZoneValid THEN
+	_TimeZoneRequest(bExecute := TRUE, tTimeout := T#1S);
 	
-	IF NOT _GetTimeZone.bBusy THEN
-		IF _GetTimeZone.bError THEN
-			TimeZoneAdsErrorId := _GetTimeZone.nErrId;
+	IF NOT _TimeZoneRequest.bBusy THEN
+		IF _TimeZoneRequest.bError THEN
+			SystemTimeZoneAdsErrorId := _TimeZoneRequest.nErrId;
 			SystemTimeZoneId := Tc2_Utilities.E_TimeZoneID.eTimeZoneID_Invalid;
 		ELSE
-			TimeZoneAdsErrorId := 0;
-			SystemTimeZoneId := _GetTimeZone.tzID;
-			_TimeZoneReady := SystemTimeZoneId = Tc2_Utilities.E_TimeZoneID.eTimeZoneID_Standard
+			SystemTimeZoneAdsErrorId := 0;
+			SystemTimeZoneId := _TimeZoneRequest.tzID;
+			TimeZoneValid := SystemTimeZoneId = Tc2_Utilities.E_TimeZoneID.eTimeZoneID_Standard
 				OR_ELSE SystemTimeZoneId = Tc2_Utilities.E_TimeZoneID.eTimeZoneID_Daylight;
 		END_IF
 
-		IF _TimeZoneReady THEN
-			SystemTimeZoneInformation := _GetTimeZone.tzInfo;
+		IF TimeZoneValid THEN
+			SystemTimeZoneInformation := _TimeZoneRequest.tzInfo;
 		ELSE
-			_GetTimeZone(bExecute := FALSE);
+			_TimeZoneRequest(bExecute := FALSE);
 		END_IF		
 	END_IF
 END_IF
  
 _LocalSystemTime(bEnable := TRUE);
 
-IF _LocalSystemTime.bValid AND_THEN _TimeZoneReady THEN
-	SystemLocalDateTime := System.ConvertTimestructToLongDateTime(timestruct := _LocalSystemTime.systemTime);
+IF _LocalSystemTime.bValid AND_THEN TimeZoneValid THEN
+	SystemLocalDateTime := System.ConvertTimeStructToLongDateAndTime(timestruct := _LocalSystemTime.systemTime);
 
 	_LocalTimeToUtcTime(in := _LocalSystemTime.systemTime, tzInfo := SystemTimeZoneInformation);	
 
-	SystemUtcDateTime := System.ConvertTimestructToLongDateTime(timestruct := _LocalTimeToUtcTime.out);
+	SystemUtcDateTime := System.ConvertTimeStructToLongDateAndTime(timestruct := _LocalTimeToUtcTime.out);
 
 	SystemFileTime := Tc2_Utilities.SYSTEMTIME_TO_FILETIME(systemTime := _LocalSystemTime.systemTime);
 	SystemFileTime64 := Tc2_Utilities.SYSTEMTIME_TO_FILETIME64(systemTime := _LocalSystemTime.systemTime);
 
-	SystemDataValid := TRUE; 	
+	SystemTimeReady := TRUE; 	
 END_IF]]></ST>
       </Implementation>
     </Method>
@@ -111,14 +114,14 @@ END_IF]]></ST>
 <summary>Provides the owning task's LocalAmsNetId.</summary>
 <description>
 Returns the last address obtained by this task. Does not indicate readiness; obtaining the address does not
-gate SystemDataValid.
+gate SystemTimeReady.
 </description>
 *)
 PROPERTY FINAL LocalAmsNetId : Tc2_System.T_AmsNetID]]></Declaration>
       <Get Name="Get" Id="{b63da31d-0941-49f4-9a62-8a45bef7893a}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[LocalAmsNetId := _GetLocalAmsNetId.AddrString;]]></ST>
+          <ST><![CDATA[LocalAmsNetId := _LocalAmsNetIdRequest.AddrString;]]></ST>
         </Implementation>
       </Get>
     </Property>
@@ -154,25 +157,25 @@ PROPERTY SystemTime : REFERENCE TO TIMESTRUCT]]></Declaration>
         </Implementation>
       </Get>
     </Property>
-    <Property Name="SystemTimeSynchronisationInterval" Id="{3fb3c97a-bc82-4761-8268-bb0bcb56ba4b}">
+    <Property Name="SystemTimeSynchronizationInterval" Id="{3fb3c97a-bc82-4761-8268-bb0bcb56ba4b}">
       <Declaration><![CDATA[(*!
-<summary>Provides the owning task's SystemTimeSynchronisationInterval.</summary>
+<summary>Provides the owning task's SystemTimeSynchronizationInterval.</summary>
 <description>
 Read or configure only from the owning task. The interval is in seconds, from 1 to 86400; it controls
 synchronization with the operating system rather than the frequency of Execute.
 </description>
 *)
-PROPERTY SystemTimeSynchronisationInterval : DWORD]]></Declaration>
+PROPERTY SystemTimeSynchronizationInterval : DWORD]]></Declaration>
       <Get Name="Get" Id="{bfa28337-dc33-4523-b6af-4d4879406bc0}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[SystemTimeSynchronisationInterval := _LocalSystemTime.dwCycle;]]></ST>
+          <ST><![CDATA[SystemTimeSynchronizationInterval := _LocalSystemTime.dwCycle;]]></ST>
         </Implementation>
       </Get>
       <Set Name="Set" Id="{bb3f61b5-e4d3-4854-97fe-dce7622f94bb}">
         <Declaration><![CDATA[]]></Declaration>
         <Implementation>
-          <ST><![CDATA[_LocalSystemTime.dwCycle := SystemTimeSynchronisationInterval;]]></ST>
+          <ST><![CDATA[_LocalSystemTime.dwCycle := SystemTimeSynchronizationInterval;]]></ST>
         </Implementation>
       </Set>
     </Property>

@@ -1,0 +1,244 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="DynamicMemoryAllocationTest" Id="{0ea8d619-bcdb-4e76-9012-90dbcf1332d4}" SpecialFunc="None">
+    <Declaration><![CDATA[(*
+SPDX-FileCopyrightText: © 2026 Oleksandr Tiutyk <trofimich@gmail.com>
+SPDX-License-Identifier: MIT
+License: https://opensource.org/license/mit
+*)
+
+(* Verifies DynamicMemoryManager.EnsureAllocated, AllocateBytes, Clone, and CleanupMemory contracts. *)
+
+{attribute 'no_explicit_call' := 'do not call this function block directly'}
+{attribute 'no_assign'}
+FUNCTION_BLOCK DynamicMemoryAllocationTest EXTENDS TOF_Testing.SingleCycleTest
+VAR_STAT
+	{attribute 'hide'}
+	_ClassName : STRING := __POUNAME();
+END_VAR
+VAR CONSTANT
+	BUFFER_SIZE : UDINT := 16;
+END_VAR
+VAR
+	_Buffer : POINTER TO BYTE;
+	_ExitCount : UDINT;
+END_VAR]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[]]></ST>
+    </Implementation>
+    <Folder Name="Overriden methods" Id="{5e649eb4-fac7-46ab-9304-71058982a4bc}" />
+    <Property Name="ClassName" Id="{96d00e3e-dd4b-4739-8e7d-c4c4e160c763}">
+      <Declaration><![CDATA[(* Provides the class name of this function block. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{442cf740-9927-41aa-a356-6259f5375649}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[ClassName REF= _ClassName;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="NamespaceName" Id="{fc1c3aa4-e4e5-443e-a996-30e642fbbf4f}">
+      <Declaration><![CDATA[(* Provides the library namespace used in diagnostics. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{792bd7a9-5ce7-4f8e-9887-ab6d6ae8c26a}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[NamespaceName REF= CurrentNamespace.Name;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="SelfSize" Id="{c5d057b8-b6ff-4523-ba7a-dacf2ba0b674}">
+      <Declaration><![CDATA[(* Reports the byte size of this concrete instance. *)
+{attribute 'monitoring' := 'call'}
+PROPERTY SelfSize : ULINT]]></Declaration>
+      <Get Name="Get" Id="{9e9dc06c-f67c-4351-a3f8-7fecd1a9c423}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[SelfSize := XSIZEOF(THIS^);]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="ExecuteTest" Id="{35cd49ef-b463-4115-aa88-59ee70a3228b}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(* Exercises EnsureAllocated, AllocateBytes, zero-size rejection, Clone, and CleanupMemory. *)
+METHOD PROTECTED ExecuteTest
+VAR
+	sampleValue : DINT := 42;
+	i : UDINT;
+	released : BOOL;
+	exceptionCode : __SYSTEM.ExceptionCode;
+	zeroSizeRejected : BOOL;
+	standardCaught : BOOL;
+	cloneExecuted : BOOL;
+	originalAddress : PVOID;
+	caught : TOF_Core.IException;
+	outOfRange : TOF_Core.IArgumentOutOfRangeException;
+	clonedObject : TOF_Core.IObject;
+	clonedStandard : TOF_Core.IStandardException;
+	clonedMessage : TOF_Core.ERROR_MESSAGE;
+	probe : POINTER TO ObjectExitProbe;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Buffer := 0;
+_ExitCount := 0;
+
+// 1. EnsureAllocated with a non-zero address returns normally without setting the latch.
+TOF_Core.DynamicMemoryManager.EnsureAllocated(address := ADR(sampleValue));
+Assert.ThatBool(
+	actual := TOF_Core.DynamicMemoryManager.HasAllocationFailed,
+	message := "EnsureAllocated with a non-zero address must not set the OOM latch"
+).IsFalse();
+
+// 2. AllocateBytes returns an owned dynamic buffer that can be written, read back, and released.
+_Buffer := TOF_Core.DynamicMemoryManager.AllocateBytes(byteCount := BUFFER_SIZE);
+Assert.ThatPointer(
+	actual := _Buffer,
+	message := "AllocateBytes must return a non-null buffer for a positive size"
+).IsNotNull();
+Assert.ThatBool(
+	actual := TOF_Core.Memory.IsDynamicMemoryArea(dataAddress := _Buffer, dataSize := BUFFER_SIZE),
+	message := "AllocateBytes must return dynamic memory"
+).IsTrue();
+
+FOR i := 0 TO BUFFER_SIZE - 1 DO
+	_Buffer[i] := TO_BYTE(i + 1);
+END_FOR
+
+FOR i := 0 TO BUFFER_SIZE - 1 DO
+	Assert.ThatByte(
+		actual := _Buffer[i],
+		message := "Allocated byte buffer must preserve written bytes"
+	).IsEqualTo(expected := TO_BYTE(i + 1));
+END_FOR
+
+released := TOF_Core.Memory.TryReleaseDynamicMemory(address := _Buffer, isObject := FALSE);
+Assert.ThatBool(
+	actual := released,
+	message := "TryReleaseDynamicMemory must succeed for a buffer from AllocateBytes"
+).IsTrue();
+Assert.ThatPointer(
+	actual := _Buffer,
+	message := "TryReleaseDynamicMemory must clear the released buffer pointer"
+).IsNull();
+Assert.ThatBool(
+	actual := TOF_Core.DynamicMemoryManager.HasAllocationFailed,
+	message := "Normal AllocateBytes and release must not set the OOM latch"
+).IsFalse();
+
+// 3. AllocateBytes(0) rejects with ArgumentOutOfRangeException without setting the OOM latch.
+__TRY
+	_Buffer := TOF_Core.DynamicMemoryManager.AllocateBytes(byteCount := 0);
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	zeroSizeRejected := caught <> 0 AND_THEN __QUERYINTERFACE(caught, outOfRange);
+	caught := 0;
+	outOfRange := 0;
+__ENDTRY
+
+Assert.ThatBool(
+	actual := zeroSizeRejected,
+	message := "AllocateBytes(0) must throw ArgumentOutOfRangeException"
+).IsTrue();
+Assert.ThatPointer(
+	actual := _Buffer,
+	message := "Failed AllocateBytes(0) must not assign a buffer"
+).IsNull();
+Assert.ThatBool(
+	actual := TOF_Core.DynamicMemoryManager.HasAllocationFailed,
+	message := "AllocateBytes(0) must leave HasAllocationFailed unchanged"
+).IsFalse();
+
+// 4. Clone and CleanupMemory succeed via EnsureAllocated without setting the OOM latch.
+__TRY
+	TOF_Core.Exceptions.ThrowStandard(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "Clone verification"
+	);
+__CATCH(exceptionCode)
+	standardCaught := TRUE;
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+
+	IF caught <> 0 THEN
+		originalAddress := caught.SelfAddress;
+		clonedObject := caught.Clone();
+		cloneExecuted := TRUE;
+	END_IF
+
+	caught := 0;
+__ENDTRY
+
+Assert.ThatBool(
+	actual := standardCaught,
+	message := "ThrowStandard must raise an exception caught before Clone verification"
+).IsTrue();
+Assert.ThatBool(
+	actual := cloneExecuted,
+	message := "Clone must execute on the caught StandardException"
+).IsTrue();
+Assert.ThatBool(
+	actual := clonedObject <> 0 AND_THEN __QUERYINTERFACE(clonedObject, clonedStandard),
+	message := "Clone must return a concrete IStandardException instance"
+).IsTrue();
+
+IF clonedStandard <> 0 THEN
+	Assert.ThatBool(
+		actual := clonedStandard.IsDynamicInstance
+			AND_THEN clonedStandard.SelfAddress <> originalAddress,
+		message := "Clone must return a distinct dynamic instance"
+	).IsTrue();
+	clonedMessage := clonedStandard.GetMessage();
+	Assert.ThatWString(
+		actual := clonedMessage,
+		message := "Clone must preserve the exception message"
+	).IsEqualTo(expected := "Clone verification");
+END_IF
+
+clonedObject := 0;
+clonedStandard := 0;
+
+probe := __NEW(ObjectExitProbe);
+TOF_Core.DynamicMemoryManager.EnsureAllocated(address := probe);
+probe^.ObserveExit(counter := _ExitCount);
+TOF_Core.DynamicMemoryManager.RegisterAutoDisposedObject(autoDisposedObject := probe^);
+probe := 0;
+
+Assert.ThatUDInt(
+	actual := _ExitCount,
+	message := "Registered dynamic probe must remain live before CleanupMemory"
+).IsEqualTo(expected := 0);
+
+TOF_Core.DynamicMemoryManager.CleanupMemory();
+
+Assert.ThatUDInt(
+	actual := _ExitCount,
+	message := "CleanupMemory must destroy registered dynamic objects once"
+).IsEqualTo(expected := 1);
+Assert.ThatBool(
+	actual := TOF_Core.DynamicMemoryManager.HasAllocationFailed,
+	message := "Clone and CleanupMemory must not set the OOM latch"
+).IsFalse();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="OnAfterTest" Id="{c6e91a48-2799-4a35-97bb-5b7435a12ce4}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(* Releases any remaining test byte buffer after each run. *)
+METHOD PROTECTED OnAfterTest]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[TOF_Core.Memory.TryReleaseDynamicMemory(address := _Buffer, isObject := FALSE);]]></ST>
+      </Implementation>
+    </Method>
+  </POU>
+</TcPlcObject>

@@ -361,3 +361,28 @@ Standard Beckhoff FBs report operational errors through their outputs or HRESULT
 exceptions in Build 4026 (owner-confirmed). Remove exception handlers that only wrap such native calls;
 keep handlers protecting framework exceptions, callbacks and genuine throwing cleanup or formatting
 operations. Native file-close status and EventLogger HRESULT checks remain in place.
+
+<a id="oom-task-boundary-checks-2026-12-30"></a>
+
+## 2026-12-30. OOM checked at PLC task boundaries; current cycle allowed to finish
+
+The owner approved allowing the current PLC cycle to finish after a caught OOM and moving global latch checks
+exclusively to PLC task boundaries (two synchronized reads per normal cycle under `AutomationRunner`):
+
+- **Immediate detection preserved**: failed `__NEW` still latches `_AllocationFailed := TRUE` and raises
+  `RTSEXCPT_OUT_OF_MEMORY` immediately via `EnsureAllocated` / `AllocateBytes` / `RaiseAllocationFailure`.
+  Successful allocations do not read the latch.
+- **Task boundaries**: `AutomationRunner.Execute()` calls `RaiseIfAllocationFailed()` outside recoverable handlers
+  at entry (before services, logging, or roots) and as the final action after diagnostic handlers and
+  `CleanupMemory()` across all states. All post-entry paths (including diagnostic or cleanup failures) reach the
+  final check or propagate fatal OOM. Standalone tasks must enforce the same entry + final boundary.
+- **Replaced prior guarantees**:
+  - Replaces the per-phase, per-root, `CATCH`, and post-callback `RaiseIfAllocationFailed()` / `HasAllocationFailed`
+    checks previously recorded in `AutomationRunner`, `AutomationComponent` hierarchies, `ExceptionManager.Throw` /
+    `ReThrowLastException`, `SystemException.Clone`, `UnavailableException.Clone`, `DynamicMemoryManager.RegisterAutoDisposedObject`,
+    and `Try*` methods.
+  - After a caught OOM in a cycle, later roots, error policies, I/O, logging, `INVALID` transition, diagnostics,
+    and `CleanupMemory()` may run before the final `RTSEXCPT_OUT_OF_MEMORY` escapes. Subsequent task entry while
+    the latch is set still fails immediately before services, logging, or roots.
+  - `Throw` / `ReThrowLastException` / `Clone` / `RegisterAutoDisposedObject` remain bounded without recursive OOM
+    loops because failed `__NEW` calls `RaiseAllocationFailure()` directly without throwing a framework exception.

@@ -17,23 +17,27 @@ The task index is bounded by <c>System.TASK_COUNT</c>. The manager owns register
 stay within the registering task.
 Cleanup invalidates borrowed references to the registered objects.
 
-<h2>Finish a task cycle</h2>
+<h2>Task-cycle boundaries</h2>
 <ol>
-<li>After the last consumer of transient exceptions, call <c>RaiseIfAllocationFailed</c> outside recoverable handlers.</li>
-<li>If it returns normally, call <c>CleanupMemory</c> to release the current task's registered objects.</li>
+<li>At task entry before services, roots, or work, call <c>RaiseIfAllocationFailed</c> outside recoverable handlers.</li>
+<li>After the last consumer of transient exceptions and handlers, call <c>CleanupMemory</c> to release the current task's
+registered objects.</li>
+<li>As the final action after cleanup, call <c>RaiseIfAllocationFailed</c> outside recoverable handlers.</li>
 </ol>
-Tasks run through <c>AutomationRunner</c> use its task boundary.
+Tasks run through <c>AutomationRunner</c> or standalone <c>TestRunner</c> use those runners' task boundaries.
 <note type="information">
 The fatal allocation flag is synchronized across tasks and persists until application reinitialization.
-<c>CleanupMemory</c> leaves the flag set. Dependent libraries can call <c>RaiseAllocationFailure</c> without
-registering any object or transferring ownership.
+<c>CleanupMemory</c> leaves the flag set. Dependent libraries can call <c>EnsureAllocated</c>, <c>AllocateBytes</c>,
+or <c>RaiseAllocationFailure</c> without registering any object or transferring ownership.
 </note>
 </description>
 <example>
-At the boundary of a standalone task after its recoverable handlers and transient-exception consumers:
+At the boundaries of a standalone task outside recoverable handlers:
 <ul>
 <li><c>TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();</c></li>
+<li><c>// Execute task work and recoverable handlers.</c></li>
 <li><c>TOF_Core.DynamicMemoryManager.CleanupMemory();</c></li>
+<li><c>TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();</c></li>
 </ul>
 </example>
 *)
@@ -49,7 +53,7 @@ VAR
 	{attribute 'hide'} 
 	_ClassName : STRING := __POUNAME();
 	
-	_TaskMemory : ARRAY [1..System.TASK_COUNT] OF TASK_MEMORY_STATE;
+	_TaskAutoDisposeRegistries : ARRAY [1..System.TASK_COUNT] OF TASK_AUTO_DISPOSE_REGISTRY;
 
 	{attribute 'hide'}
 	_AllocationFailed : BOOL;
@@ -137,17 +141,17 @@ END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[ExceptionManager.CleanupTask(taskIndex := taskIndex);
 
-IF _TaskMemory[taskIndex].ObjectCount > 0 THEN
-	FOR i := 0 TO TO_LINT(_TaskMemory[taskIndex].ObjectCount) - 1 DO
-		Memory.TryReleaseDynamicObject(instance := _TaskMemory[taskIndex].Objects[i]);
+IF _TaskAutoDisposeRegistries[taskIndex].ObjectCount > 0 THEN
+	FOR i := 0 TO TO_LINT(_TaskAutoDisposeRegistries[taskIndex].ObjectCount) - 1 DO
+		Memory.TryReleaseDynamicObject(instance := _TaskAutoDisposeRegistries[taskIndex].Objects[i]);
 	END_FOR
 
-	_TaskMemory[taskIndex].ObjectCount := 0;
+	_TaskAutoDisposeRegistries[taskIndex].ObjectCount := 0;
 END_IF
 
-IF releaseBuffer AND_THEN _TaskMemory[taskIndex].Objects <> 0 THEN
-	__DELETE(_TaskMemory[taskIndex].Objects);
-	_TaskMemory[taskIndex].BufferCapacity := 0;
+IF releaseBuffer AND_THEN _TaskAutoDisposeRegistries[taskIndex].Objects <> 0 THEN
+	__DELETE(_TaskAutoDisposeRegistries[taskIndex].Objects);
+	_TaskAutoDisposeRegistries[taskIndex].BufferCapacity := 0;
 END_IF]]></ST>
       </Implementation>
     </Method>
@@ -169,16 +173,17 @@ END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[currentCycleCount := TwinCAT_SystemInfoVarList._TaskInfo[taskIndex].CycleCount;
 
-IF currentCycleCount <> _TaskMemory[taskIndex].LastSystemTaskCycleCount THEN
-	IF _TaskMemory[taskIndex].ObjectCount > 0 THEN
-		IF _TaskMemory[taskIndex].MissedCleanupCount < UnsignedInt32.MAX_VALUE THEN
-			_TaskMemory[taskIndex].MissedCleanupCount := _TaskMemory[taskIndex].MissedCleanupCount + 1;
+IF currentCycleCount <> _TaskAutoDisposeRegistries[taskIndex].LastSystemTaskCycleCount THEN
+	IF _TaskAutoDisposeRegistries[taskIndex].ObjectCount > 0 THEN
+		IF _TaskAutoDisposeRegistries[taskIndex].MissedCleanupCount < UnsignedInt32.MAX_VALUE THEN
+			_TaskAutoDisposeRegistries[taskIndex].MissedCleanupCount :=
+				_TaskAutoDisposeRegistries[taskIndex].MissedCleanupCount + 1;
 		END_IF
 
 		cleanupTaskMemory(taskIndex := taskIndex, releaseBuffer := FALSE);
 	END_IF
 
-	_TaskMemory[taskIndex].LastSystemTaskCycleCount := currentCycleCount;
+	_TaskAutoDisposeRegistries[taskIndex].LastSystemTaskCycleCount := currentCycleCount;
 END_IF]]></ST>
       </Implementation>
     </Method>
@@ -211,10 +216,9 @@ GetCurrentTaskIndex := taskIndex;]]></ST>
 <summary>Reads the application's fatal allocation state without raising an exception.</summary>
 <description>
 Synchronizes the read across tasks. Returns TRUE conservatively if the fatal-state lock cannot be acquired.
-Does not allocate, invoke callbacks, clear the latch or raise a fatal error. Try methods use this observation
-after nested calls to return failure when a callback contained the original allocation exception. A FALSE
-result is only an observation at the time of the read; every task must still call RaiseIfAllocationFailed
-outside recoverable handlers at its boundary.
+Does not allocate, invoke callbacks, clear the latch or raise a fatal error. A FALSE result is only an
+observation at the time of the read; every task must call RaiseIfAllocationFailed outside recoverable handlers
+at its entry and final boundaries.
 </description>
 *)
 PROPERTY HasAllocationFailed : BOOL]]></Declaration>
@@ -252,7 +256,7 @@ IF taskIndex = 0 THEN
 	RETURN;
 END_IF
 
-MissedCleanupCount := _TaskMemory[taskIndex].MissedCleanupCount;]]></ST>
+MissedCleanupCount := _TaskAutoDisposeRegistries[taskIndex].MissedCleanupCount;]]></ST>
         </Implementation>
       </Get>
     </Property>
@@ -305,19 +309,9 @@ rather than allowing unprotected access. The lock is released before the native 
 </description>
 *)
 
-METHOD RaiseIfAllocationFailed
-VAR
-	allocationFailed : BOOL;
-END_VAR]]></Declaration>
+METHOD RaiseIfAllocationFailed]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF _AllocationFailureLock.Enter() THEN
-	allocationFailed := _AllocationFailed;
-	_AllocationFailureLock.Leave();
-ELSE
-	allocationFailed := TRUE;
-END_IF
-
-IF allocationFailed THEN
+        <ST><![CDATA[IF HasAllocationFailed THEN
 	Tc2_System.F_RaiseException(ExceptionCode := __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY);
 END_IF]]></ST>
       </Implementation>
@@ -345,14 +339,14 @@ END_VAR
 VAR
 	taskIndex : DINT;
 	newAutoDisposedObjects : POINTER TO IObject;
-	newAutoDisposedPointerCount : DWORD;
+	newBufferCapacity : DWORD;
 	maxBufferCapacity : ULINT;
 	requiredObjectCount : ULINT;
 	i : LINT;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[__TRY
-	IF autoDisposedObject = 0 OR_ELSE NOT Memory.IsDynamicData(dataAddress := autoDisposedObject.SelfAddress) THEN
+	IF autoDisposedObject = 0 OR_ELSE NOT Memory.IsDynamicMemoryArea(dataAddress := autoDisposedObject.SelfAddress) THEN
 		RETURN;
 	END_IF
 
@@ -362,57 +356,53 @@ END_VAR]]></Declaration>
 		cooperativeCleanupMemory(taskIndex := taskIndex);
 
 		// Prevent multiple registrations of the same object.
-		IF _TaskMemory[taskIndex].ObjectCount > 0 THEN
-			FOR i := 0 TO TO_LINT(_TaskMemory[taskIndex].ObjectCount) - 1 DO
-				IF _TaskMemory[taskIndex].Objects[i] = autoDisposedObject THEN
+		IF _TaskAutoDisposeRegistries[taskIndex].ObjectCount > 0 THEN
+			FOR i := 0 TO TO_LINT(_TaskAutoDisposeRegistries[taskIndex].ObjectCount) - 1 DO
+				IF _TaskAutoDisposeRegistries[taskIndex].Objects[i] = autoDisposedObject THEN
 					RETURN;
 				END_IF
 			END_FOR
 		END_IF
 
-		RaiseIfAllocationFailed();
-
 		maxBufferCapacity := TO_ULINT(UnsignedInt32.MAX_VALUE) / TO_ULINT(XSIZEOF(POINTER TO IObject));
-		requiredObjectCount := TO_ULINT(_TaskMemory[taskIndex].ObjectCount) + 1;
+		requiredObjectCount := TO_ULINT(_TaskAutoDisposeRegistries[taskIndex].ObjectCount) + 1;
 
 		IF requiredObjectCount > maxBufferCapacity THEN
 			RaiseAllocationFailure();
 		END_IF
 
-		IF requiredObjectCount > TO_ULINT(_TaskMemory[taskIndex].BufferCapacity) THEN
-			IF _TaskMemory[taskIndex].BufferCapacity = 0 THEN
-				newAutoDisposedPointerCount := INITIAL_BUFFER_CAPACITY;
-			ELSIF TO_ULINT(_TaskMemory[taskIndex].BufferCapacity) * 2 <= maxBufferCapacity THEN
-				newAutoDisposedPointerCount := TO_DWORD(TO_ULINT(_TaskMemory[taskIndex].BufferCapacity) * 2);
+		IF requiredObjectCount > TO_ULINT(_TaskAutoDisposeRegistries[taskIndex].BufferCapacity) THEN
+			IF _TaskAutoDisposeRegistries[taskIndex].BufferCapacity = 0 THEN
+				newBufferCapacity := INITIAL_BUFFER_CAPACITY;
+			ELSIF TO_ULINT(_TaskAutoDisposeRegistries[taskIndex].BufferCapacity) * 2 <= maxBufferCapacity THEN
+				newBufferCapacity := TO_DWORD(TO_ULINT(_TaskAutoDisposeRegistries[taskIndex].BufferCapacity) * 2);
 			ELSE
-				newAutoDisposedPointerCount := TO_DWORD(requiredObjectCount);
+				newBufferCapacity := TO_DWORD(requiredObjectCount);
 			END_IF
 
-			newAutoDisposedObjects := __NEW(POINTER TO IObject, newAutoDisposedPointerCount);
+			newAutoDisposedObjects := __NEW(POINTER TO IObject, newBufferCapacity);
+			EnsureAllocated(address := newAutoDisposedObjects);
 
-			IF newAutoDisposedObjects = 0 THEN
-				RaiseAllocationFailure();
-			END_IF
-
-			IF _TaskMemory[taskIndex].ObjectCount > 0 THEN
+			IF _TaskAutoDisposeRegistries[taskIndex].ObjectCount > 0 THEN
 				Tc2_System.MEMCPY(
 					destAddr := newAutoDisposedObjects,
-					srcAddr := _TaskMemory[taskIndex].Objects,
-					n := TO_UDINT(TO_ULINT(XSIZEOF(POINTER TO IObject)) * TO_ULINT(_TaskMemory[taskIndex].ObjectCount))
+					srcAddr := _TaskAutoDisposeRegistries[taskIndex].Objects,
+					n := TO_UDINT(TO_ULINT(XSIZEOF(POINTER TO IObject)) * TO_ULINT(_TaskAutoDisposeRegistries[taskIndex].ObjectCount))
 				);
 			END_IF
 
-			IF _TaskMemory[taskIndex].Objects <> 0 THEN
-				__DELETE(_TaskMemory[taskIndex].Objects);
+			IF _TaskAutoDisposeRegistries[taskIndex].Objects <> 0 THEN
+				__DELETE(_TaskAutoDisposeRegistries[taskIndex].Objects);
 			END_IF
 
-			_TaskMemory[taskIndex].Objects := newAutoDisposedObjects;
-			_TaskMemory[taskIndex].BufferCapacity := newAutoDisposedPointerCount;
+			_TaskAutoDisposeRegistries[taskIndex].Objects := newAutoDisposedObjects;
+			_TaskAutoDisposeRegistries[taskIndex].BufferCapacity := newBufferCapacity;
 			newAutoDisposedObjects := 0;
 		END_IF
 
-		_TaskMemory[taskIndex].Objects[_TaskMemory[taskIndex].ObjectCount] := autoDisposedObject;
-		_TaskMemory[taskIndex].ObjectCount := _TaskMemory[taskIndex].ObjectCount + 1;
+		_TaskAutoDisposeRegistries[taskIndex].Objects[_TaskAutoDisposeRegistries[taskIndex].ObjectCount] :=
+			autoDisposedObject;
+		_TaskAutoDisposeRegistries[taskIndex].ObjectCount := _TaskAutoDisposeRegistries[taskIndex].ObjectCount + 1;
 
 		RETURN;
 	END_IF
@@ -426,6 +416,63 @@ __ENDTRY
 
 Memory.TryReleaseDynamicObject(instance := autoDisposedObject);
 Tc2_System.F_RaiseException(ExceptionCode := __SYSTEM.ExceptionCode.RTSEXCPT_ACCESS_VIOLATION);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="EnsureAllocated" Id="{9b17e1ca-88f3-471f-80b5-3c5203fd494a}">
+      <Declaration><![CDATA[(*!
+<summary>Verifies that a dynamic allocation returned a non-null address.</summary>
+<description>
+Pass the result of a dynamic allocation immediately after __NEW and before dereferencing, casting to an
+interface, or copying data. When address is zero, calls RaiseAllocationFailure() to latch and raise terminal
+out-of-memory. When address is non-zero, returns immediately without reading the fatal allocation flag. Does
+not inspect the origin of address and does not take ownership.
+</description>
+*)
+//! <param name="address">Result address of a dynamic allocation to verify.</param>
+METHOD EnsureAllocated
+VAR_INPUT
+	address : PVOID;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF address = 0 THEN
+	RaiseAllocationFailure();
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="AllocateBytes" Id="{0f7880b0-fa40-4547-bc80-21a90992ecd0}">
+      <Declaration><![CDATA[(*!
+<summary>Allocates a dynamic byte buffer of the requested size.</summary>
+<description>
+Rejects a zero byteCount with ArgumentOutOfRangeException before attempting allocation; an invalid size does
+not set the fatal allocation flag. For a positive size, allocates with __NEW(BYTE, byteCount), verifies the
+pointer via EnsureAllocated, and returns the non-null buffer in the caller's exclusive ownership. The caller
+is responsible for releasing the returned buffer with __DELETE or Memory.TryReleaseDynamicMemory.
+</description>
+*)
+//! <param name="byteCount">Number of bytes to allocate; must be greater than zero.</param>
+METHOD AllocateBytes : POINTER TO BYTE
+VAR_INPUT
+	byteCount : UDINT;
+END_VAR
+VAR
+	allocatedMemory : POINTER TO BYTE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF byteCount = 0 THEN
+	Exceptions.ThrowArgumentOutOfRange(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		argumentName := 'byteCount',
+		argumentValue := byteCount
+	);
+END_IF
+
+allocatedMemory := __NEW(BYTE, byteCount);
+EnsureAllocated(address := allocatedMemory);
+
+AllocateBytes := allocatedMemory;]]></ST>
       </Implementation>
     </Method>
   </POU>

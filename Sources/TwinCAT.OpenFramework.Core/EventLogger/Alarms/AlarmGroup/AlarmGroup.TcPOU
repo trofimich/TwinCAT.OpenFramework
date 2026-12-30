@@ -52,8 +52,8 @@ PROPERTY FINAL CanResetEquipment : BOOL]]></Declaration>
 <description>
 Returns TRUE when all slots are valid, configured, and free of reset-blocking alarms. Returns FALSE
 (fail-closed) and writes a non-blank English diagnostic to blockReason when backing storage is missing, a slot
-is null, an IEventLoggerAlarm slot is not configured, slot inspection raises a non-terminal exception, or one or
-more alarms block reset. Terminal allocation failure propagates to the task boundary.
+is null, an IEventLoggerAlarm slot is not configured, slot inspection raises an exception (including caught
+OOM), or one or more alarms block reset. Any fatal allocation failure still exits at the outer task boundary.
 </description>
 <param name="blockReason">Receives the denial reason when FALSE; meaningful only when FALSE.</param>
 *)
@@ -72,9 +72,8 @@ END_VAR]]></Declaration>
       <Declaration><![CDATA[(*!
 <summary>Calls Clear on every alarm in group order.</summary>
 <description>
-Checks terminal allocation failure before iterating. Raises DataMemberNotSpecifiedException when a non-empty
-group has missing alarm storage or a null slot. An exception from a slot stops iteration without rolling back
-alarms already cleared.
+Raises DataMemberNotSpecifiedException when a non-empty group has missing alarm storage or a null slot. An
+exception from a slot stops iteration without rolling back alarms already cleared.
 </description>
 <param name="resetConfirmation">TRUE to also reset pending confirmations; FALSE to preserve them.</param>
 *)
@@ -88,8 +87,7 @@ VAR
 	currentAlarm : IAlarm;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[DynamicMemoryManager.RaiseIfAllocationFailed();
-ensureAlarmStorageValid(sourcePOUName := __POUNAME(), sourcePosition := __POSITION());
+        <ST><![CDATA[ensureAlarmStorageValid(sourcePOUName := __POUNAME(), sourcePosition := __POSITION());
 
 alarmCount := Count;
 
@@ -108,9 +106,8 @@ END_FOR]]></ST>
       <Declaration><![CDATA[(*!
 <summary>Calls Confirm on every alarm in group order.</summary>
 <description>
-Checks terminal allocation failure before iterating. Raises DataMemberNotSpecifiedException when a non-empty
-group has missing alarm storage or a null slot. An exception from a slot stops iteration without rolling back
-alarms already confirmed.
+Raises DataMemberNotSpecifiedException when a non-empty group has missing alarm storage or a null slot. An
+exception from a slot stops iteration without rolling back alarms already confirmed.
 </description>
 *)
 METHOD FINAL ConfirmAll
@@ -120,8 +117,7 @@ VAR
 	currentAlarm : IAlarm;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[DynamicMemoryManager.RaiseIfAllocationFailed();
-ensureAlarmStorageValid(sourcePOUName := __POUNAME(), sourcePosition := __POSITION());
+        <ST><![CDATA[ensureAlarmStorageValid(sourcePOUName := __POUNAME(), sourcePosition := __POSITION());
 
 alarmCount := Count;
 
@@ -167,7 +163,7 @@ FOR i := 0 TO TO_INT(alarmCount) - 1 DO
 	currentAlarm := GetAlarmSlot(index := i);
 
 	IF currentAlarm <> 0
-		AND_THEN Objects.ReferenceEquals(object1 := currentAlarm, object2 := alarm)
+		AND_THEN Objects.ReferenceEquals(first := currentAlarm, second := alarm)
 	THEN
 		ContainsAlarm := TRUE;
 		RETURN;
@@ -461,8 +457,6 @@ __TRY
 		blockReason := blockReason
 	);
 __CATCH
-	DynamicMemoryManager.RaiseIfAllocationFailed();
-
 	IF writeReason THEN
 		blockReason := "Alarm group inspection failed";
 	END_IF
@@ -562,7 +556,8 @@ END_IF]]></ST>
 An alarm blocks reset when its Severity is at least MinimumBlockingSeverity and it is raised, or when
 RequireConfirmationBeforeReset is TRUE and it is waiting for confirmation. Also returns TRUE (fail-closed)
 when a non-empty group has missing alarm storage, a null slot, an unconfigured IEventLoggerAlarm slot, or
-fails while inspecting slots. Terminal allocation failure propagates to the task boundary.
+fails while inspecting slots (including caught OOM; any fatal allocation failure still exits at the outer task
+boundary).
 </description>
 *)
 {attribute 'monitoring' := 'call'}
@@ -719,9 +714,9 @@ END_VAR]]></Declaration>
       <Declaration><![CDATA[(*!
 <summary>Attempts to clear every alarm in this group without throwing exceptions.</summary>
 <description>
-Continues iterating after a non-OOM FALSE result or null slot so remaining alarms are still cleared, and
-returns FALSE when storage is missing or any slot failed or was null. Stops immediately on terminal allocation
-failure. Returns TRUE only when all slots succeeded and no terminal allocation failure occurred.
+Continues iterating after a FALSE result or null slot so remaining alarms are still cleared, and returns FALSE
+when storage is missing, any slot failed or was null, or an exception is caught (without clearing the fatal
+allocation latch). Returns TRUE when all slots succeeded.
 </description>
 <param name="resetConfirmation">TRUE to also reset pending confirmations; FALSE to preserve them.</param>
 *)
@@ -737,10 +732,6 @@ VAR
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[__TRY
-	IF DynamicMemoryManager.HasAllocationFailed THEN
-		RETURN;
-	END_IF
-
 	alarmCount := Count;
 
 	IF alarmCount > 0
@@ -752,15 +743,7 @@ END_VAR]]></Declaration>
 	allSucceeded := TRUE;
 
 	FOR i := 0 TO TO_INT(alarmCount) - 1 DO
-		IF DynamicMemoryManager.HasAllocationFailed THEN
-			RETURN;
-		END_IF
-
 		currentAlarm := GetAlarmSlot(index := i);
-
-		IF DynamicMemoryManager.HasAllocationFailed THEN
-			RETURN;
-		END_IF
 
 		IF currentAlarm = 0 THEN
 			allSucceeded := FALSE;
@@ -770,13 +753,9 @@ END_VAR]]></Declaration>
 		IF NOT currentAlarm.TryClear(resetConfirmation := resetConfirmation) THEN
 			allSucceeded := FALSE;
 		END_IF
-
-		IF DynamicMemoryManager.HasAllocationFailed THEN
-			RETURN;
-		END_IF
 	END_FOR
 
-	TryClearAll := allSucceeded AND_THEN NOT DynamicMemoryManager.HasAllocationFailed;
+	TryClearAll := allSucceeded;
 __CATCH
 	TryClearAll := FALSE;
 __ENDTRY]]></ST>
@@ -786,9 +765,8 @@ __ENDTRY]]></ST>
       <Declaration><![CDATA[(*!
 <summary>Attempts to confirm every alarm in this group without throwing exceptions.</summary>
 <description>
-Continues iterating after a non-OOM FALSE result or null slot so remaining alarms are still confirmed, and
-returns FALSE when storage is missing or any slot failed or was null. Stops immediately on terminal allocation
-failure. Returns TRUE only when all slots succeeded and no terminal allocation failure occurred.
+Continues iterating after a FALSE result or null slot so remaining alarms are still confirmed, and
+returns FALSE when storage is missing or any slot failed or was null. Returns TRUE only when all slots succeeded.
 </description>
 *)
 METHOD FINAL TryConfirmAll : BOOL
@@ -800,10 +778,6 @@ VAR
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[__TRY
-	IF DynamicMemoryManager.HasAllocationFailed THEN
-		RETURN;
-	END_IF
-
 	alarmCount := Count;
 
 	IF alarmCount > 0
@@ -815,15 +789,7 @@ END_VAR]]></Declaration>
 	allSucceeded := TRUE;
 
 	FOR i := 0 TO TO_INT(alarmCount) - 1 DO
-		IF DynamicMemoryManager.HasAllocationFailed THEN
-			RETURN;
-		END_IF
-
 		currentAlarm := GetAlarmSlot(index := i);
-
-		IF DynamicMemoryManager.HasAllocationFailed THEN
-			RETURN;
-		END_IF
 
 		IF currentAlarm = 0 THEN
 			allSucceeded := FALSE;
@@ -833,13 +799,9 @@ END_VAR]]></Declaration>
 		IF NOT currentAlarm.TryConfirm() THEN
 			allSucceeded := FALSE;
 		END_IF
-
-		IF DynamicMemoryManager.HasAllocationFailed THEN
-			RETURN;
-		END_IF
 	END_FOR
 
-	TryConfirmAll := allSucceeded AND_THEN NOT DynamicMemoryManager.HasAllocationFailed;
+	TryConfirmAll := allSucceeded;
 __CATCH
 	TryConfirmAll := FALSE;
 __ENDTRY]]></ST>
@@ -866,10 +828,6 @@ END_VAR]]></Declaration>
         <ST><![CDATA[alarm := 0;
 
 __TRY
-	IF DynamicMemoryManager.HasAllocationFailed THEN
-		RETURN;
-	END_IF
-
 	alarmCount := Count;
 
 	IF index < 0
@@ -881,9 +839,7 @@ __TRY
 
 	candidate := GetAlarmSlot(index := index);
 
-	IF DynamicMemoryManager.HasAllocationFailed
-		OR_ELSE candidate = 0
-	THEN
+	IF candidate = 0 THEN
 		RETURN;
 	END_IF
 
@@ -892,12 +848,7 @@ __TRY
 __CATCH
 	alarm := 0;
 	TryGetAlarm := FALSE;
-__ENDTRY
-
-IF DynamicMemoryManager.HasAllocationFailed THEN
-	alarm := 0;
-	TryGetAlarm := FALSE;
-END_IF]]></ST>
+__ENDTRY]]></ST>
       </Implementation>
     </Method>
     <Method Name="TryGetHighestActiveOrUnconfirmedSeverity" Id="{ca243015-d0f5-43af-a56d-d506b60b3aa7}">
@@ -953,10 +904,6 @@ END_VAR]]></Declaration>
         <ST><![CDATA[severity := Global.TcEventSeverity.Verbose;
 
 __TRY
-	IF DynamicMemoryManager.HasAllocationFailed THEN
-		RETURN;
-	END_IF
-
 	alarmCount := Count;
 
 	IF alarmCount <= 0
@@ -966,17 +913,7 @@ __TRY
 	END_IF
 
 	FOR i := 0 TO TO_INT(alarmCount) - 1 DO
-		IF DynamicMemoryManager.HasAllocationFailed THEN
-			severity := Global.TcEventSeverity.Verbose;
-			RETURN;
-		END_IF
-
 		currentAlarm := GetAlarmSlot(index := i);
-
-		IF DynamicMemoryManager.HasAllocationFailed THEN
-			severity := Global.TcEventSeverity.Verbose;
-			RETURN;
-		END_IF
 
 		IF currentAlarm = 0 THEN
 			CONTINUE;
@@ -995,11 +932,6 @@ __TRY
 			END_IF
 		END_IF
 	END_FOR
-
-	IF DynamicMemoryManager.HasAllocationFailed THEN
-		severity := Global.TcEventSeverity.Verbose;
-		RETURN;
-	END_IF
 
 	IF found THEN
 		severity := bestSeverity;

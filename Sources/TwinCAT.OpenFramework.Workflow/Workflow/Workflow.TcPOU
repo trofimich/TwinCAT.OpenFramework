@@ -26,11 +26,11 @@ reinitialization after online-change memory relocation.</li>
 </ol>
 The ownership registry also holds embedded task and comparer instances until disposal.
 <h2>Advance execution and read diagnostics</h2>
-The owning PLC task advances the workflow through <c>Execute</c>. Uncaught non-terminal exceptions from
-the root or workflow hooks are recorded in <c>FailError</c> and logged via <c>LogManager</c>.
+The owning PLC task advances the workflow through <c>Execute</c>. Uncaught exceptions from the root or
+workflow hooks (including caught OOM) are recorded in <c>FailError</c> and logged via <c>LogManager</c>.
 Request admission hooks run synchronously. An accepted root command updates state immediately
 and its first execution step runs in the next <c>Execute</c>.
-Terminal allocation failures propagate. Diagnostic string inputs
+Fatal allocation failures exit at the owning PLC task boundary. Diagnostic string inputs
 are borrowed during each call, and retained text is copied into the workflow's storage.
 <h2>Observe and reset variables</h2>
 The variable dictionary uses default key equality and hashing. Named variable lookup reports failure
@@ -76,7 +76,7 @@ VAR
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[FOR i := 0 TO _DynamicChildren.Length - 1 DO
-	IF _DynamicChildren.Get(index := i).Address = address THEN
+	IF _DynamicChildren.GetByIndex(index := i).Address = address THEN
 		RETURN;
 	END_IF
 END_FOR
@@ -102,19 +102,19 @@ raises before mutation. Accepted objects live until workflow disposal, including
 METHOD FINAL AttachEmbeddedDependency
 VAR_INPUT
 	dependency : TOF_Core.IObject;
-	node : IWorkflowElement;
+	element : IWorkflowElement;
 END_VAR
 VAR
 	serializable : TOF_Core.ISerializable;
 	task : TOF_Tasks.ITask;
 	comparer : TOF_Core.IComparer;
 	ownerWorkflow : IWorkflow;
-	nodeWorkflow : IWorkflow;
+	elementWorkflow : IWorkflow;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[ownerWorkflow := THIS^;
 
-IF node = 0 THEN
+IF element = 0 THEN
 	WorkflowExceptions.ThrowWorkflowConfiguration(
 		sourceNamespaceName := NamespaceName,
 		sourceClassName := ClassName,
@@ -124,9 +124,9 @@ IF node = 0 THEN
 	);
 END_IF
 
-nodeWorkflow := node.Workflow;
+elementWorkflow := element.Workflow;
 
-IF nodeWorkflow <> ownerWorkflow OR_ELSE Busy THEN
+IF elementWorkflow <> ownerWorkflow OR_ELSE Busy THEN
 	WorkflowExceptions.ThrowWorkflowConfiguration(
 		sourceNamespaceName := NamespaceName,
 		sourceClassName := ClassName,
@@ -139,7 +139,7 @@ END_IF
 IF dependency = 0
 	OR_ELSE NOT dependency.IsDynamicInstance
 	OR_ELSE dependency.SelfAddress = SelfAddress
-	OR_ELSE dependency.SelfAddress = node.SelfAddress
+	OR_ELSE dependency.SelfAddress = element.SelfAddress
 	OR_ELSE NOT __QUERYINTERFACE(dependency, serializable)
 	OR_ELSE (NOT __QUERYINTERFACE(dependency, task) AND_THEN NOT __QUERYINTERFACE(dependency, comparer))
 THEN
@@ -148,7 +148,7 @@ THEN
 		sourceClassName := ClassName,
 		sourcePOUName := __POUNAME(),
 		sourcePosition := __POSITION(),
-		message := TOF_Core.WideStrings.Concat255("Expected a dynamic serializable dependency at ", node.Name)
+		message := TOF_Core.WideStrings.Concat255("Expected a dynamic serializable dependency at ", element.Name)
 	);
 END_IF
 
@@ -158,7 +158,7 @@ IF NOT appendDynamicChildIfAbsent(childObject := dependency, address := dependen
 		sourceClassName := ClassName,
 		sourcePOUName := __POUNAME(),
 		sourcePosition := __POSITION(),
-		message := TOF_Core.WideStrings.Concat255("Dependency already owned by this workflow at ", node.Name)
+		message := TOF_Core.WideStrings.Concat255("Dependency already owned by this workflow at ", element.Name)
 	);
 END_IF]]></ST>
       </Implementation>
@@ -277,7 +277,7 @@ WorkflowSerialization.ReadNodeHeader(reader := reader, node := node, target := T
 
 SetRootActivity(
 	rootActivity := WorkflowSerialization.ReadActivity(
-		loader := workflowContext,
+		context := workflowContext,
 		node := reader.GetField(node := node, name := WorkflowSerialization.FIELD_ROOT)
 	)
 );]]></ST>
@@ -302,16 +302,16 @@ application-wide fatal allocation latch remains unchanged.
 *)
 METHOD FINAL DisposeDynamicChildren]]></Declaration>
       <Implementation>
-        <ST><![CDATA[disposeDynamicChildrenInternal();]]></ST>
+        <ST><![CDATA[releaseDynamicChildren();]]></ST>
       </Implementation>
     </Method>
-    <Method Name="disposeDynamicChildrenInternal" Id="{5f3f72e6-107b-4f62-a2a0-b68dc247b4ea}" FolderPath="Service methods\">
+    <Method Name="releaseDynamicChildren" Id="{5f3f72e6-107b-4f62-a2a0-b68dc247b4ea}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
 Detaches workflow state and releases registered dynamic nodes without throwing exceptions.
 
 Shared by DisposeDynamicChildren and FB_exit so destruction preserves its no-throw lifecycle contract.
 *)
-METHOD PRIVATE disposeDynamicChildrenInternal]]></Declaration>
+METHOD PRIVATE releaseDynamicChildren]]></Declaration>
       <Implementation>
         <ST><![CDATA[_RootActivity := 0;
 _VariablesInitialized := FALSE;
@@ -325,12 +325,11 @@ _DynamicChildren.Clear();]]></ST>
 <summary>Runs one cyclic execution step of the workflow and its root activity.</summary>
 <description>
 Invokes <c>OnBeforeRootActivityExecute</c>, advances the assigned root if present, and invokes
-<c>OnAfterRootActivityExecute</c>. Without a root, only the workflow hooks run. Non-terminal exceptions from
-the root or hooks update <c>FailError</c> and are logged via <c>LogManager</c>. The after-hook still runs
-after an ordinary exception in the preceding step. Completion of a root reset clears the previous workflow
-diagnostic and restores declarations in place. As the standalone task boundary, Execute checks the fatal
-allocation latch before running hooks or advancing the root and after each of those callbacks. A latched
-failure propagates before the next phase or reset completion, even after a nested <c>Try*</c> returns FALSE.
+<c>OnAfterRootActivityExecute</c>. Without a root, only the workflow hooks run. Exceptions from the root or
+hooks (including caught OOM) update <c>FailError</c> and are logged via <c>LogManager</c>. The after-hook still
+runs after an exception in the preceding step. Completion of a root reset clears the previous workflow
+diagnostic and restores declarations in place. Terminal allocation failure is enforced at the owning PLC task
+boundary rather than polled here.
 </description>
 *)
 METHOD FINAL Execute
@@ -339,17 +338,12 @@ VAR
 	exceptionCode : __SYSTEM.ExceptionCode;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
-
-__TRY
+        <ST><![CDATA[__TRY
 	OnBeforeRootActivityExecute();
-	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 
 	IF _RootActivity <> 0 THEN
 		wasResetting := _RootActivity.State = WORKFLOW_ELEMENT_STATE.ACTIVE_RESETTING;
-		TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 		_RootActivity.Execute();
-		TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 
 		IF wasResetting THEN
 			finishRootResetStep();
@@ -371,10 +365,7 @@ __CATCH(exceptionCode)
 		catchPointPOUName := __POUNAME(),
 		catchPointPosition := __POSITION()
 	);
-__ENDTRY
-
-// Enforce the task boundary even when nested Try* calls returned FALSE on terminal OOM without throwing.
-TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();]]></ST>
+__ENDTRY]]></ST>
       </Implementation>
     </Method>
     <Property Name="FailError" Id="{e7a8b006-53f5-4707-ae65-96e34a954950}">
@@ -398,7 +389,7 @@ END_IF]]></ST>
       <Declaration><![CDATA[(*!
 <summary>Detaches the workflow and disposes its registered dynamic children during non-relocating destruction.</summary>
 <description>
-Uses <c>disposeDynamicChildrenInternal</c> under the no-throw lifecycle contract when bInCopyCode is FALSE.
+Uses <c>releaseDynamicChildren</c> under the no-throw lifecycle contract when bInCopyCode is FALSE.
 During online-change copy exit (bInCopyCode = TRUE), preserves registered dynamic children, scopes and active
 workflow state for the copied instance; FB_reinit updates direct child workflow links and variable bindings
 after copy code completes. Old borrowed tree aliases must not be used after non-relocating destruction.
@@ -414,7 +405,7 @@ END_VAR]]></Declaration>
 	RETURN;
 END_IF
 
-disposeDynamicChildrenInternal();]]></ST>
+releaseDynamicChildren();]]></ST>
       </Implementation>
     </Method>
     <Method Name="FB_reinit" Id="{6519a534-2c2d-41c2-a8e2-c61bba953552}">
@@ -440,7 +431,7 @@ END_VAR]]></Declaration>
 selfWorkflow := THIS^;
 
 FOR i := 0 TO _DynamicChildren.Length - 1 DO
-	childEntry := _DynamicChildren.Get(index := i);
+	childEntry := _DynamicChildren.GetByIndex(index := i);
 
 	IF childEntry.TypeClass = TOF_Core.GENERIC_TYPE_CLASS.OBJECT AND_THEN childEntry.Address <> 0 THEN
 		childObjectPointer := childEntry.Address;
@@ -468,17 +459,15 @@ VAR
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[rootState := _RootActivity.State;
-TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 
 CASE rootState OF
 	WORKFLOW_ELEMENT_STATE.PASSIVE_READY:
 		_FailError.Clear();
-		_VariableStorage.Restore();
+		_VariableStorage.RestoreInitialValues();
 
 	WORKFLOW_ELEMENT_STATE.ACTIVE_FAILING,
 	WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED:
 		rootHasError := _RootActivity.FailError.HasError;
-		TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 
 		IF rootHasError THEN
 			_FailError.Clear();
@@ -507,13 +496,12 @@ END_IF]]></ST>
     </Property>
     <Method Name="handleWorkflowException" Id="{a21c7e4b-5d91-4f88-9b30-7c4e18f2b6a1}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
-Records and logs an uncaught non-terminal exception at the workflow boundary.
+Records and logs an uncaught exception at the workflow boundary.
 
-Propagates terminal allocation failures via RaiseIfAllocationFailed. Stabilizes native exceptions via Clone,
-logs through LogManager.TryLogException and writes the diagnostic to FailError.
-Ordinary failures from exception retrieval, cloning or conversion produce a fixed ERROR fallback.
+Stabilizes native exceptions via Clone, logs through LogManager.TryLogException and writes the diagnostic to
+FailError. Ordinary failures from exception retrieval, cloning or conversion produce a fixed ERROR fallback.
 The fallback has epoch timestamps and identifies this boundary; it does not claim to preserve unavailable payload.
-Terminal allocation failure always propagates before after-hooks or further normal execution.
+Terminal allocation failure is enforced at the owning PLC task boundary rather than polled here.
 
 exceptionCode — System exception code captured by __CATCH.
 catchPointPOUName — Name of the catching workflow method.
@@ -530,9 +518,7 @@ VAR
 	snapshotAvailable : BOOL;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
-
-// Diagnostic callbacks may fail; the workflow boundary must still complete.
+        <ST><![CDATA[// Diagnostic callbacks may fail; the workflow boundary must still complete.
 exception := CaptureExecutionException(
 	exceptionCode := exceptionCode,
 	catchPointPOUName := catchPointPOUName,
@@ -541,7 +527,6 @@ exception := CaptureExecutionException(
 	snapshotAvailable => snapshotAvailable
 );
 
-TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 
 IF snapshotAvailable THEN
 	TOF_Core.LogManager.TryLogException(
@@ -557,9 +542,7 @@ ELSE
 		topic1 := "Workflow",
 		topic2 := TO_WSTRING(catchPointPOUName)
 	);
-END_IF
-
-TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();]]></ST>
+END_IF]]></ST>
       </Implementation>
     </Method>
     <Method Name="logLifecycleRequest" Id="{d74babf7-1218-49e3-8800-0637124bc7ea}" FolderPath="Service methods\">
@@ -586,8 +569,7 @@ TOF_Core.LogManager.TryLogMessage(
 	topic1 := TO_WSTRING(ClassName),
 	topic2 := TO_WSTRING(requestPOUName),
 	topic3 := requestTopic
-);
-TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();]]></ST>
+);]]></ST>
       </Implementation>
     </Method>
     <Property Name="LogLifecycleRequestsAndTransitions" Id="{7e04d520-1b6f-4c49-8d58-0a43b61f9e75}">
@@ -770,7 +752,7 @@ __TRY
 __CATCH(exceptionCode)
 	TOF_Core.Memory.TryReleaseDynamicObject(instance := childObject);
 
-	TOF_Core.ExceptionManager.ReThrowLastException(
+	TOF_Core.ExceptionManager.RethrowLastException(
 		exceptionCode := exceptionCode,
 		catchPointNamespaceName := NamespaceName,
 		catchPointPOUName := __POUNAME(),
@@ -795,9 +777,7 @@ __TRY
 	);
 __CATCH
 	// Diagnostic failure does not undo the completed ownership transfer.
-__ENDTRY
-
-TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();]]></ST>
+__ENDTRY]]></ST>
       </Implementation>
     </Method>
     <Method Name="RequestCancel" Id="{e9e3f3d2-fd31-4599-91c9-ed64362dfc36}">
@@ -822,8 +802,7 @@ VAR
 	exceptionCode : __SYSTEM.ExceptionCode;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
-logLifecycleRequest(messagePrefix := "Cancel requested for workflow '", requestPOUName := __POUNAME());
+        <ST><![CDATA[logLifecycleRequest(messagePrefix := "Cancel requested for workflow '", requestPOUName := __POUNAME());
 
 IF _RootActivity = 0 THEN
 	TOF_Core.Exceptions.ThrowDataMemberNotSpecified(
@@ -836,7 +815,6 @@ IF _RootActivity = 0 THEN
 END_IF
 
 allowed := CancellingAllowed;
-TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 
 IF NOT allowed THEN
 	RETURN;
@@ -844,7 +822,6 @@ END_IF
 
 __TRY
 	OnRootActivityRequestCancel(abortRequest => abortRequest);
-	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 
 	IF abortRequest THEN
 		logLifecycleRequest(
@@ -857,7 +834,6 @@ __TRY
 	END_IF
 
 	RequestCancel := _RootActivity.RequestCancel(reason := reason);
-	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 __CATCH(exceptionCode)
 	handleWorkflowException(
 		exceptionCode := exceptionCode,
@@ -889,15 +865,13 @@ VAR
 	exceptionCode : __SYSTEM.ExceptionCode;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
-logLifecycleRequest(messagePrefix := "Reset requested for workflow '", requestPOUName := __POUNAME());
+        <ST><![CDATA[logLifecycleRequest(messagePrefix := "Reset requested for workflow '", requestPOUName := __POUNAME());
 
 IF _RootActivity = 0 THEN
 	RETURN;
 END_IF
 
 allowed := ResettingAllowed;
-TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 
 IF NOT allowed THEN
 	RETURN;
@@ -905,7 +879,6 @@ END_IF
 
 __TRY
 	OnRootActivityRequestReset(abortRequest => abortRequest);
-	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 
 	IF abortRequest THEN
 		logLifecycleRequest(
@@ -918,7 +891,6 @@ __TRY
 	END_IF
 
 	accepted := _RootActivity.RequestReset();
-	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 
 	IF accepted THEN
 		finishRootResetStep();
@@ -954,8 +926,7 @@ VAR
 	exceptionCode : __SYSTEM.ExceptionCode;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
-logLifecycleRequest(messagePrefix := "Start requested for workflow '", requestPOUName := __POUNAME());
+        <ST><![CDATA[logLifecycleRequest(messagePrefix := "Start requested for workflow '", requestPOUName := __POUNAME());
 
 IF _RootActivity = 0 THEN
 	TOF_Core.Exceptions.ThrowDataMemberNotSpecified(
@@ -968,7 +939,6 @@ IF _RootActivity = 0 THEN
 END_IF
 
 allowed := StartingAllowed;
-TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 
 IF NOT allowed THEN
 	RETURN;
@@ -976,7 +946,6 @@ END_IF
 
 __TRY
 	OnRootActivityRequestStart(abortRequest => abortRequest);
-	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 
 	IF abortRequest THEN
 		logLifecycleRequest(
@@ -992,7 +961,6 @@ __TRY
 	previousError.CopyFrom(source := _FailError);
 	_FailError.Clear();
 	RequestStart := _RootActivity.RequestStart();
-	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 
 	IF NOT RequestStart THEN
 		_FailError.CopyFrom(source := previousError);
@@ -1025,8 +993,7 @@ VAR
 	exceptionCode : __SYSTEM.ExceptionCode;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
-logLifecycleRequest(messagePrefix := "Request suspend for workflow '", requestPOUName := __POUNAME());
+        <ST><![CDATA[logLifecycleRequest(messagePrefix := "Request suspend for workflow '", requestPOUName := __POUNAME());
 
 IF _RootActivity = 0 THEN
 	TOF_Core.Exceptions.ThrowDataMemberNotSpecified(
@@ -1039,7 +1006,6 @@ IF _RootActivity = 0 THEN
 END_IF
 
 allowed := SuspendingAllowed;
-TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 
 IF NOT allowed THEN
 	RETURN;
@@ -1047,7 +1013,6 @@ END_IF
 
 __TRY
 	OnRootActivityRequestSuspend(abortRequest => abortRequest);
-	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 
 	IF abortRequest THEN
 		logLifecycleRequest(
@@ -1060,7 +1025,6 @@ __TRY
 	END_IF
 
 	RequestSuspend := _RootActivity.RequestSuspend();
-	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 __CATCH(exceptionCode)
 	handleWorkflowException(
 		exceptionCode := exceptionCode,
@@ -1221,7 +1185,7 @@ __TRY
 __CATCH(exceptionCode)
 	_VariableStorage.RollbackToLength(initialLength := initialVariableCount);
 
-	TOF_Core.ExceptionManager.ReThrowLastException(
+	TOF_Core.ExceptionManager.RethrowLastException(
 		exceptionCode := exceptionCode,
 		catchPointNamespaceName := NamespaceName,
 		catchPointPOUName := sourcePOUName,
@@ -1349,8 +1313,8 @@ SuspendingAllowed := Workflows.IsTransitionAllowed(
 <summary>Attempts to resolve a named variable from the workflow variable dictionary.</summary>
 <description>
 Returns FALSE when resolution fails or a nested call raises an exception. Use the output only when TRUE is
-returned. Does not propagate exceptions or clear terminal allocation state. A latched allocation failure returns FALSE
-without entering further lookup callbacks, including when a nested callback contained the allocation exception.
+returned. Does not propagate exceptions or clear terminal allocation state; the owning task boundary enforces
+terminal OOM.
 </description>
 <param name="name">Name of the variable to resolve.</param>
 <param name="variable">Resolved variable descriptor when TRUE is returned.</param>
@@ -1363,7 +1327,7 @@ VAR_OUTPUT
 	variable : TOF_Core.GENERIC_VALUE;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[TryGetVariable := _VariableStorage.TryGetLocalVariable(name := name, variable => variable);]]></ST>
+        <ST><![CDATA[TryGetVariable := _VariableStorage.TryGetVariable(name := name, variable => variable);]]></ST>
       </Implementation>
     </Method>
   </POU>

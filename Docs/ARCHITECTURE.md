@@ -1,13 +1,14 @@
 # Architecture map
 
-Updated **2026-12-07** (release `1.0.13.0`, TwinCAT 3.1 Build 4026). This is an overview map of the agreed
+Updated **2026-12-30** (release `1.0.13.0`, TwinCAT 3.1 Build 4026). This is an overview map of the agreed
 boundaries between subsystems; detailed contracts live beside the declarations in the code.
 
 - **Solution**: `Sources/TwinCAT.OpenFramework.sln`. ST is stored in XML/CDATA (UTF-8 with BOM and CRLF); existing
   object IDs and `[TwinCAT Open Framework ...]` placeholders in `.plcproj` are preserved.
 - **`Core` (`TOF_Core`)**: `Object`/`IObject` (`Equals`/`GetHashCode` by identity and address), `GENERIC_VALUE`
   (25 `GENERIC_TYPE_CLASS` categories, borrowing/cloning/adoption), `DynamicMemoryManager` (per-task registry,
-  terminal OOM latch + `HasAllocationFailed`), `ExceptionManager` (per-task payload), `TOF_Core.Exceptions`
+  centralized `EnsureAllocated`/`AllocateBytes`, terminal OOM latch + `HasAllocationFailed`/`RaiseIfAllocationFailed`),
+  `ExceptionManager` (per-task payload), `TOF_Core.Exceptions`
   (zero-allocation facade), `ERROR` and `ERROR_MESSAGE` (`WSTRING(Parameters.ERROR_MESSAGE_WIDE_CHAR_SIZE)` = 500),
   `System` (per-task readiness/time/cycle count), `LogManager` (task-local
   `CurrentTaskLogger`/`ExecuteCurrentTaskLogger` with per-task re-entry protection),
@@ -24,16 +25,18 @@ boundaries between subsystems; detailed contracts live beside the declarations i
     `TrimmedOrdinal`, `TrimmedAsciiCaseInsensitive`) that each implement both `IComparer` and `IEqualityComparer`
     for lengths beyond 255 characters. `GENERIC_VALUE.CompareTo` implements NaN-first ordering, exact mixed
     integer/real comparison and full string comparison.
-  - `Collections` (`List`, `ByteList`, `Dictionary`, `UniqueDataSet`, `Queue`, `Stack`) use `no_assign` (bitwise copy
-    forbidden), a hash backend in `Dictionary`/`UniqueDataSet`, `HasAllocationFailed` checks in Try methods, an
-    optional default `CompareTo` in `List.Sort`, and `IEnumerable.CreateEnumerator` cursors with explicit release.
+  - `Collections` (`List`, `ByteList`, `Dictionary`, `UniqueSet`, `Queue`, `Stack`) use `no_assign` (bitwise copy
+    forbidden), a hash backend in `Dictionary`/`UniqueSet`, `AllocateBytes`/`EnsureAllocated` for dynamic storage
+    and enumerators, an optional default `CompareTo` in `List.Sort`, and `IEnumerable.CreateEnumerator` cursors with
+    explicit release.
 - **`Automation` (`TOF_Automation`)**: `MAIN → AutomationRunner → AutomationController<N> / CompositeAutomationComponent<N> / LeafAutomationComponent`.
   - `AutomationRunner` (`IAutomationRunner` extending `TOF_Core.IExecutable` and `TOF_Core.IErrorProvider`) takes the
     root array in `FB_init`, has `WAITING_FOR_SYSTEM_DATA`, `INITIALIZING`, `RUNNING`, and `INVALID` states, runs
-    without nesting in one task, and on every `Execute()` services `System.Execute()`,
-    `LogManager.ExecuteCurrentTaskLogger()`, `DynamicMemoryManager.RaiseIfAllocationFailed()`, and task cleanup.
-    Non-OOM root failures and uncaught non-OOM cycle/cleanup exceptions are contained by transitioning permanently
-    to `INVALID` and recording a `CRITICAL` snapshot in `Error`; only terminal OOM escapes `Execute()`.
+    without nesting in one task, and on every `Execute()` enforces `DynamicMemoryManager.RaiseIfAllocationFailed()` at
+    entry and as the final action after `System.Execute()`, `LogManager.ExecuteCurrentTaskLogger()`, root traversal,
+    diagnostics, and task cleanup. Non-OOM root failures and uncaught non-OOM cycle/cleanup exceptions are contained by
+    transitioning permanently to `INVALID` and recording a `CRITICAL` snapshot in `Error`; only terminal OOM escapes
+    `Execute()` at the task boundary.
   - The fixed tree is validated before initialization hooks (mandatory constructor-bound `Parent`, non-zero and
     unique `Children` slots).
   - Controller cycle-service hooks (`OnCycleStart` / `OnCycleEnd` for `IAutomationControllerPlugin` /
@@ -50,7 +53,8 @@ boundaries between subsystems; detailed contracts live beside the declarations i
     Each implemented `IResetInterlock` can deny the reset before hooks. Reset rechecks after hooks and as
     needed after examining child Reset results. It clears `Error` only on success. A denial preserves
     `OperationalStateReason` and records the reason in `ResetBlockReason` without creating a `CRITICAL`
-    error. Guard exceptions are logged at `ERROR` and fail closed. Terminal OOM propagates.
+    error. Guard exceptions (including OOM) are caught, logged at `ERROR`, and fail closed before hooks while
+    preserving `OperationalStateReason` and the previous `Error`; fatal OOM still exits at the outer task boundary.
     `Reset` and `OnRecover` do not consult `ExceptionHandlingPolicy` for
     their own hooks — their failure always records a `CRITICAL` error and moves/keeps the component in `STOPPED`.
     For child errors in `Branch.Reset`/`doWork`, `IChildCriticalErrorHandlingPolicy` applies

@@ -31,7 +31,7 @@ With these blocks, you still have to allocate and manage the underlying byte buf
 
 ## 5. What `TwinCAT_OpenFramework_Collections` Provides
 
-The framework provides `ByteList`, `List`, `Dictionary`, `UniqueDataSet`, `Queue`, and `Stack`.
+The framework provides `ByteList`, `List`, `Dictionary`, `UniqueSet`, `Queue`, and `Stack`.
 
 Except for `ByteList`, all of them can hold any PLC data type through `GENERIC_VALUE`. 
 
@@ -72,17 +72,17 @@ A key-value collection where both key and value are `GENERIC_VALUE`.
 Keys are unique.  
 Supports: assign, clear, remove, search by key, get value or index by key, get by index.
 
-### 8.4. UniqueDataSet
+### 8.4. UniqueSet
 A collection of unique `GENERIC_VALUE` items.  
 Supports: assign, clear, remove, search, get by index.
 
 ### 8.5. Queue
 A FIFO (first-in, first-out) collection of `GENERIC_VALUE`.  
-Supports standard queue operations such as enqueue, peek, remove first and clear.
+Supports standard queue operations such as enqueue, peek, dequeue and clear.
 
 ### 8.6. Stack
 A LIFO (last-in, first-out) collection of `GENERIC_VALUE`.
-Index `0` (and iteration) starts at the top of the stack. `Push` adds an item on top, `Peek` lets you read the top item without removing it, and `RemoveLast` removes and cleans up the top item directly instead of handing ownership back to you.
+Index `0` (and iteration) starts at the top of the stack. `Push` adds an item on top, `Peek` lets you read the top item without removing it, and `Pop` removes and cleans up the top item directly instead of handing ownership back to you.
 
 ## 9. Ownership and reading items safely
 
@@ -92,8 +92,8 @@ When a collection stores a `GENERIC_VALUE` with `IsMemoryOwner = TRUE`, the coll
 * **Giving ownership on insert:** Passing an owning `GENERIC_VALUE` (`IsMemoryOwner = TRUE`) to a generic insert/add method transfers ownership to the collection when adding succeeds. Call `Reset()` on your local wrapper afterward so you do not free the same memory twice. If inserting fails before the item is added, you still own that memory.
 * **Reading (`Get`, `Peek`, `FindSingle`, `TryGet`, `Current`):** These return a direct reference to the item still inside the collection — do **not** call `Release()` on it even if `IsMemoryOwner` says `TRUE`. Keep the collection (and any external caller variables referenced inside it) alive while reading, because modifying or clearing the collection can make that reference invalid.
 * **No direct variable copying (`colA := colB`):** All six collection function blocks prevent direct assignment between variables (`no_assign`), because copying raw bytes would share internal pointers without cloning the elements. Assigning a collection to an interface variable still points to that same collection.
-* **`Dictionary` & `UniqueDataSet` keys:** `Dictionary` keeps the existing key and replaces only its value; `UniqueDataSet` replaces the matching item. Neither keeps items in sorted order. Do not edit fields of a key or set item that change its equality or hash code while it is inside the collection — remove it first, change it, then add it back. If you pass a custom comparer, keep it alive for the collection's lifetime and make sure equal items return the same hash code.
-* **Search arguments:** In `Dictionary`, `UniqueDataSet`, `List`, `Queue`, and `Stack`, generic lookup and removal methods borrow search arguments by default (`releaseValue := FALSE` / `releaseKey := FALSE`). Pass `TRUE` explicitly only when you hold disposal rights for the query wrapper and want it freed after the lookup completes. Never pass `TRUE` for a search wrapper that points to memory retained inside the collection (for example, a descriptor borrowed from `Get`, `Peek`, or `TryGet*`), and note that releasing inside the call does not clear other local variables holding that same pointer.
+* **`Dictionary` & `UniqueSet` keys:** `Dictionary` keeps the existing key and replaces only its value; `UniqueSet` replaces the matching item. Neither keeps items in sorted order. Do not edit fields of a key or set item that change its equality or hash code while it is inside the collection — remove it first, change it, then add it back. If you pass a custom comparer, keep it alive for the collection's lifetime and make sure equal items return the same hash code.
+* **Search arguments:** In `Dictionary`, `UniqueSet`, `List`, `Queue`, and `Stack`, generic lookup and removal methods borrow search arguments by default (`releaseValue := FALSE` / `releaseKey := FALSE`). Pass `TRUE` explicitly only when you hold disposal rights for the query wrapper and want it freed after the lookup completes. Never pass `TRUE` for a search wrapper that points to memory retained inside the collection (for example, a descriptor borrowed from `GetByIndex`, `Peek`, or `TryGet*`), and note that releasing inside the call does not clear other local variables holding that same pointer.
 
 ## 10. Sorting
 
@@ -105,8 +105,8 @@ Empty and 1-item lists return right away without comparing anything. If comparin
 
 * **Creating and freeing an iterator:** `CreateEnumerator()` allocates a cursor object in dynamic memory. When you finish iterating, convert its interface to `IObject` and free it with `TOF_Core.Memory.TryReleaseDynamicObject`. Keep the collection alive and do not add or remove items while looping through it. `Current` is empty before the first successful `MoveNext`, after `Reset`, and after reaching the end (further `MoveNext` calls keep returning `FALSE` until `Reset`). If an iterator was created with a null collection, `FB_init` succeeds without throwing, and calling `MoveNext` or reading `Current` throws `DataMemberNotSpecifiedException`.
 * **One PLC task per collection:** Collections have no built-in locks, so use each instance from one PLC task only. Do not modify a collection from inside a user callback while an operation on that same collection is running.
-* **`Try` methods and running out of memory:** `Try` methods catch errors and return `FALSE`. If dynamic memory runs out (`__NEW` fails), `DynamicMemoryManager` sets a global out-of-memory flag; `Try` methods keep that flag set and return `FALSE`. Every PLC task must call `TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed()` at the end of each cycle outside recovery blocks so the program stops safely instead of running in a broken state (`AutomationRunner` does this automatically).
-* **Static vs. dynamic memory & online change:** Using static size (`N > 0`) avoids heap allocations when adding items, though `Copy`, `CreateEnumerator`, and error messages can still allocate memory; dynamic growth fails with an out-of-memory error when memory is full. `FB_init` never throws or calls validators or comparers. If live `Dictionary` or `UniqueDataSet` instances survive an online change where variable addresses move, rebuild hash indices that depend on object addresses.
+* **`Try` methods and running out of memory:** `Try` methods catch errors and return `FALSE`. If dynamic memory runs out (`__NEW` fails), `DynamicMemoryManager` sets a global out-of-memory flag; `Try` methods contain directly caught OOM without clearing that flag and otherwise rely on nested operation results. Every PLC task must call `TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed()` outside recovery blocks at task entry and as the final action after cleanup so the program stops safely instead of running subsequent cycles in a broken state (`AutomationRunner` does this automatically).
+* **Static vs. dynamic memory & online change:** Using static size (`N > 0`) avoids heap allocations when adding items, though `Copy`, `CreateEnumerator`, and error messages can still allocate memory; dynamic growth fails with an out-of-memory error when memory is full. `FB_init` never throws or calls validators or comparers. If live `Dictionary` or `UniqueSet` instances survive an online change where variable addresses move, rebuild hash indices that depend on object addresses.
 
 ## 12. Usage
 

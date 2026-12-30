@@ -1,5 +1,27 @@
 # Workflow: current status and implementation contracts
 
+<a id="workflow-naming-alignment-2026-12-30"></a>
+
+## 2026-12-30. Naming contract alignment (`TOF_Workflow`)
+
+With owner approval (2026-12-30), breaking API and internal naming alignments were applied across `TOF_Workflow`
+(preserving existing object and member GUIDs and runtime behavior):
+
+- `Configuration\IWorkflowObjectFactory.TcIO` (`IWorkflowObjectFactory`) -> `IWorkflowDependencyFactory.TcIO`
+  (`IWorkflowDependencyFactory`).
+- `WorkflowLoader.Load(root, factory, resolver, binder)` ->
+  `LoadWorkflow(rootNode, elementFactory, dependencyResolver, variableBinder)` (with `dependencyFactory : IWorkflowDependencyFactory`).
+- `IVariableScope.GetOwnedVariableValue(variableName, initial)` -> `(name, returnInitialValue)`.
+- `IWorkflow.AttachEmbeddedDependency(node)` -> `(element)`.
+- `ICompareVariableCondition.Operator` -> `ComparisonOperator`.
+- `WorkflowSerialization` `ReadActivity`/`ReadCatchActivity`/`ReadCondition` parameter `loader` -> `context`.
+- Internal `VariableStorage.TryGetLocalVariable` -> `TryGetVariable` and `Restore` -> `RestoreInitialValues`.
+- DocGen terminology aligned from `operand` to `workflow variable` in `VARIABLE_REQUIREMENT`,
+  `IWorkflowDeserializationContext`, `IWorkflowLoadVariableBinder`, `ICondition`, and `Condition`.
+
+Compatibility (breaking change): external callers, custom `IVariableScope`/`IWorkflow`/`ICompareVariableCondition`
+implementations, and `IWorkflowObjectFactory` consumers must update references and rebuild.
+
 <a id="workflow-ltime-migration-2026-12-27"></a>
 
 ## 2026-12-27. Migrating `ExecutionTimeout` and `DelayActivity.Interval` to `LTIME`
@@ -1102,3 +1124,26 @@ required an explicit shared non-zero workflow on both parent and child:
 - **Compatibility**: breaking for callers that passed `workflow := 0` to child activities or conditions attached to
   a workflow graph; pass the owning `workflow` explicitly. `Guides/WorkflowConstruction.md` and the `IWorkflowElement`,
   `IActivity` and `ICondition` DocGen contracts are updated.
+
+<a id="workflow-oom-task-boundary-2026-12-30"></a>
+
+## 2026-12-30. Workflow OOM checks moved to task boundaries and centralized allocation
+
+With owner approval, `TOF_Workflow` adopted the repository-wide allocation and task-boundary OOM model:
+
+- **Centralized allocation**: `WorkflowSerialization` and `VariableStorage` byte allocations use
+  `TOF_Core.DynamicMemoryManager.AllocateBytes`; `WorkflowElementFactory` (all 22 built-in types),
+  `WorkflowLoader`, and all Workflow exception `Clone()` methods use `EnsureAllocated`. `WorkflowElementFactory`
+  assigns the interface unconditionally in each branch after `EnsureAllocated` and drops the trailing null check
+  (unknown type names still return `0`).
+- **Replaced prior guarantees**:
+  - Replaces `#2026-12-05` internal `RaiseIfAllocationFailed()` polling in `Workflow`, `Activity`,
+    `ExclusiveCompositeActivity`, `TryCatchActivity`, `ParallelActivity`, `AdsVariableActivity`,
+    `AssignVariableActivity`, `InvokeTaskActivity`, `CompareVariableCondition`, `VariableEqualsValueCondition`,
+    `WorkflowElementFactory`, `WorkflowLoader`, and `VariableStorage`.
+  - `Activity.TryGetVariable`, `Condition.TryGetVariable`, `VariableStorage.TryGetLocalVariable`, and
+    `VariableStorage.TryRebindPlcVariable` no longer poll `HasAllocationFailed`; they contain directly caught OOM
+    and otherwise follow nested operation results.
+  - When OOM is caught inside a workflow or activity boundary, remaining workflow actions or cleanup may run in the
+    current cycle before the owning PLC task boundary (`AutomationRunner.Execute` or standalone task epilogue)
+    raises `RTSEXCPT_OUT_OF_MEMORY`.

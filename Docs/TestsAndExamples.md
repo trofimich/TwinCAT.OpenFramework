@@ -27,7 +27,7 @@ Updated **2026-11-19** (agreed project layout of the solution).
 2. **`TwinCAT_OpenFramework_Samples`** — complete application demonstrations:
    - `Intersection/` (`IntersectionController`, `TrafficLight`, `TerminalModels`, `HmiIntersectionController`) — a
      controlled intersection with HMI and policies.
-   - `Workflow/` (`DemoWorkflowController`, `DemoWorkflow`, `MoveFromToActivity`) — building and executing a dynamic
+   - `Workflow/` (`DemoWorkflowController`, `DemoWorkflow`, `MoveToPositionActivity`) — building and executing a dynamic
      scenario.
    - `StaticWorkflow/` (`PackagingStation`, `WeighBoxActivity`) — a static Workflow of a packaging station with
      visualization.
@@ -181,7 +181,7 @@ A manual check after these changes should confirm the same results of the three 
 SingleCycleTestExample, MultiCycleTestExample, GroupedTestExample — 1, 1 and 2 passed tests.
 
 The inherited remarks concern the Testing library. TestRunner.CHILD_COUNT, TestCase._Assert, _Outcome,
-_FailureMessage, _Elapsed, _CycleCount and MultiCycleTest._Timeout duplicate the corresponding monitoring
+_FailureMessage, _ElapsedDuration, _CycleCount and MultiCycleTest._Timeout duplicate the corresponding monitoring
 properties in Watch. At the time of the review, the first read of `TestGroup.TotalTestCount` could bypass nested
 groups and write the cache.
 

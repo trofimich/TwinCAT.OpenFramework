@@ -1,5 +1,38 @@
 # Automation, HMI and Devices.IO
 
+## 2026-12-30. Reset interlock exception and terminal OOM clarification
+
+**Status.** The owner approved this clarification in chat (2026-12-30), aligning Reset interlocks with the
+[task-boundary OOM decision](Exceptions.md#oom-task-boundary-checks-2026-12-30) while preserving the
+2026-12-22 history below.
+
+- When `IResetInterlock.CheckResetPermission` raises any exception — including terminal OOM —
+  `AutomationComponent.CheckResetInterlocks` catches it, attempts to log it at `ERROR` via
+  `LogManager.TryLogException`, and fails closed before any reset hooks run: the component stays `STOPPED`,
+  preserves `OperationalStateReason` and its previous `Error`, and records `"Reset interlock evaluation failed"`
+  (with optional descendant path suffix on branches) in `ResetBlockReason`.
+- The fatal allocation latch remains set and exits at the outer task boundary (`AutomationRunner.Execute` or
+  standalone `DynamicMemoryManager.RaiseIfAllocationFailed`).
+
+## 2026-12-30. Naming contract alignment (`Automation`, `Devices.IO`, `Samples`)
+
+With owner approval (2026-12-30), breaking API and parameter renames were applied across `TOF_Automation` and
+`TOF_Devices_IO` (preserving existing GUIDs and runtime behavior):
+
+- **`Automation` (`TOF_Automation`)**: `AutomationComponent.OnHandleException` -> `HandleException`;
+  `BranchAutomationComponent.Validate` (and overrides) -> `ValidateConfiguration`;
+  `ISimulatable.SimulationMode` -> `SimulationEnabled`; `IConfigurableSimulatable.SetSimulationMode(value)` -> `(enabled)`;
+  `IChildConfigurableSimulatable.SetSimulationModeOverride(value)` -> `(overrideMode)`;
+  `HmiAutomationComponentElement.AckId` -> `AcknowledgedRequestId`.
+- **`Devices.IO` (`TOF_Devices_IO`)**: `IAnalogOutput.BindTo*IO(rawVariable)` -> `(rawValue)`;
+  `IAnalogInput.BindTo*IO(rawValues)` -> `(rawChannel)`; `ANALOG_INPUT_STATUS` `Error` -> `HasError`,
+  `ValueBiggerOrEqualLimit1/2` -> `ValueGreaterOrEqualLimit1/2`, and
+  `ValueSmallerOrEqualLimit1/2` -> `ValueLessOrEqualLimit1/2`.
+- **`Samples` I/O bindings retained**: `TerminalModels.DI_1`, `DO_2`, and `AI_3` are intentionally retained without
+  renaming because 44 XAE links in `TwinCAT.OpenFramework.tsproj` bind directly to those symbol names.
+
+Compatibility (breaking change): external callers and subclasses must update references and rebuild.
+
 ## 2026-11-29. State reason, HMI commands and input validity
 
 **Status.** The owner approved the behavior in chat; implemented in source code.

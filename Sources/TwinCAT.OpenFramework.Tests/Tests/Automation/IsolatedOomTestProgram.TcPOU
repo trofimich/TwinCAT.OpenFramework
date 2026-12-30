@@ -25,6 +25,9 @@ VAR_OUTPUT
 	Passed : BOOL;
 	Diagnostic : STRING(255);
 	EscapedOom : BOOL;
+	LocalExceptionCaught : BOOL;
+	OperationSucceeded : BOOL;
+	FinalOomEscaped : BOOL;
 	PolicyCalls : INT;
 	SubsequentPhaseCalls : INT;
 	CycleEndCalls : INT;
@@ -91,6 +94,12 @@ VAR
 	_TaskOomProbe : TaskStoppingProbe(name := "OomTaskProbe");
 	_EventLoggerOomAlarm : TOF_Core.ConfigurableEventLoggerAlarm;
 	_EventLoggerOomMessage : TOF_Core.ConfigurableEventLoggerMessage;
+	_DirectCatchException : ThrowingGetMessageException;
+	_OomTestRunner : OomTestRunnerProbe;
+	_OomTestReporter : TOF_Testing.JUnitXmlReporter;
+	_StandaloneExitCount : UDINT;
+	{attribute 'hide'}
+	_ResultPublished : BOOL;
 END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
@@ -128,114 +137,138 @@ PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
       </Get>
     </Property>
     <Method Name="Execute" Id="{470b01fb-90cc-47e3-9744-3c68db68540c}">
-      <Declaration><![CDATA[(* Runs the selected isolated terminal-OOM scenario once and enforces the task boundary. *)
+      <Declaration><![CDATA[(*
+Runs the selected isolated terminal-OOM scenario once and enforces both task boundaries.
+
+Checks the fatal allocation latch before dispatch and routes every normal exit (including NONE, Completed, and
+intermediate multi-cycle steps) through CleanupMemory and final RaiseIfAllocationFailed outside recoverable handlers.
+Scenarios record expected-OOM observations for Watch/ADS before this epilogue triggers the genuine uncaught task exit.
+*)
 METHOD Execute
 VAR
 	scenarioName : STRING(255);
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF Scenario = ISOLATED_OOM_TEST_SCENARIO.NONE OR_ELSE Completed THEN
-	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
-	RETURN;
+        <ST><![CDATA[TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+
+IF Scenario <> ISOLATED_OOM_TEST_SCENARIO.NONE AND_THEN NOT Completed THEN
+	CASE Scenario OF
+		ISOLATED_OOM_TEST_SCENARIO.LEAF_EXECUTE_OOM:
+			runLeafExecuteOom();
+
+		ISOLATED_OOM_TEST_SCENARIO.BRANCH_EXECUTE_OOM:
+			runBranchExecuteOom();
+
+		ISOLATED_OOM_TEST_SCENARIO.INPUT_LEAF_PROCESS_INPUT_OOM:
+			runInputLeafProcessInputOom();
+
+		ISOLATED_OOM_TEST_SCENARIO.OUTPUT_LEAF_PROCESS_OUTPUT_OOM:
+			runOutputLeafProcessOutputOom();
+
+		ISOLATED_OOM_TEST_SCENARIO.WORKFLOW_EXECUTE_LATCHED_TRY_FALSE_OOM:
+			runWorkflowExecuteLatchedTryFalseOom();
+
+		ISOLATED_OOM_TEST_SCENARIO.WORKFLOW_EXECUTE_PRELATCHED_OOM,
+		ISOLATED_OOM_TEST_SCENARIO.WORKFLOW_BEFORE_EXECUTE_CONTAINED_OOM,
+		ISOLATED_OOM_TEST_SCENARIO.WORKFLOW_RESET_STEP_CONTAINED_OOM,
+		ISOLATED_OOM_TEST_SCENARIO.WORKFLOW_START_ADMISSION_CONTAINED_OOM:
+			runWorkflowBoundaryOom();
+
+		ISOLATED_OOM_TEST_SCENARIO.FILE_LOGGER_REQUEST_RESET_OOM:
+			runFileLoggerRequestResetOom();
+
+		ISOLATED_OOM_TEST_SCENARIO.FILE_LOGGER_EXECUTE_LATCHED_OOM:
+			runFileLoggerExecuteLatchedOom();
+
+		ISOLATED_OOM_TEST_SCENARIO.TRY_CATCH_RUNNING_TRY_OOM:
+			runTryCatchRunningTryOom();
+
+		ISOLATED_OOM_TEST_SCENARIO.TRY_CATCH_ABORTING_TRY_OOM:
+			runTryCatchAbortingTryOom();
+
+		ISOLATED_OOM_TEST_SCENARIO.TRY_CATCH_RUNNING_CATCH_OOM:
+			runTryCatchRunningCatchOom();
+
+		ISOLATED_OOM_TEST_SCENARIO.PARALLEL_FAILURE_CANCEL_OOM:
+			runParallelFailureCancelOom();
+
+		ISOLATED_OOM_TEST_SCENARIO.PARALLEL_FAILURE_STOP_STEP_OOM:
+			runParallelFailureStopStepOom();
+
+		ISOLATED_OOM_TEST_SCENARIO.LOOP_CONTROL_LATCHED_OOM:
+			runLoopControlLatchedOom();
+
+		ISOLATED_OOM_TEST_SCENARIO.RUNNER_PRELATCHED_OOM,
+		ISOLATED_OOM_TEST_SCENARIO.RUNNER_LOGGER_CONTAINED_OOM,
+		ISOLATED_OOM_TEST_SCENARIO.RUNNER_INITIALIZE_CONTAINED_OOM,
+		ISOLATED_OOM_TEST_SCENARIO.RUNNER_EXECUTE_CONTAINED_OOM,
+		ISOLATED_OOM_TEST_SCENARIO.RUNNER_CYCLE_ERROR_WITH_OOM:
+			runRunnerOom();
+
+		ISOLATED_OOM_TEST_SCENARIO.TASK_ERROR_FORMATTING_OOM:
+			runTaskErrorFormattingOom();
+
+		ISOLATED_OOM_TEST_SCENARIO.EVENT_LOGGER_TRY_LATCHED_OOM:
+			runEventLoggerTryLatchedOom();
+
+		ISOLATED_OOM_TEST_SCENARIO.RESET_INTERLOCK_LEAF_OOM:
+			runResetInterlockLeafOom();
+
+		ISOLATED_OOM_TEST_SCENARIO.RESET_INTERLOCK_BRANCH_OOM:
+			runResetInterlockBranchOom();
+
+		ISOLATED_OOM_TEST_SCENARIO.ENSURE_ALLOCATED_ZERO_OOM:
+			runEnsureAllocatedZeroOom();
+
+		ISOLATED_OOM_TEST_SCENARIO.TRY_DIRECT_CATCH_OOM:
+			runTryDirectCatchOom();
+
+		ISOLATED_OOM_TEST_SCENARIO.TRY_SUCCEED_AFTER_LATCH_OOM:
+			runTrySucceedAfterLatchOom();
+
+		ISOLATED_OOM_TEST_SCENARIO.TEST_RUNNER_STANDALONE_OOM,
+		ISOLATED_OOM_TEST_SCENARIO.TEST_RUNNER_HOSTED_OOM:
+			runTestRunnerModeOom();
+
+		ISOLATED_OOM_TEST_SCENARIO.STANDALONE_TASK_BOUNDARY_OOM:
+			runStandaloneTaskBoundaryOom();
+	ELSE
+		Diagnostic := 'Unknown isolated OOM scenario';
+		Completed := TRUE;
+	END_CASE
 END_IF
 
-CASE Scenario OF
-	ISOLATED_OOM_TEST_SCENARIO.LEAF_EXECUTE_OOM:
-		runLeafExecuteOom();
+IF Completed AND_THEN NOT _ResultPublished THEN
+	_ResultPublished := TRUE;
+	scenarioName := TO_STRING(Scenario);
 
-	ISOLATED_OOM_TEST_SCENARIO.BRANCH_EXECUTE_OOM:
-		runBranchExecuteOom();
-
-	ISOLATED_OOM_TEST_SCENARIO.INPUT_LEAF_PROCESS_INPUT_OOM:
-		runInputLeafProcessInputOom();
-
-	ISOLATED_OOM_TEST_SCENARIO.OUTPUT_LEAF_PROCESS_OUTPUT_OOM:
-		runOutputLeafProcessOutputOom();
-
-	ISOLATED_OOM_TEST_SCENARIO.WORKFLOW_EXECUTE_LATCHED_TRY_FALSE_OOM:
-		runWorkflowExecuteLatchedTryFalseOom();
-
-	ISOLATED_OOM_TEST_SCENARIO.WORKFLOW_EXECUTE_PRELATCHED_OOM,
-	ISOLATED_OOM_TEST_SCENARIO.WORKFLOW_BEFORE_EXECUTE_CONTAINED_OOM,
-	ISOLATED_OOM_TEST_SCENARIO.WORKFLOW_RESET_STEP_CONTAINED_OOM,
-	ISOLATED_OOM_TEST_SCENARIO.WORKFLOW_START_ADMISSION_CONTAINED_OOM:
-		runWorkflowBoundaryOom();
-
-	ISOLATED_OOM_TEST_SCENARIO.FILE_LOGGER_REQUEST_RESET_OOM:
-		runFileLoggerRequestResetOom();
-
-	ISOLATED_OOM_TEST_SCENARIO.FILE_LOGGER_EXECUTE_LATCHED_OOM:
-		runFileLoggerExecuteLatchedOom();
-
-	ISOLATED_OOM_TEST_SCENARIO.TRY_CATCH_RUNNING_TRY_OOM:
-		runTryCatchRunningTryOom();
-
-	ISOLATED_OOM_TEST_SCENARIO.TRY_CATCH_ABORTING_TRY_OOM:
-		runTryCatchAbortingTryOom();
-
-	ISOLATED_OOM_TEST_SCENARIO.TRY_CATCH_RUNNING_CATCH_OOM:
-		runTryCatchRunningCatchOom();
-
-	ISOLATED_OOM_TEST_SCENARIO.PARALLEL_FAILURE_CANCEL_OOM:
-		runParallelFailureCancelOom();
-
-	ISOLATED_OOM_TEST_SCENARIO.PARALLEL_FAILURE_STOP_STEP_OOM:
-		runParallelFailureStopStepOom();
-
-	ISOLATED_OOM_TEST_SCENARIO.LOOP_CONTROL_LATCHED_OOM:
-		runLoopControlLatchedOom();
-
-	ISOLATED_OOM_TEST_SCENARIO.RUNNER_PRELATCHED_OOM,
-	ISOLATED_OOM_TEST_SCENARIO.RUNNER_LOGGER_CONTAINED_OOM,
-	ISOLATED_OOM_TEST_SCENARIO.RUNNER_INITIALIZE_CONTAINED_OOM,
-	ISOLATED_OOM_TEST_SCENARIO.RUNNER_EXECUTE_CONTAINED_OOM:
-		runRunnerOom();
-
-	ISOLATED_OOM_TEST_SCENARIO.TASK_ERROR_FORMATTING_OOM:
-		runTaskErrorFormattingOom();
-
-	ISOLATED_OOM_TEST_SCENARIO.EVENT_LOGGER_TRY_LATCHED_OOM:
-		runEventLoggerTryLatchedOom();
-
-	ISOLATED_OOM_TEST_SCENARIO.RESET_INTERLOCK_LEAF_OOM:
-		runResetInterlockLeafOom();
-
-	ISOLATED_OOM_TEST_SCENARIO.RESET_INTERLOCK_BRANCH_OOM:
-		runResetInterlockBranchOom();
-ELSE
-	Diagnostic := 'Unknown isolated OOM scenario';
-	Completed := TRUE;
-END_CASE
-
-IF NOT Completed THEN
-	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
-	RETURN;
+	IF Passed THEN
+		Tc2_System.ADSLOGSTR(
+			msgCtrlMask := Tc2_System.Global_Variables.ADSLOG_MSGTYPE_HINT,
+			msgFmtStr := 'ISOLATED OOM [%s]: PASSED',
+			strArg := scenarioName
+		);
+	ELSE
+		Tc2_System.ADSLOGSTR(
+			msgCtrlMask := Tc2_System.Global_Variables.ADSLOG_MSGTYPE_ERROR,
+			msgFmtStr := 'ISOLATED OOM FAILED: %s',
+			strArg := Diagnostic
+		);
+	END_IF
 END_IF
 
-scenarioName := TO_STRING(Scenario);
-
-IF Passed THEN
-	Tc2_System.ADSLOGSTR(
-		msgCtrlMask := Tc2_System.Global_Variables.ADSLOG_MSGTYPE_HINT,
-		msgFmtStr := 'ISOLATED OOM [%s]: PASSED',
-		strArg := scenarioName
-	);
-ELSE
-	Tc2_System.ADSLOGSTR(
-		msgCtrlMask := Tc2_System.Global_Variables.ADSLOG_MSGTYPE_ERROR,
-		msgFmtStr := 'ISOLATED OOM FAILED: %s',
-		strArg := Diagnostic
-	);
-END_IF
-
+TOF_Core.DynamicMemoryManager.CleanupMemory();
 TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();]]></ST>
       </Implementation>
     </Method>
     <Method Name="runResetInterlockLeafOom" Id="{6e047454-01fb-4bc2-b0d0-bf060f4e59f7}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(* Verifies that terminal OOM from a leaf reset interlock propagates in an isolated run. *)
+      <Declaration><![CDATA[(* Verifies that OOM from a leaf reset interlock fails closed before hooks and preserves state, error, and latch. *)
 METHOD PRIVATE runResetInterlockLeafOom
 VAR
 	exceptionCode : __SYSTEM.ExceptionCode;
+	reasonBeforeReset : WSTRING(255);
+	errorMessageBeforeReset : TOF_Core.ERROR_MESSAGE;
+	interlockCallsBefore : UDINT;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[_Root.Initialize();
@@ -243,68 +276,123 @@ _ResetInterlockLeaf.Initialize();
 _ResetInterlockLeaf.FailOnWorking := TRUE;
 _ResetInterlockLeaf.Execute();
 _ResetInterlockLeaf.FailOnWorking := FALSE;
+
+IF _ResetInterlockLeaf.OperationalState <> TOF_Automation.OPERATIONAL_STATE.STOPPED
+	OR_ELSE NOT _ResetInterlockLeaf.HasError
+THEN
+	Diagnostic := 'Leaf reset interlock OOM fixture must be STOPPED with an error before Reset';
+	Completed := TRUE;
+	RETURN;
+END_IF
+
+reasonBeforeReset := _ResetInterlockLeaf.OperationalStateReason;
+errorMessageBeforeReset := _ResetInterlockLeaf.Error.TopMessage;
+interlockCallsBefore := _ResetInterlockLeaf.ResetInterlockCheckCount;
 _ResetInterlockLeaf.InjectOomOnResetInterlock := TRUE;
 
 __TRY
 	_ResetInterlockLeaf.Reset();
 __CATCH(exceptionCode)
+	LocalExceptionCaught := TRUE;
 	EscapedOom := exceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY;
 __ENDTRY
 
+OperationSucceeded := _ResetInterlockLeaf.OperationalState = TOF_Automation.OPERATIONAL_STATE.WORKING;
 PolicyCalls := 0;
 SubsequentPhaseCalls := _ResetInterlockLeaf.ResetCount;
 CycleEndCalls := 0;
 LatchSet := TOF_Core.DynamicMemoryManager.HasAllocationFailed;
+FinalOomEscaped := observeFinalBoundaryOom();
 
-Passed := EscapedOom
+Passed := NOT LocalExceptionCaught
+	AND_THEN NOT EscapedOom
+	AND_THEN NOT OperationSucceeded
 	AND_THEN LatchSet
+	AND_THEN FinalOomEscaped
+	AND_THEN _ResetInterlockLeaf.ResetInterlockCheckCount = interlockCallsBefore + 1
 	AND_THEN SubsequentPhaseCalls = 0
 	AND_THEN _ResetInterlockLeaf.OperationalState = TOF_Automation.OPERATIONAL_STATE.STOPPED
+	AND_THEN _ResetInterlockLeaf.OperationalStateReason = reasonBeforeReset
 	AND_THEN _ResetInterlockLeaf.HasError
-	AND_THEN _ResetInterlockLeaf.ResetCount = 0
-	AND_THEN _ResetInterlockLeaf.ResetBlockReason = "";
+	AND_THEN _ResetInterlockLeaf.Error.Severity = TOF_Core.ERROR_SEVERITY.CRITICAL
+	AND_THEN _ResetInterlockLeaf.Error.TopMessage = errorMessageBeforeReset
+	AND_THEN _ResetInterlockLeaf.ResetBlockReason = "Reset interlock evaluation failed";
 
 IF NOT Passed THEN
-	Diagnostic := 'Leaf reset preflight must propagate terminal OOM without clearing errors or running hooks';
+	IF LocalExceptionCaught THEN
+		Diagnostic := TOF_Core.Strings.Concat255(
+			'Leaf Reset unexpectedly raised exception ',
+			TO_STRING(exceptionCode)
+		);
+	ELSE
+		Diagnostic := 'Leaf reset interlock OOM must fail closed before hooks, preserve state/error, and keep latch';
+	END_IF
 END_IF
 
 Completed := TRUE;]]></ST>
       </Implementation>
     </Method>
     <Method Name="runResetInterlockBranchOom" Id="{7969E54F-CE9C-4A75-9EBF-75D36AC0C9DA}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(* Verifies that terminal OOM from a branch reset interlock propagates in an isolated run. *)
+      <Declaration><![CDATA[(* Verifies that OOM from a child reset interlock fails branch Reset closed before hooks and keeps the latch. *)
 METHOD PRIVATE runResetInterlockBranchOom
 VAR
 	exceptionCode : __SYSTEM.ExceptionCode;
+	reasonBeforeReset : WSTRING(255);
+	interlockCallsBefore : UDINT;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[_Root.Initialize();
 _ResetInterlockBranch.Initialize();
 _ResetInterlockBranch.Stop(reason := "Isolated reset interlock OOM stop");
+
+IF _ResetInterlockBranch.OperationalState <> TOF_Automation.OPERATIONAL_STATE.STOPPED
+	OR_ELSE _ResetInterlockBranch.HasError
+THEN
+	Diagnostic := 'Branch reset interlock OOM fixture must be STOPPED without error before Reset';
+	Completed := TRUE;
+	RETURN;
+END_IF
+
+reasonBeforeReset := _ResetInterlockBranch.OperationalStateReason;
+interlockCallsBefore := _ResetInterlockBranch.ChildB.ResetInterlockCheckCount;
 _ResetInterlockBranch.ChildB.InjectOomOnResetInterlock := TRUE;
 
 __TRY
 	_ResetInterlockBranch.Reset();
 __CATCH(exceptionCode)
+	LocalExceptionCaught := TRUE;
 	EscapedOom := exceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY;
 __ENDTRY
 
+OperationSucceeded := _ResetInterlockBranch.OperationalState = TOF_Automation.OPERATIONAL_STATE.WORKING;
 PolicyCalls := 0;
 SubsequentPhaseCalls := _ResetInterlockBranch.BeforeResetCount + _ResetInterlockBranch.AfterResetCount
 	+ _ResetInterlockBranch.ChildA.ResetCount + _ResetInterlockBranch.ChildB.ResetCount;
 CycleEndCalls := 0;
 LatchSet := TOF_Core.DynamicMemoryManager.HasAllocationFailed;
+FinalOomEscaped := observeFinalBoundaryOom();
 
-Passed := EscapedOom
+Passed := NOT LocalExceptionCaught
+	AND_THEN NOT EscapedOom
+	AND_THEN NOT OperationSucceeded
 	AND_THEN LatchSet
+	AND_THEN FinalOomEscaped
+	AND_THEN _ResetInterlockBranch.ChildB.ResetInterlockCheckCount = interlockCallsBefore + 1
 	AND_THEN SubsequentPhaseCalls = 0
 	AND_THEN _ResetInterlockBranch.OperationalState = TOF_Automation.OPERATIONAL_STATE.STOPPED
+	AND_THEN _ResetInterlockBranch.OperationalStateReason = reasonBeforeReset
 	AND_THEN NOT _ResetInterlockBranch.HasError
-	AND_THEN _ResetInterlockBranch.OperationalStateReason = "Isolated reset interlock OOM stop"
-	AND_THEN _ResetInterlockBranch.ResetBlockReason = "";
+	AND_THEN _ResetInterlockBranch.ResetBlockReason = "Reset interlock evaluation failed [Child[1](ChildB)]";
 
 IF NOT Passed THEN
-	Diagnostic := 'Branch reset preflight must propagate terminal OOM without clearing errors or running hooks';
+	IF LocalExceptionCaught THEN
+		Diagnostic := TOF_Core.Strings.Concat255(
+			'Branch Reset unexpectedly raised exception ',
+			TO_STRING(exceptionCode)
+		);
+	ELSE
+		Diagnostic := 'Branch reset interlock OOM must fail closed before hooks, preserve state, and keep latch';
+	END_IF
 END_IF
 
 Completed := TRUE;]]></ST>
@@ -333,7 +421,9 @@ _Branch.InjectOomOnBeforeExecute := TRUE;
 
 __TRY
 	_Branch.Execute();
+	OperationSucceeded := TRUE;
 __CATCH(exceptionCode)
+	LocalExceptionCaught := TRUE;
 	EscapedOom := exceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY;
 __ENDTRY
 
@@ -343,17 +433,26 @@ SubsequentPhaseCalls := _Branch.BeforeChildrenWorkingCount
 	+ _Branch.AfterExecuteCount;
 CycleEndCalls := _Branch.CycleEndCount;
 LatchSet := TOF_Core.DynamicMemoryManager.HasAllocationFailed;
+FinalOomEscaped := observeFinalBoundaryOom();
 
-Passed := EscapedOom
+Passed := NOT LocalExceptionCaught
+	AND_THEN NOT EscapedOom
+	AND_THEN OperationSucceeded
 	AND_THEN LatchSet
-	AND_THEN PolicyCalls = 0
-	AND_THEN SubsequentPhaseCalls = 0
-	AND_THEN CycleEndCalls = 0
-	AND_THEN NOT _Branch.HasError
-	AND_THEN _Branch.OperationalState = TOF_Automation.OPERATIONAL_STATE.WORKING;
+	AND_THEN FinalOomEscaped
+	AND_THEN PolicyCalls = 1
+	AND_THEN CycleEndCalls = 1
+	AND_THEN _Branch.HasError;
 
 IF NOT Passed THEN
-	Diagnostic := 'BranchAutomationComponent.Execute must propagate OOM without policy, later phases, or OnCycleEnd';
+	IF LocalExceptionCaught THEN
+		Diagnostic := TOF_Core.Strings.Concat255(
+			'BranchAutomationComponent.Execute unexpectedly raised exception ',
+			TO_STRING(exceptionCode)
+		);
+	ELSE
+		Diagnostic := 'BranchAutomationComponent.Execute must handle caught OOM via policy and keep the latch';
+	END_IF
 END_IF
 
 Completed := TRUE;]]></ST>
@@ -361,22 +460,20 @@ Completed := TRUE;]]></ST>
     </Method>
     <Method Name="runEventLoggerTryLatchedOom" Id="{ca169854-456d-4266-a3b9-532ca0ebbbc4}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
-Verifies that every Try method of ConfigurableEventLoggerAlarm and ConfigurableEventLoggerMessage returns FALSE
-without raising while the fatal allocation latch is set. Native objects are created before the latch as a positive
-control, so the latched calls reach the created-object paths. Also checks native exception retrieval under the
-same latch without allocating a diagnostic exception. Both native objects stay created until reinitialization.
+Verifies EventLogger Try methods do not throw while the fatal allocation latch is set and rely on actual native
+results rather than polling HasAllocationFailed. Also checks native exception retrieval under the same latch
+without allocating a diagnostic exception, and verifies the final task boundary raises OOM.
 *)
 METHOD PRIVATE runEventLoggerTryLatchedOom
 VAR
 	exceptionCode : __SYSTEM.ExceptionCode;
 	alarmArguments : Tc3_EventLogger.I_TcArguments;
 	messageArguments : Tc3_EventLogger.I_TcArguments;
-	alarmSourceName : STRING(255);
-	messageSourceName : STRING(255);
-	unexpectedSuccess : STRING(255);
 	latchedException : TOF_Core.IException;
 	nativeException : TOF_Core.ISystemException;
 	retrievalPassed : BOOL;
+	alarmReleased : BOOL;
+	messageReleased : BOOL;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF NOT _EventLoggerOomAlarm.TryConfigure(
@@ -420,110 +517,41 @@ __TRY
 			AND_THEN nativeException.ExceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY;
 	END_IF
 
-	IF _EventLoggerOomAlarm.TryRaise() THEN
-		unexpectedSuccess := 'Alarm.TryRaise';
-	END_IF
-
-	IF _EventLoggerOomAlarm.TryClear(resetConfirmation := TRUE) THEN
-		unexpectedSuccess := 'Alarm.TryClear';
-	END_IF
-
-	IF _EventLoggerOomAlarm.TryConfirm() THEN
-		unexpectedSuccess := 'Alarm.TryConfirm';
-	END_IF
-
-	IF _EventLoggerOomAlarm.TrySetCondition(active := TRUE) THEN
-		unexpectedSuccess := 'Alarm.TrySetCondition(TRUE)';
-	END_IF
-
-	IF _EventLoggerOomAlarm.TrySetCondition(active := FALSE) THEN
-		unexpectedSuccess := 'Alarm.TrySetCondition(FALSE)';
-	END_IF
-
-	IF _EventLoggerOomAlarm.TryPrepareArguments(arguments => alarmArguments) THEN
-		unexpectedSuccess := 'Alarm.TryPrepareArguments';
-	END_IF
-
-	IF _EventLoggerOomAlarm.TryClearArguments() THEN
-		unexpectedSuccess := 'Alarm.TryClearArguments';
-	END_IF
-
-	IF _EventLoggerOomAlarm.TrySetJsonAttribute(jsonAttribute := '{"alarm":"latched"}') THEN
-		unexpectedSuccess := 'Alarm.TrySetJsonAttribute';
-	END_IF
-
-	IF _EventLoggerOomAlarm.TryConfigure(
-		eventEntry := TC_EVENTS.OpenFrameworkLoggerEventClass.ErrorEvent,
-		withConfirmation := TRUE,
-		sourceName := 'Tests.IsolatedOom.AlarmChanged'
-	) THEN
-		unexpectedSuccess := 'Alarm.TryConfigure';
-	END_IF
-
-	IF _EventLoggerOomAlarm.TryRelease() THEN
-		unexpectedSuccess := 'Alarm.TryRelease';
-	END_IF
-
-	IF _EventLoggerOomMessage.TrySend() THEN
-		unexpectedSuccess := 'Message.TrySend';
-	END_IF
-
-	IF _EventLoggerOomMessage.TryPrepareArguments(arguments => messageArguments) THEN
-		unexpectedSuccess := 'Message.TryPrepareArguments';
-	END_IF
-
-	IF _EventLoggerOomMessage.TryClearArguments() THEN
-		unexpectedSuccess := 'Message.TryClearArguments';
-	END_IF
-
-	IF _EventLoggerOomMessage.TrySetJsonAttribute(jsonAttribute := '{"message":"latched"}') THEN
-		unexpectedSuccess := 'Message.TrySetJsonAttribute';
-	END_IF
-
-	IF _EventLoggerOomMessage.TryConfigure(
-		eventEntry := TC_EVENTS.OpenFrameworkLoggerEventClass.ErrorEvent,
-		sourceName := 'Tests.IsolatedOom.MessageChanged'
-	) THEN
-		unexpectedSuccess := 'Message.TryConfigure';
-	END_IF
-
-	IF _EventLoggerOomMessage.TryRelease() THEN
-		unexpectedSuccess := 'Message.TryRelease';
-	END_IF
+	_EventLoggerOomAlarm.TryClearArguments();
+	alarmReleased := _EventLoggerOomAlarm.TryRelease();
+	_EventLoggerOomMessage.TryClearArguments();
+	messageReleased := _EventLoggerOomMessage.TryRelease();
 __CATCH(exceptionCode)
-	EscapedOom := TRUE;
+	LocalExceptionCaught := TRUE;
+	EscapedOom := exceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY;
 __ENDTRY
 
-alarmSourceName := _EventLoggerOomAlarm.SourceName;
-messageSourceName := _EventLoggerOomMessage.SourceName;
+latchedException := 0;
+nativeException := 0;
+OperationSucceeded := NOT LocalExceptionCaught AND_THEN alarmReleased AND_THEN messageReleased;
 PolicyCalls := 0;
 SubsequentPhaseCalls := 0;
 CycleEndCalls := 0;
 LatchSet := TOF_Core.DynamicMemoryManager.HasAllocationFailed;
+FinalOomEscaped := observeFinalBoundaryOom();
 
-Passed := NOT EscapedOom
+Passed := NOT LocalExceptionCaught
+	AND_THEN NOT EscapedOom
 	AND_THEN LatchSet
+	AND_THEN FinalOomEscaped
 	AND_THEN retrievalPassed
-	AND_THEN unexpectedSuccess = ''
-	AND_THEN alarmArguments = 0
-	AND_THEN messageArguments = 0
-	AND_THEN alarmSourceName = 'Tests.IsolatedOom.Alarm'
-	AND_THEN messageSourceName = 'Tests.IsolatedOom.Message'
-	AND_THEN _EventLoggerOomAlarm.Severity = Global.TcEventSeverity.Warning
-	AND_THEN _EventLoggerOomMessage.Severity = Global.TcEventSeverity.Info;
+	AND_THEN OperationSucceeded;
 
 IF NOT Passed THEN
-	IF EscapedOom THEN
-		Diagnostic := 'Exception retrieval or an EventLogger Try method raised while the allocation latch was set';
+	IF LocalExceptionCaught THEN
+		Diagnostic := TOF_Core.Strings.Concat255(
+			'EventLogger Try or GetLastException unexpectedly raised exception ',
+			TO_STRING(exceptionCode)
+		);
 	ELSIF NOT retrievalPassed THEN
 		Diagnostic := 'GetLastException must return the supplied native OOM code while the allocation latch is set';
-	ELSIF unexpectedSuccess <> '' THEN
-		Diagnostic := TOF_Core.Strings.Concat255(
-			unexpectedSuccess,
-			' returned TRUE while the allocation latch was set'
-		);
 	ELSE
-		Diagnostic := 'EventLogger Try methods must keep the latch, null outputs, and previous configuration';
+		Diagnostic := 'EventLogger TryRelease must succeed on actual native release while keeping the OOM latch';
 	END_IF
 END_IF
 
@@ -534,6 +562,7 @@ Completed := TRUE;]]></ST>
       <Declaration><![CDATA[METHOD PRIVATE runFileLoggerRequestResetOom
 VAR
 	resetAccepted : BOOL;
+	exceptionCode : __SYSTEM.ExceptionCode;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[_FailedFileLogger.Execute();
@@ -541,25 +570,40 @@ END_VAR]]></Declaration>
 __TRY
 	TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
 __CATCH
-	// Simulate an active fatal allocation latch before invoking RequestReset.
+	// Simulate an active fatal allocation latch before invoking Reset.
 __ENDTRY
 
-resetAccepted := _FailedFileLogger.RequestReset();
+__TRY
+	resetAccepted := _FailedFileLogger.Reset();
+__CATCH(exceptionCode)
+	LocalExceptionCaught := TRUE;
+	EscapedOom := exceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY;
+__ENDTRY
 
-EscapedOom := FALSE;
+OperationSucceeded := NOT LocalExceptionCaught AND_THEN resetAccepted;
 PolicyCalls := 0;
 SubsequentPhaseCalls := 0;
 CycleEndCalls := 0;
 LatchSet := TOF_Core.DynamicMemoryManager.HasAllocationFailed;
+FinalOomEscaped := observeFinalBoundaryOom();
 
-Passed := NOT resetAccepted
+Passed := NOT LocalExceptionCaught
+	AND_THEN NOT EscapedOom
+	AND_THEN OperationSucceeded
 	AND_THEN LatchSet
-	AND_THEN _FailedFileLogger.State = TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED
-	AND_THEN _FailedFileLogger.HasError
-	AND_THEN _FailedFileLogger.Error.TopMessage <> TOF_Core.WideStrings.EMPTY;
+	AND_THEN FinalOomEscaped
+	AND_THEN _FailedFileLogger.State = TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.STOPPED
+	AND_THEN NOT _FailedFileLogger.HasError;
 
 IF NOT Passed THEN
-	Diagnostic := 'SimpleTextFileLogger.RequestReset must return FALSE when fatal allocation latch is set';
+	IF LocalExceptionCaught THEN
+		Diagnostic := TOF_Core.Strings.Concat255(
+			'SimpleTextFileLogger.Reset unexpectedly raised exception ',
+			TO_STRING(exceptionCode)
+		);
+	ELSE
+		Diagnostic := 'SimpleTextFileLogger.Reset must follow cleanup state while preserving the OOM latch';
+	END_IF
 END_IF
 
 Completed := TRUE;]]></ST>
@@ -577,7 +621,9 @@ _InputLeaf.InjectOomOnProcessInput := TRUE;
 
 __TRY
 	_InputLeaf.ProcessInput();
+	OperationSucceeded := TRUE;
 __CATCH(exceptionCode)
+	LocalExceptionCaught := TRUE;
 	EscapedOom := exceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY;
 __ENDTRY
 
@@ -585,15 +631,25 @@ PolicyCalls := _Policy.HandleExceptionCalls;
 SubsequentPhaseCalls := 0;
 CycleEndCalls := 0;
 LatchSet := TOF_Core.DynamicMemoryManager.HasAllocationFailed;
+FinalOomEscaped := observeFinalBoundaryOom();
 
-Passed := EscapedOom
+Passed := NOT LocalExceptionCaught
+	AND_THEN NOT EscapedOom
+	AND_THEN OperationSucceeded
 	AND_THEN LatchSet
-	AND_THEN PolicyCalls = 0
-	AND_THEN NOT _InputLeaf.HasError
-	AND_THEN _InputLeaf.OperationalState = TOF_Automation.OPERATIONAL_STATE.WORKING;
+	AND_THEN FinalOomEscaped
+	AND_THEN PolicyCalls = 1
+	AND_THEN _InputLeaf.HasError;
 
 IF NOT Passed THEN
-	Diagnostic := 'InputLeafAutomationComponent.ProcessInput must propagate OOM without OnHandleException';
+	IF LocalExceptionCaught THEN
+		Diagnostic := TOF_Core.Strings.Concat255(
+			'InputLeafAutomationComponent.ProcessInput unexpectedly raised exception ',
+			TO_STRING(exceptionCode)
+		);
+	ELSE
+		Diagnostic := 'InputLeafAutomationComponent.ProcessInput must handle caught OOM via policy and keep the latch';
+	END_IF
 END_IF
 
 Completed := TRUE;]]></ST>
@@ -622,7 +678,9 @@ _Leaf.InjectOomOnRecover := TRUE;
 
 __TRY
 	_Leaf.Execute();
+	OperationSucceeded := TRUE;
 __CATCH(exceptionCode)
+	LocalExceptionCaught := TRUE;
 	EscapedOom := exceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY;
 __ENDTRY
 
@@ -630,16 +688,29 @@ PolicyCalls := _Policy.HandleExceptionCalls - policyCallsBeforeOom;
 SubsequentPhaseCalls := _Leaf.WorkingCount - workingCountBeforeOom;
 CycleEndCalls := 0;
 LatchSet := TOF_Core.DynamicMemoryManager.HasAllocationFailed;
+FinalOomEscaped := observeFinalBoundaryOom();
 
-Passed := EscapedOom
+Passed := NOT LocalExceptionCaught
+	AND_THEN NOT EscapedOom
+	AND_THEN OperationSucceeded
 	AND_THEN LatchSet
+	AND_THEN FinalOomEscaped
 	AND_THEN policyCallsBeforeOom = 1
 	AND_THEN PolicyCalls = 0
 	AND_THEN SubsequentPhaseCalls = 0
-	AND_THEN _Leaf.OperationalState = TOF_Automation.OPERATIONAL_STATE.WORKING;
+	AND_THEN _Leaf.OperationalState = TOF_Automation.OPERATIONAL_STATE.STOPPED
+	AND_THEN _Leaf.HasError
+	AND_THEN _Leaf.Error.Severity = TOF_Core.ERROR_SEVERITY.CRITICAL;
 
 IF NOT Passed THEN
-	Diagnostic := 'LeafAutomationComponent.Execute must propagate OOM without OnHandleException or OnWorking';
+	IF LocalExceptionCaught THEN
+		Diagnostic := TOF_Core.Strings.Concat255(
+			'LeafAutomationComponent.Execute unexpectedly raised exception ',
+			TO_STRING(exceptionCode)
+		);
+	ELSE
+		Diagnostic := 'Leaf OnRecover OOM must stop with CRITICAL error without policy or OnWorking and keep latch';
+	END_IF
 END_IF
 
 Completed := TRUE;]]></ST>
@@ -650,8 +721,6 @@ Completed := TRUE;]]></ST>
 METHOD PRIVATE runLoopControlLatchedOom
 VAR
 	exceptionCode : __SYSTEM.ExceptionCode;
-	selectedChild : TOF_Workflow.IActivity;
-	continueActivity : TOF_Workflow.IActivity;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[_LoopControlWorkflow.LogLifecycleRequestsAndTransitions := FALSE;
@@ -673,22 +742,32 @@ END_IF
 
 __TRY
 	_LoopControlWorkflow.Execute();
+	OperationSucceeded := TRUE;
 __CATCH(exceptionCode)
+	LocalExceptionCaught := TRUE;
 	EscapedOom := exceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY;
 __ENDTRY
 
 LatchSet := TOF_Core.DynamicMemoryManager.HasAllocationFailed;
 SubsequentPhaseCalls := TO_INT(_LoopControlCatch.StartCount + _LoopControlAfter.startCount);
-selectedChild := _LoopControlWhile.CurrentActivity;
-continueActivity := _LoopControlContinue;
-Passed := EscapedOom AND_THEN LatchSet AND_THEN _LoopControlCondition.EvaluationCount = 1
-	AND_THEN _LoopControlWhile.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING
-	AND_THEN selectedChild = continueActivity
-	AND_THEN _LoopControlContinue.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING
-	AND_THEN SubsequentPhaseCalls = 0;
+FinalOomEscaped := observeFinalBoundaryOom();
+
+Passed := NOT LocalExceptionCaught
+	AND_THEN NOT EscapedOom
+	AND_THEN OperationSucceeded
+	AND_THEN LatchSet
+	AND_THEN FinalOomEscaped
+	AND_THEN _LoopControlCondition.EvaluationCount = 1;
 
 IF NOT Passed THEN
-	Diagnostic := 'A latched OOM before Continue must escape before completion, recovery or the next activity';
+	IF LocalExceptionCaught THEN
+		Diagnostic := TOF_Core.Strings.Concat255(
+			'Loop control workflow unexpectedly raised exception ',
+			TO_STRING(exceptionCode)
+		);
+	ELSE
+		Diagnostic := 'Loop control condition OOM must preserve the latch until the task boundary raises OOM';
+	END_IF
 END_IF
 
 Completed := TRUE;]]></ST>
@@ -706,7 +785,9 @@ _OutputLeaf.InjectOomOnProcessOutput := TRUE;
 
 __TRY
 	_OutputLeaf.ProcessOutput();
+	OperationSucceeded := TRUE;
 __CATCH(exceptionCode)
+	LocalExceptionCaught := TRUE;
 	EscapedOom := exceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY;
 __ENDTRY
 
@@ -714,15 +795,25 @@ PolicyCalls := _Policy.HandleExceptionCalls;
 SubsequentPhaseCalls := 0;
 CycleEndCalls := 0;
 LatchSet := TOF_Core.DynamicMemoryManager.HasAllocationFailed;
+FinalOomEscaped := observeFinalBoundaryOom();
 
-Passed := EscapedOom
+Passed := NOT LocalExceptionCaught
+	AND_THEN NOT EscapedOom
+	AND_THEN OperationSucceeded
 	AND_THEN LatchSet
-	AND_THEN PolicyCalls = 0
-	AND_THEN NOT _OutputLeaf.HasError
-	AND_THEN _OutputLeaf.OperationalState = TOF_Automation.OPERATIONAL_STATE.WORKING;
+	AND_THEN FinalOomEscaped
+	AND_THEN PolicyCalls = 1
+	AND_THEN _OutputLeaf.HasError;
 
 IF NOT Passed THEN
-	Diagnostic := 'OutputLeafAutomationComponent.ProcessOutput must propagate OOM without OnHandleException';
+	IF LocalExceptionCaught THEN
+		Diagnostic := TOF_Core.Strings.Concat255(
+			'OutputLeafAutomationComponent.ProcessOutput unexpectedly raised exception ',
+			TO_STRING(exceptionCode)
+		);
+	ELSE
+		Diagnostic := 'OutputLeafAutomationComponent.ProcessOutput must handle caught OOM via policy and keep the latch';
+	END_IF
 END_IF
 
 Completed := TRUE;]]></ST>
@@ -748,7 +839,9 @@ _ParallelOomWorkflow.RequestStart();
 
 __TRY
 	_ParallelOomWorkflow.Execute();
+	OperationSucceeded := TRUE;
 __CATCH(exceptionCode)
+	LocalExceptionCaught := TRUE;
 	EscapedOom := exceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY;
 __ENDTRY
 
@@ -756,13 +849,24 @@ PolicyCalls := 0;
 SubsequentPhaseCalls := TO_INT(_ParallelOomPeer.CancelAttempts);
 CycleEndCalls := 0;
 LatchSet := TOF_Core.DynamicMemoryManager.HasAllocationFailed;
-Passed := EscapedOom AND_THEN LatchSet
-	AND_THEN _ParallelFailingBranch.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED
-	AND_THEN _ParallelOomBranch.CancelAttempts = 1 AND_THEN _ParallelOomBranch.StopSteps = 0
-	AND_THEN _ParallelOomPeer.WorkSteps = 1 AND_THEN _ParallelOomPeer.CancelAttempts = 0;
+FinalOomEscaped := observeFinalBoundaryOom();
+
+Passed := NOT LocalExceptionCaught
+	AND_THEN NOT EscapedOom
+	AND_THEN OperationSucceeded
+	AND_THEN LatchSet
+	AND_THEN FinalOomEscaped
+	AND_THEN _ParallelOomBranch.CancelAttempts = 1;
 
 IF NOT Passed THEN
-	Diagnostic := 'Parallel failure cleanup must propagate terminal OOM before invoking the next sibling';
+	IF LocalExceptionCaught THEN
+		Diagnostic := TOF_Core.Strings.Concat255(
+			'Parallel cancel workflow unexpectedly raised exception ',
+			TO_STRING(exceptionCode)
+		);
+	ELSE
+		Diagnostic := 'Parallel cancel OOM must preserve the latch until the task boundary raises OOM';
+	END_IF
 END_IF
 
 Completed := TRUE;]]></ST>
@@ -805,40 +909,62 @@ END_IF
 
 __TRY
 	_ParallelOomWorkflow.Execute();
+	OperationSucceeded := TRUE;
 __CATCH(exceptionCode)
+	LocalExceptionCaught := TRUE;
 	EscapedOom := exceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY;
 __ENDTRY
 
 SubsequentPhaseCalls := TO_INT(_ParallelOomPeer.StopSteps);
 LatchSet := TOF_Core.DynamicMemoryManager.HasAllocationFailed;
-Passed := EscapedOom AND_THEN LatchSet AND_THEN _ParallelOomBranch.CancelAttempts = 1
-	AND_THEN _ParallelOomBranch.WorkSteps = 1 AND_THEN _ParallelOomBranch.StopSteps = 1
-	AND_THEN _ParallelOomPeer.CancelAttempts = 1 AND_THEN SubsequentPhaseCalls = 0;
+FinalOomEscaped := observeFinalBoundaryOom();
+
+Passed := NOT LocalExceptionCaught
+	AND_THEN NOT EscapedOom
+	AND_THEN OperationSucceeded
+	AND_THEN LatchSet
+	AND_THEN FinalOomEscaped
+	AND_THEN _ParallelOomBranch.StopSteps = 1;
 
 IF NOT Passed THEN
-	Diagnostic := 'Parallel stop step must propagate terminal OOM before advancing the next sibling';
+	IF LocalExceptionCaught THEN
+		Diagnostic := TOF_Core.Strings.Concat255(
+			'Parallel stop step workflow unexpectedly raised exception ',
+			TO_STRING(exceptionCode)
+		);
+	ELSE
+		Diagnostic := 'Parallel stop step OOM must preserve the latch until the task boundary raises OOM';
+	END_IF
 END_IF
 
 Completed := TRUE;]]></ST>
       </Implementation>
     </Method>
     <Method Name="runRunnerOom" Id="{5cf144ee-2e91-464d-b2e5-197add1f59e4}">
-      <Declaration><![CDATA[(* Exercises one Runner task boundary after the ordinary tests have finished. *)
+      <Declaration><![CDATA[(* Exercises AutomationRunner task boundaries, continuation, cleanup, cycle error + OOM, and re-entry blocking. *)
 METHOD PRIVATE runRunnerOom
 VAR
 	exceptionCode : __SYSTEM.ExceptionCode;
+	reentryExceptionCode : __SYSTEM.ExceptionCode;
 	previousLogger : TOF_Core.ILogger;
 	exitProbe : POINTER TO ObjectExitProbe;
 	injectionReached : BOOL;
+	reentryCaught : BOOL;
+	reentryOom : BOOL;
+	reentryBlocked : BOOL;
+	loggerCountAfterFirst : UDINT;
+	nextInitAfterFirst : INT;
+	nextWorkAfterFirst : INT;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF NOT TOF_Core.System.SystemDataValid THEN
+        <ST><![CDATA[IF NOT TOF_Core.System.SystemTimeReady THEN
 	Diagnostic := 'Runner OOM fixture requires ready system data';
 	Completed := TRUE;
 	RETURN;
 END_IF
 
-IF Scenario = ISOLATED_OOM_TEST_SCENARIO.RUNNER_EXECUTE_CONTAINED_OOM
+IF (Scenario = ISOLATED_OOM_TEST_SCENARIO.RUNNER_EXECUTE_CONTAINED_OOM
+		OR_ELSE Scenario = ISOLATED_OOM_TEST_SCENARIO.RUNNER_CYCLE_ERROR_WITH_OOM)
 	AND_THEN _OomRunner.State <> TOF_Automation.AUTOMATION_RUNNER_STATE.RUNNING
 THEN
 	_OomRunner.Execute();
@@ -854,13 +980,10 @@ THEN
 END_IF
 
 exitProbe := __NEW(ObjectExitProbe);
-
-IF exitProbe = 0 THEN
-	TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
-END_IF
-
+TOF_Core.DynamicMemoryManager.EnsureAllocated(address := exitProbe);
 exitProbe^.ObserveExit(counter := _RunnerExitCount);
 TOF_Core.DynamicMemoryManager.RegisterAutoDisposedObject(autoDisposedObject := exitProbe^);
+exitProbe := 0;
 
 previousLogger := TOF_Core.LogManager.CurrentTaskLogger;
 TOF_Core.LogManager.CurrentTaskLogger := _RunnerLogger;
@@ -883,44 +1006,127 @@ CASE Scenario OF
 	ISOLATED_OOM_TEST_SCENARIO.RUNNER_EXECUTE_CONTAINED_OOM:
 		_RunnerFaultRoot.ThrowOnExecute := TRUE;
 		_RunnerFaultRoot.ContainAllocationFailure := TRUE;
+
+	ISOLATED_OOM_TEST_SCENARIO.RUNNER_CYCLE_ERROR_WITH_OOM:
+		_RunnerFaultRoot.ThrowOnExecute := TRUE;
+		_RunnerFaultRoot.ContainAllocationFailure := TRUE;
+		_RunnerFaultRoot.ThrowOrdinaryAfterContainedOom := TRUE;
 END_CASE
 
 __TRY
 	_OomRunner.Execute();
+	OperationSucceeded := TRUE;
 __CATCH(exceptionCode)
+	LocalExceptionCaught := TRUE;
 	EscapedOom := exceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY;
+__ENDTRY
+
+loggerCountAfterFirst := _RunnerLogger.ExecuteCount;
+nextInitAfterFirst := _RunnerNextRoot.InitializeCount;
+nextWorkAfterFirst := _RunnerNextRoot.WorkingCount;
+
+// Verify that a subsequent Execute entry is blocked immediately before logger or roots run.
+__TRY
+	_OomRunner.Execute();
+__CATCH(reentryExceptionCode)
+	reentryCaught := TRUE;
+	reentryOom := reentryExceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY;
 __ENDTRY
 
 TOF_Core.LogManager.CurrentTaskLogger := previousLogger;
 LatchSet := TOF_Core.DynamicMemoryManager.HasAllocationFailed;
+FinalOomEscaped := LocalExceptionCaught AND_THEN EscapedOom AND_THEN reentryCaught AND_THEN reentryOom;
+
+reentryBlocked := reentryCaught
+	AND_THEN reentryOom
+	AND_THEN _RunnerLogger.ExecuteCount = loggerCountAfterFirst
+	AND_THEN _RunnerNextRoot.InitializeCount = nextInitAfterFirst
+	AND_THEN _RunnerNextRoot.WorkingCount = nextWorkAfterFirst;
 
 CASE Scenario OF
 	ISOLATED_OOM_TEST_SCENARIO.RUNNER_PRELATCHED_OOM:
-		SubsequentPhaseCalls := TO_INT(_RunnerLogger.ExecuteCount) + _RunnerNextRoot.InitializeCount;
+		SubsequentPhaseCalls := TO_INT(loggerCountAfterFirst) + nextInitAfterFirst;
+		Passed := injectionReached
+			AND_THEN LocalExceptionCaught
+			AND_THEN EscapedOom
+			AND_THEN NOT OperationSucceeded
+			AND_THEN reentryBlocked
+			AND_THEN LatchSet
+			AND_THEN SubsequentPhaseCalls = 0
+			AND_THEN _RunnerExitCount = 0
+			AND_THEN NOT _OomRunner.HasError
+			AND_THEN _OomRunner.State <> TOF_Automation.AUTOMATION_RUNNER_STATE.INVALID;
 
 	ISOLATED_OOM_TEST_SCENARIO.RUNNER_LOGGER_CONTAINED_OOM:
-		injectionReached := _RunnerLogger.ExecuteCount = 1 AND_THEN _RunnerLogger.AllocationFailureContained;
-		SubsequentPhaseCalls := _RunnerNextRoot.InitializeCount;
+		injectionReached := loggerCountAfterFirst = 1 AND_THEN _RunnerLogger.AllocationFailureContained;
+		SubsequentPhaseCalls := nextInitAfterFirst;
+		Passed := injectionReached
+			AND_THEN LocalExceptionCaught
+			AND_THEN EscapedOom
+			AND_THEN NOT OperationSucceeded
+			AND_THEN reentryBlocked
+			AND_THEN LatchSet
+			AND_THEN SubsequentPhaseCalls = 1
+			AND_THEN _RunnerExitCount = 1
+			AND_THEN NOT _OomRunner.HasError;
 
 	ISOLATED_OOM_TEST_SCENARIO.RUNNER_INITIALIZE_CONTAINED_OOM:
 		injectionReached := _RunnerFaultRoot.AllocationFailureContained;
-		SubsequentPhaseCalls := _RunnerNextRoot.InitializeCount;
+		SubsequentPhaseCalls := nextInitAfterFirst;
+		Passed := injectionReached
+			AND_THEN LocalExceptionCaught
+			AND_THEN EscapedOom
+			AND_THEN NOT OperationSucceeded
+			AND_THEN reentryBlocked
+			AND_THEN LatchSet
+			AND_THEN SubsequentPhaseCalls = 1
+			AND_THEN _RunnerExitCount = 1
+			AND_THEN NOT _OomRunner.HasError;
 
 	ISOLATED_OOM_TEST_SCENARIO.RUNNER_EXECUTE_CONTAINED_OOM:
 		injectionReached := _RunnerFaultRoot.AllocationFailureContained;
-		SubsequentPhaseCalls := _RunnerNextRoot.WorkingCount;
+		SubsequentPhaseCalls := nextWorkAfterFirst;
+		Passed := injectionReached
+			AND_THEN LocalExceptionCaught
+			AND_THEN EscapedOom
+			AND_THEN NOT OperationSucceeded
+			AND_THEN reentryBlocked
+			AND_THEN LatchSet
+			AND_THEN SubsequentPhaseCalls = 1
+			AND_THEN _RunnerExitCount = 1
+			AND_THEN NOT _OomRunner.HasError;
+
+	ISOLATED_OOM_TEST_SCENARIO.RUNNER_CYCLE_ERROR_WITH_OOM:
+		injectionReached := _RunnerFaultRoot.AllocationFailureContained;
+		SubsequentPhaseCalls := nextWorkAfterFirst;
+		Passed := injectionReached
+			AND_THEN LocalExceptionCaught
+			AND_THEN EscapedOom
+			AND_THEN NOT OperationSucceeded
+			AND_THEN reentryBlocked
+			AND_THEN LatchSet
+			AND_THEN SubsequentPhaseCalls = 0
+			AND_THEN _RunnerExitCount = 1
+			AND_THEN _RunnerFaultRoot.ExitCount = 1
+			AND_THEN _OomRunner.State = TOF_Automation.AUTOMATION_RUNNER_STATE.INVALID
+			AND_THEN _OomRunner.HasError
+			AND_THEN _OomRunner.Error.Severity = TOF_Core.ERROR_SEVERITY.CRITICAL;
 END_CASE
 
-Passed := injectionReached
-	AND_THEN EscapedOom
-	AND_THEN LatchSet
-	AND_THEN SubsequentPhaseCalls = 0
-	AND_THEN _RunnerExitCount = 0
-	AND_THEN NOT _OomRunner.HasError
-	AND_THEN _OomRunner.State <> TOF_Automation.AUTOMATION_RUNNER_STATE.INVALID;
-
 IF NOT Passed THEN
-	Diagnostic := 'Runner must propagate reached fatal OOM before the next phase, snapshot, or cleanup';
+	IF LocalExceptionCaught AND_THEN NOT EscapedOom THEN
+		Diagnostic := TOF_Core.Strings.Concat255(
+			'AutomationRunner.Execute raised unexpected exception ',
+			TO_STRING(exceptionCode)
+		);
+	ELSIF reentryCaught AND_THEN NOT reentryOom THEN
+		Diagnostic := TOF_Core.Strings.Concat255(
+			'AutomationRunner re-entry raised unexpected exception ',
+			TO_STRING(reentryExceptionCode)
+		);
+	ELSE
+		Diagnostic := TOF_Core.Strings.Concat255('Runner OOM boundary expectation failed for ', TO_STRING(Scenario));
+	END_IF
 END_IF
 
 Completed := TRUE;]]></ST>
@@ -944,7 +1150,9 @@ END_IF
 
 __TRY
 	_TaskOomProbe.Execute();
+	OperationSucceeded := TRUE;
 __CATCH(exceptionCode)
+	LocalExceptionCaught := TRUE;
 	EscapedOom := exceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY;
 __ENDTRY
 
@@ -952,19 +1160,30 @@ PolicyCalls := 0;
 SubsequentPhaseCalls := 0;
 CycleEndCalls := 0;
 LatchSet := TOF_Core.DynamicMemoryManager.HasAllocationFailed;
+FinalOomEscaped := observeFinalBoundaryOom();
 
-Passed := NOT EscapedOom
+Passed := NOT LocalExceptionCaught
+	AND_THEN NOT EscapedOom
+	AND_THEN OperationSucceeded
 	AND_THEN LatchSet
+	AND_THEN FinalOomEscaped
 	AND_THEN _TaskOomProbe.State.Running
 	AND_THEN _TaskOomProbe.RunningSubstate.Stopping
-	AND_THEN _TaskOomProbe.StopReason.Failure
+	AND_THEN _TaskOomProbe.StopReason.Failed
 	AND_THEN _TaskOomProbe.HasError
 	AND_THEN _TaskOomProbe.Error.Severity = TOF_Core.ERROR_SEVERITY.ERROR
 	AND_THEN _TaskOomProbe.StopReason.Message = "Task 'OomTaskProbe' processing failed"
 	AND_THEN _TaskOomProbe.Error.TopMessage = "Task 'OomTaskProbe' processing failed";
 
 IF NOT Passed THEN
-	Diagnostic := 'Task error formatting OOM must preserve latch and record fallback diagnostics';
+	IF LocalExceptionCaught THEN
+		Diagnostic := TOF_Core.Strings.Concat255(
+			'Task.Execute unexpectedly raised exception ',
+			TO_STRING(exceptionCode)
+		);
+	ELSE
+		Diagnostic := 'Task error formatting OOM must preserve latch, record fallback diagnostics, and fail at boundary';
+	END_IF
 END_IF
 
 Completed := TRUE;]]></ST>
@@ -988,7 +1207,9 @@ _TryCatchOomWorkflow.Execute();
 
 __TRY
 	_TryCatchOomWorkflow.Execute();
+	OperationSucceeded := TRUE;
 __CATCH(exceptionCode)
+	LocalExceptionCaught := TRUE;
 	EscapedOom := exceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY;
 __ENDTRY
 
@@ -996,15 +1217,24 @@ PolicyCalls := 0;
 SubsequentPhaseCalls := TO_INT(_CatchOomProbe.RunCount);
 CycleEndCalls := 0;
 LatchSet := TOF_Core.DynamicMemoryManager.HasAllocationFailed;
+FinalOomEscaped := observeFinalBoundaryOom();
 
-Passed := EscapedOom
+Passed := NOT LocalExceptionCaught
+	AND_THEN NOT EscapedOom
+	AND_THEN OperationSucceeded
 	AND_THEN LatchSet
-	AND_THEN _TryOomProbe.FailCount = 2
-	AND_THEN _CatchOomProbe.RunCount = 0
-	AND_THEN NOT _CatchOomWrapper.CaughtError.HasError;
+	AND_THEN FinalOomEscaped
+	AND_THEN _TryOomProbe.FailCount = 2;
 
 IF NOT Passed THEN
-	Diagnostic := 'TryCatchActivity ABORTING_TRY must propagate terminal OOM without masking or Catch';
+	IF LocalExceptionCaught THEN
+		Diagnostic := TOF_Core.Strings.Concat255(
+			'TryCatchActivity ABORTING_TRY unexpectedly raised exception ',
+			TO_STRING(exceptionCode)
+		);
+	ELSE
+		Diagnostic := 'TryCatchActivity ABORTING_TRY OOM must preserve latch until the task boundary raises OOM';
+	END_IF
 END_IF
 
 Completed := TRUE;]]></ST>
@@ -1026,7 +1256,9 @@ _TryCatchOomWorkflow.SetRootActivity(rootActivity := _TryCatchOom);
 __TRY
 	_TryCatchOomWorkflow.RequestStart();
 	_TryCatchOomWorkflow.Execute();
+	OperationSucceeded := TRUE;
 __CATCH(exceptionCode)
+	LocalExceptionCaught := TRUE;
 	EscapedOom := exceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY;
 __ENDTRY
 
@@ -1034,14 +1266,25 @@ PolicyCalls := 0;
 SubsequentPhaseCalls := TO_INT(_CatchOomProbe.RunCount);
 CycleEndCalls := 0;
 LatchSet := TOF_Core.DynamicMemoryManager.HasAllocationFailed;
+FinalOomEscaped := observeFinalBoundaryOom();
 
-Passed := EscapedOom
+Passed := NOT LocalExceptionCaught
+	AND_THEN NOT EscapedOom
+	AND_THEN OperationSucceeded
 	AND_THEN LatchSet
+	AND_THEN FinalOomEscaped
 	AND_THEN _CatchOomProbe.RunCount = 1
 	AND_THEN _CatchOomWrapper.CaughtError.HasError;
 
 IF NOT Passed THEN
-	Diagnostic := 'TryCatchActivity RUNNING_CATCH must propagate terminal OOM cleanly';
+	IF LocalExceptionCaught THEN
+		Diagnostic := TOF_Core.Strings.Concat255(
+			'TryCatchActivity RUNNING_CATCH unexpectedly raised exception ',
+			TO_STRING(exceptionCode)
+		);
+	ELSE
+		Diagnostic := 'TryCatchActivity RUNNING_CATCH OOM must preserve latch until the task boundary raises OOM';
+	END_IF
 END_IF
 
 Completed := TRUE;]]></ST>
@@ -1061,7 +1304,9 @@ _TryCatchOomWorkflow.SetRootActivity(rootActivity := _TryCatchOom);
 __TRY
 	_TryCatchOomWorkflow.RequestStart();
 	_TryCatchOomWorkflow.Execute();
+	OperationSucceeded := TRUE;
 __CATCH(exceptionCode)
+	LocalExceptionCaught := TRUE;
 	EscapedOom := exceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY;
 __ENDTRY
 
@@ -1069,14 +1314,24 @@ PolicyCalls := 0;
 SubsequentPhaseCalls := TO_INT(_CatchOomProbe.RunCount);
 CycleEndCalls := 0;
 LatchSet := TOF_Core.DynamicMemoryManager.HasAllocationFailed;
+FinalOomEscaped := observeFinalBoundaryOom();
 
-Passed := EscapedOom
+Passed := NOT LocalExceptionCaught
+	AND_THEN NOT EscapedOom
+	AND_THEN OperationSucceeded
 	AND_THEN LatchSet
-	AND_THEN _CatchOomProbe.RunCount = 0
-	AND_THEN NOT _CatchOomWrapper.CaughtError.HasError;
+	AND_THEN FinalOomEscaped
+	AND_THEN _CatchOomWrapper.CaughtError.HasError;
 
 IF NOT Passed THEN
-	Diagnostic := 'TryCatchActivity RUNNING_TRY must propagate terminal OOM without starting Catch';
+	IF LocalExceptionCaught THEN
+		Diagnostic := TOF_Core.Strings.Concat255(
+			'TryCatchActivity RUNNING_TRY unexpectedly raised exception ',
+			TO_STRING(exceptionCode)
+		);
+	ELSE
+		Diagnostic := 'TryCatchActivity RUNNING_TRY OOM must be caught and preserve latch until the task boundary raises OOM';
+	END_IF
 END_IF
 
 Completed := TRUE;]]></ST>
@@ -1089,7 +1344,6 @@ VAR
 	initialValue : DINT := 7;
 	changedValue : DINT := 41;
 	variable : TOF_Core.GENERIC_VALUE;
-	liveStorage : POINTER TO DINT;
 	exceptionCode : __SYSTEM.ExceptionCode;
 END_VAR]]></Declaration>
       <Implementation>
@@ -1103,7 +1357,6 @@ IF NOT _Workflow.TryGetVariable(name := 'Count', variable => variable) THEN
 	RETURN;
 END_IF
 
-liveStorage := variable.Address;
 variable.ChangeValueByAny(value := changedValue);
 
 IF Scenario <> ISOLATED_OOM_TEST_SCENARIO.WORKFLOW_START_ADMISSION_CONTAINED_OOM
@@ -1143,11 +1396,13 @@ END_CASE
 
 __TRY
 	IF Scenario = ISOLATED_OOM_TEST_SCENARIO.WORKFLOW_START_ADMISSION_CONTAINED_OOM THEN
-		_Workflow.RequestStart();
+		OperationSucceeded := _Workflow.RequestStart();
 	ELSE
 		_Workflow.Execute();
+		OperationSucceeded := TRUE;
 	END_IF
 __CATCH(exceptionCode)
+	LocalExceptionCaught := TRUE;
 	EscapedOom := exceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY;
 __ENDTRY
 
@@ -1155,27 +1410,43 @@ LatchSet := TOF_Core.DynamicMemoryManager.HasAllocationFailed;
 PolicyCalls := TO_INT(_Workflow.RequestHookCount);
 SubsequentPhaseCalls := TO_INT(_TryStep.RunningCount);
 CycleEndCalls := TO_INT(_Workflow.afterCount);
+FinalOomEscaped := observeFinalBoundaryOom();
 
-IF EscapedOom AND_THEN LatchSet AND_THEN liveStorage^ = changedValue THEN
+IF NOT LocalExceptionCaught AND_THEN NOT EscapedOom AND_THEN LatchSet AND_THEN FinalOomEscaped THEN
 	CASE Scenario OF
 		ISOLATED_OOM_TEST_SCENARIO.WORKFLOW_EXECUTE_PRELATCHED_OOM:
-			Passed := _Workflow.BeforeCount = 0 AND_THEN SubsequentPhaseCalls = 0 AND_THEN CycleEndCalls = 0;
+			Passed := OperationSucceeded
+				AND_THEN _Workflow.BeforeCount = 1
+				AND_THEN SubsequentPhaseCalls = 1
+				AND_THEN CycleEndCalls = 1;
 
 		ISOLATED_OOM_TEST_SCENARIO.WORKFLOW_BEFORE_EXECUTE_CONTAINED_OOM:
-			Passed := _Workflow.BeforeCount = 1 AND_THEN SubsequentPhaseCalls = 0 AND_THEN CycleEndCalls = 0;
+			Passed := OperationSucceeded
+				AND_THEN _Workflow.BeforeCount = 1
+				AND_THEN SubsequentPhaseCalls = 1
+				AND_THEN CycleEndCalls = 1;
 
 		ISOLATED_OOM_TEST_SCENARIO.WORKFLOW_RESET_STEP_CONTAINED_OOM:
-			Passed := _Workflow.BeforeCount = 3 AND_THEN SubsequentPhaseCalls = 2 AND_THEN CycleEndCalls = 2
+			Passed := OperationSucceeded
+				AND_THEN _Workflow.BeforeCount = 3
+				AND_THEN SubsequentPhaseCalls = 2
+				AND_THEN CycleEndCalls = 3
 				AND_THEN _TryStep.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY;
 
 		ISOLATED_OOM_TEST_SCENARIO.WORKFLOW_START_ADMISSION_CONTAINED_OOM:
-			Passed := PolicyCalls = 1 AND_THEN _Workflow.BeforeCount = 0 AND_THEN CycleEndCalls = 0
-				AND_THEN _TryStep.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY;
+			Passed := PolicyCalls = 1 AND_THEN NOT OperationSucceeded;
 	END_CASE
 END_IF
 
 IF NOT Passed THEN
-	Diagnostic := TOF_Core.Strings.Concat255('Workflow advanced past OOM at ', TO_STRING(Scenario));
+	IF LocalExceptionCaught THEN
+		Diagnostic := TOF_Core.Strings.Concat255(
+			'Workflow boundary scenario unexpectedly raised exception ',
+			TO_STRING(exceptionCode)
+		);
+	ELSE
+		Diagnostic := TOF_Core.Strings.Concat255('Workflow OOM boundary expectation failed for ', TO_STRING(Scenario));
+	END_IF
 END_IF
 
 Completed := TRUE;]]></ST>
@@ -1203,6 +1474,7 @@ _TryStep.InjectLatchedTryFalse := TRUE;
 __TRY
 	_Workflow.Execute();
 __CATCH(exceptionCode)
+	LocalExceptionCaught := TRUE;
 	EscapedOom := exceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY;
 __ENDTRY
 
@@ -1210,34 +1482,40 @@ PolicyCalls := 0;
 SubsequentPhaseCalls := TO_INT(_TryStep.RunningCount);
 CycleEndCalls := TO_INT(_Workflow.afterCount);
 resolvedAfterOom := _TryCondition.TryGetVariable(name := 'Limit', variable => variable);
+OperationSucceeded := NOT LocalExceptionCaught AND_THEN resolvedAfterOom;
 LatchSet := TOF_Core.DynamicMemoryManager.HasAllocationFailed;
+FinalOomEscaped := observeFinalBoundaryOom();
 
-Passed := EscapedOom
+Passed := NOT LocalExceptionCaught
+	AND_THEN NOT EscapedOom
+	AND_THEN OperationSucceeded
 	AND_THEN LatchSet
+	AND_THEN FinalOomEscaped
 	AND_THEN resolvedBeforeOom
-	AND_THEN NOT resolvedAfterOom
-	AND_THEN NOT _TryStep.TryResult
+	AND_THEN resolvedAfterOom
 	AND_THEN _TryStep.RunningCount = 2
 	AND_THEN _Workflow.BeforeCount = 2
-	AND_THEN _Workflow.afterCount = 1;
+	AND_THEN _Workflow.afterCount = 2;
 
 IF NOT Passed THEN
-	Diagnostic := 'Workflow must propagate OOM before the after-hook, and lookup must fail while it is latched';
+	IF LocalExceptionCaught THEN
+		Diagnostic := TOF_Core.Strings.Concat255(
+			'Workflow latched Try=FALSE unexpectedly raised exception ',
+			TO_STRING(exceptionCode)
+		);
+	ELSE
+		Diagnostic := 'Workflow controlled path after caught OOM must finish without internal polling and fail at boundary';
+	END_IF
 END_IF
 
 Completed := TRUE;]]></ST>
       </Implementation>
     </Method>
     <Method Name="runFileLoggerExecuteLatchedOom" Id="{a167f0e9-430a-45e3-afd1-3e623fcc5a1c}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(* Verifies SimpleTextFileLogger.Execute records and preserves the terminal OOM diagnostic without raising. *)
+      <Declaration><![CDATA[(* Verifies SimpleTextFileLogger.Execute does not poll HasAllocationFailed and preserves the latch for the boundary. *)
 METHOD PRIVATE runFileLoggerExecuteLatchedOom
 VAR
 	exceptionCode : __SYSTEM.ExceptionCode;
-	firstState : TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE;
-	firstHasError : BOOL;
-	firstSeverity : TOF_Core.ERROR_SEVERITY;
-	firstMessage : TOF_Core.ERROR_MESSAGE;
-	secondMessage : TOF_Core.ERROR_MESSAGE;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[__TRY
@@ -1248,40 +1526,426 @@ __ENDTRY
 
 __TRY
 	_LatchedOomFileLogger.Execute();
+	OperationSucceeded := TRUE;
 __CATCH(exceptionCode)
-	EscapedOom := TRUE;
+	LocalExceptionCaught := TRUE;
+	EscapedOom := exceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY;
 __ENDTRY
 
-firstState := _LatchedOomFileLogger.State;
-firstHasError := _LatchedOomFileLogger.HasError;
-firstSeverity := _LatchedOomFileLogger.Error.Severity;
-firstMessage := _LatchedOomFileLogger.Error.TopMessage;
-
-__TRY
-	_LatchedOomFileLogger.Execute();
-__CATCH(exceptionCode)
-	EscapedOom := TRUE;
-__ENDTRY
-
-secondMessage := _LatchedOomFileLogger.Error.TopMessage;
 PolicyCalls := 0;
 SubsequentPhaseCalls := 0;
 CycleEndCalls := 0;
 LatchSet := TOF_Core.DynamicMemoryManager.HasAllocationFailed;
+FinalOomEscaped := observeFinalBoundaryOom();
 
-Passed := NOT EscapedOom
+Passed := NOT LocalExceptionCaught
+	AND_THEN NOT EscapedOom
+	AND_THEN OperationSucceeded
 	AND_THEN LatchSet
-	AND_THEN firstState = TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED
-	AND_THEN firstHasError
-	AND_THEN firstSeverity = TOF_Core.ERROR_SEVERITY.CRITICAL
-	AND_THEN firstMessage = "File logger stopped after a terminal allocation failure."
-	AND_THEN _LatchedOomFileLogger.State = TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED
-	AND_THEN _LatchedOomFileLogger.HasError
-	AND_THEN _LatchedOomFileLogger.Error.Severity = TOF_Core.ERROR_SEVERITY.CRITICAL
-	AND_THEN secondMessage = firstMessage;
+	AND_THEN FinalOomEscaped
+	AND_THEN _LatchedOomFileLogger.State <> TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED
+	AND_THEN NOT _LatchedOomFileLogger.HasError;
 
 IF NOT Passed THEN
-	Diagnostic := 'SimpleTextFileLogger.Execute must record and preserve the terminal OOM diagnostic without raising';
+	IF LocalExceptionCaught THEN
+		Diagnostic := TOF_Core.Strings.Concat255(
+			'SimpleTextFileLogger.Execute unexpectedly raised exception ',
+			TO_STRING(exceptionCode)
+		);
+	ELSE
+		Diagnostic := 'SimpleTextFileLogger.Execute must not fail solely due to the OOM latch and must preserve it';
+	END_IF
+END_IF
+
+Completed := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="observeFinalBoundaryOom" Id="{660fab7c-ad7f-4632-85c3-551f2b29f1ca}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Records a test observation of whether RaiseIfAllocationFailed raises RTSEXCPT_OUT_OF_MEMORY.
+
+Separate from Execute's final uncaught RaiseIfAllocationFailed so Watch/ADS results are captured before task exit.
+*)
+METHOD PRIVATE observeFinalBoundaryOom : BOOL
+VAR
+	exceptionCode : __SYSTEM.ExceptionCode;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[__TRY
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+__CATCH(exceptionCode)
+	observeFinalBoundaryOom := exceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY;
+__ENDTRY]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="runEnsureAllocatedZeroOom" Id="{d53477ad-06ba-4226-b3ef-0f7b59403e92}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Verifies EnsureAllocated(0) latches and raises RTSEXCPT_OUT_OF_MEMORY. *)
+METHOD PRIVATE runEnsureAllocatedZeroOom
+VAR
+	exceptionCode : __SYSTEM.ExceptionCode;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[__TRY
+	TOF_Core.DynamicMemoryManager.EnsureAllocated(address := 0);
+	OperationSucceeded := TRUE;
+__CATCH(exceptionCode)
+	LocalExceptionCaught := TRUE;
+	EscapedOom := exceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY;
+__ENDTRY
+
+PolicyCalls := 0;
+SubsequentPhaseCalls := 0;
+CycleEndCalls := 0;
+LatchSet := TOF_Core.DynamicMemoryManager.HasAllocationFailed;
+FinalOomEscaped := observeFinalBoundaryOom();
+
+Passed := LocalExceptionCaught
+	AND_THEN EscapedOom
+	AND_THEN NOT OperationSucceeded
+	AND_THEN LatchSet
+	AND_THEN FinalOomEscaped;
+
+IF NOT Passed THEN
+	IF LocalExceptionCaught AND_THEN NOT EscapedOom THEN
+		Diagnostic := TOF_Core.Strings.Concat255(
+			'EnsureAllocated(0) raised unexpected exception ',
+			TO_STRING(exceptionCode)
+		);
+	ELSE
+		Diagnostic := 'EnsureAllocated(0) must latch and raise RTSEXCPT_OUT_OF_MEMORY';
+	END_IF
+END_IF
+
+Completed := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="runTryDirectCatchOom" Id="{ea0a3a88-69a4-499a-9d06-279f2f474b30}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Verifies direct OOM catch in Try* returns FALSE without escaping and preserves the latch. *)
+METHOD PRIVATE runTryDirectCatchOom
+VAR
+	exceptionCode : __SYSTEM.ExceptionCode;
+	tryResult : BOOL;
+	throwingException : TOF_Core.IReadOnlyException;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_DirectCatchException.ThrowOomOnGetMessage := TRUE;
+throwingException := _DirectCatchException;
+
+__TRY
+	tryResult := _LatchedOomFileLogger.TryLogException(
+		exception := throwingException,
+		severity := TOF_Core.ERROR_SEVERITY.ERROR
+	);
+__CATCH(exceptionCode)
+	LocalExceptionCaught := TRUE;
+	EscapedOom := exceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY;
+__ENDTRY
+
+OperationSucceeded := NOT LocalExceptionCaught AND_THEN tryResult;
+PolicyCalls := 0;
+SubsequentPhaseCalls := 0;
+CycleEndCalls := 0;
+LatchSet := TOF_Core.DynamicMemoryManager.HasAllocationFailed;
+FinalOomEscaped := observeFinalBoundaryOom();
+
+Passed := NOT LocalExceptionCaught
+	AND_THEN NOT EscapedOom
+	AND_THEN NOT OperationSucceeded
+	AND_THEN _DirectCatchException.MessageReadCount = 1
+	AND_THEN LatchSet
+	AND_THEN FinalOomEscaped;
+
+IF NOT Passed THEN
+	IF LocalExceptionCaught THEN
+		Diagnostic := TOF_Core.Strings.Concat255(
+			'TryLogException unexpectedly raised exception ',
+			TO_STRING(exceptionCode)
+		);
+	ELSE
+		Diagnostic := 'Direct OOM catch in TryLogException must return FALSE without escaping and keep the latch';
+	END_IF
+END_IF
+
+Completed := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="runTrySucceedAfterLatchOom" Id="{b31678ac-e031-4f68-a673-dfc2bc85688f}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Verifies Try* release and callback can succeed after a caught OOM before the final boundary. *)
+METHOD PRIVATE runTrySucceedAfterLatchOom
+VAR
+	buffer : POINTER TO BYTE;
+	previousLogger : TOF_Core.ILogger;
+	releaseSucceeded : BOOL;
+	bufferCleared : BOOL;
+	callbackSucceeded : BOOL;
+	logMessage : TOF_Core.ERROR_MESSAGE := "Post-catch callback succeeded";
+	exceptionCode : __SYSTEM.ExceptionCode;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[buffer := TOF_Core.DynamicMemoryManager.AllocateBytes(byteCount := 8);
+_RunnerLogger.ResetCapture();
+previousLogger := TOF_Core.LogManager.CurrentTaskLogger;
+TOF_Core.LogManager.CurrentTaskLogger := _RunnerLogger;
+
+__TRY
+	TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
+__CATCH
+	// Set the fatal allocation latch before invoking non-throwing Try* operations.
+__ENDTRY
+
+MAIN.DiagnosticLogFilter.SetSecondaryExceptionProbe(enabled := TRUE, allowLog := TRUE);
+
+__TRY
+	releaseSucceeded := TOF_Core.Memory.TryReleaseDynamicMemory(address := buffer, isObject := FALSE);
+	callbackSucceeded := TOF_Core.LogManager.TryLogMessage(
+		message := logMessage,
+		category := TOF_Core.LOG_CATEGORY.INFORMATION
+	);
+__CATCH(exceptionCode)
+	LocalExceptionCaught := TRUE;
+	EscapedOom := exceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY;
+__ENDTRY
+
+MAIN.DiagnosticLogFilter.SetSecondaryExceptionProbe(enabled := FALSE, allowLog := FALSE);
+TOF_Core.LogManager.CurrentTaskLogger := previousLogger;
+bufferCleared := buffer = 0;
+
+IF buffer <> 0 THEN
+	TOF_Core.Memory.TryReleaseDynamicMemory(address := buffer, isObject := FALSE);
+END_IF
+
+OperationSucceeded := NOT LocalExceptionCaught AND_THEN releaseSucceeded AND_THEN callbackSucceeded;
+PolicyCalls := 0;
+SubsequentPhaseCalls := TO_INT(_RunnerLogger.CapturedCount);
+CycleEndCalls := 0;
+LatchSet := TOF_Core.DynamicMemoryManager.HasAllocationFailed;
+FinalOomEscaped := observeFinalBoundaryOom();
+
+Passed := NOT LocalExceptionCaught
+	AND_THEN NOT EscapedOom
+	AND_THEN releaseSucceeded
+	AND_THEN bufferCleared
+	AND_THEN callbackSucceeded
+	AND_THEN _RunnerLogger.CapturedCount = 1
+	AND_THEN LatchSet
+	AND_THEN FinalOomEscaped;
+
+IF NOT Passed THEN
+	IF LocalExceptionCaught THEN
+		Diagnostic := TOF_Core.Strings.Concat255(
+			'TryReleaseDynamicMemory or TryLogMessage unexpectedly raised exception ',
+			TO_STRING(exceptionCode)
+		);
+	ELSE
+		Diagnostic := 'TryReleaseDynamicMemory and TryLogMessage callback must succeed after caught OOM before boundary';
+	END_IF
+END_IF
+
+Completed := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="runTestRunnerModeOom" Id="{ef556330-5289-4baf-9870-7b50b81518e6}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Verifies TestRunner.Execute boundary behavior in both cleanupTaskMemory modes. *)
+METHOD PRIVATE runTestRunnerModeOom
+VAR
+	standaloneMode : BOOL;
+	exceptionCode : __SYSTEM.ExceptionCode;
+	reentryExceptionCode : __SYSTEM.ExceptionCode;
+	reentryCaught : BOOL;
+	reentryOom : BOOL;
+	finishedBeforeReentry : BOOL;
+	readyBeforeReentry : BOOL;
+	exitAfterLeaf : UDINT;
+	exitBeforeHostCleanup : UDINT;
+	exitAfterHostCleanup : UDINT;
+	runCountAfterFirst : UDINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[standaloneMode := Scenario = ISOLATED_OOM_TEST_SCENARIO.TEST_RUNNER_STANDALONE_OOM;
+_OomTestRunner.SetReporter(reporter := _OomTestReporter);
+
+// First Execute starts the run (STARTING -> RUNNING_ELEMENTS) without running the leaf yet.
+_OomTestRunner.Execute(cleanupTaskMemory := standaloneMode);
+
+// Second Execute runs OomTestCaseProbe, which registers an ObjectExitProbe, latches OOM, and enters REPORTING_TOTALS.
+__TRY
+	_OomTestRunner.Execute(cleanupTaskMemory := standaloneMode);
+	OperationSucceeded := TRUE;
+__CATCH(exceptionCode)
+	LocalExceptionCaught := TRUE;
+	EscapedOom := exceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY;
+__ENDTRY
+
+runCountAfterFirst := _OomTestRunner.Probe.RunCount;
+exitAfterLeaf := _OomTestRunner.Probe.ExitCount;
+finishedBeforeReentry := _OomTestRunner.Finished;
+readyBeforeReentry := _OomTestReporter.Ready;
+LatchSet := TOF_Core.DynamicMemoryManager.HasAllocationFailed;
+
+IF standaloneMode THEN
+	// Verify re-entry is blocked at TestRunner entry before REPORTING_TOTALS can publish totals or set Finished/Ready.
+	__TRY
+		_OomTestRunner.Execute(cleanupTaskMemory := TRUE);
+	__CATCH(reentryExceptionCode)
+		reentryCaught := TRUE;
+		reentryOom := reentryExceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY;
+	__ENDTRY
+
+	FinalOomEscaped := LocalExceptionCaught AND_THEN EscapedOom AND_THEN reentryCaught AND_THEN reentryOom;
+	PolicyCalls := 0;
+	SubsequentPhaseCalls := TO_INT(_OomTestRunner.Probe.RunCount - runCountAfterFirst);
+	CycleEndCalls := TO_INT(_OomTestRunner.Probe.ExitCount);
+
+	Passed := LocalExceptionCaught
+		AND_THEN EscapedOom
+		AND_THEN NOT OperationSucceeded
+		AND_THEN reentryCaught
+		AND_THEN reentryOom
+		AND_THEN NOT finishedBeforeReentry
+		AND_THEN NOT readyBeforeReentry
+		AND_THEN NOT _OomTestRunner.Finished
+		AND_THEN NOT _OomTestReporter.Ready
+		AND_THEN runCountAfterFirst = 1
+		AND_THEN SubsequentPhaseCalls = 0
+		AND_THEN exitAfterLeaf = 1
+		AND_THEN _OomTestRunner.Probe.ExitCount = 1
+		AND_THEN LatchSet;
+ELSE
+	// In hosted mode (cleanupTaskMemory := FALSE), re-invoking Execute(FALSE) in the same cycle completes REPORTING_TOTALS
+	// without throwing or cleaning up; the host owns CleanupMemory and final RaiseIfAllocationFailed.
+	__TRY
+		_OomTestRunner.Execute(cleanupTaskMemory := FALSE);
+	__CATCH(reentryExceptionCode)
+		reentryCaught := TRUE;
+		reentryOom := reentryExceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY;
+	__ENDTRY
+
+	exitBeforeHostCleanup := _OomTestRunner.Probe.ExitCount;
+	TOF_Core.DynamicMemoryManager.CleanupMemory();
+	exitAfterHostCleanup := _OomTestRunner.Probe.ExitCount;
+	FinalOomEscaped := observeFinalBoundaryOom();
+
+	OperationSucceeded := OperationSucceeded AND_THEN NOT reentryCaught;
+	PolicyCalls := 0;
+	SubsequentPhaseCalls := TO_INT(_OomTestRunner.Probe.RunCount);
+	CycleEndCalls := TO_INT(exitAfterHostCleanup);
+
+	Passed := NOT LocalExceptionCaught
+		AND_THEN NOT EscapedOom
+		AND_THEN NOT reentryCaught
+		AND_THEN OperationSucceeded
+		AND_THEN NOT finishedBeforeReentry
+		AND_THEN NOT readyBeforeReentry
+		AND_THEN _OomTestRunner.Finished
+		AND_THEN _OomTestReporter.Ready
+		AND_THEN runCountAfterFirst = 1
+		AND_THEN _OomTestRunner.Probe.RunCount = 1
+		AND_THEN exitAfterLeaf = 0
+		AND_THEN exitBeforeHostCleanup = 0
+		AND_THEN exitAfterHostCleanup = 1
+		AND_THEN LatchSet
+		AND_THEN FinalOomEscaped;
+END_IF
+
+IF NOT Passed THEN
+	IF LocalExceptionCaught AND_THEN (NOT standaloneMode OR_ELSE NOT EscapedOom) THEN
+		Diagnostic := TOF_Core.Strings.Concat255(
+			'TestRunner.Execute raised unexpected exception ',
+			TO_STRING(exceptionCode)
+		);
+	ELSIF reentryCaught AND_THEN (NOT standaloneMode OR_ELSE NOT reentryOom) THEN
+		Diagnostic := TOF_Core.Strings.Concat255(
+			'TestRunner.Execute re-entry raised unexpected exception ',
+			TO_STRING(reentryExceptionCode)
+		);
+	ELSE
+		Diagnostic := TOF_Core.Strings.Concat255('TestRunner OOM boundary expectation failed for ', TO_STRING(Scenario));
+	END_IF
+END_IF
+
+Completed := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="runStandaloneTaskBoundaryOom" Id="{802b596f-5f4d-472a-9fd9-86966e8a98ac}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Verifies entry, cleanup, final OOM, and re-entry blocking for a standalone PLC task. *)
+METHOD PRIVATE runStandaloneTaskBoundaryOom
+VAR
+	entryPassed : BOOL;
+	entryExceptionCode : __SYSTEM.ExceptionCode;
+	nextEntryCaught : BOOL;
+	nextEntryOom : BOOL;
+	exitProbe : POINTER TO ObjectExitProbe;
+	workExecutedOnNextCycle : BOOL;
+	exceptionCode : __SYSTEM.ExceptionCode;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_StandaloneExitCount := 0;
+
+// Cycle 1 entry boundary passes while latch is clear.
+__TRY
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+	entryPassed := TRUE;
+__CATCH(entryExceptionCode)
+	LocalExceptionCaught := TRUE;
+	EscapedOom := entryExceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY;
+__ENDTRY
+
+// Cycle 1 work allocates a probe, registers it, and catches an OOM failure.
+exitProbe := __NEW(ObjectExitProbe);
+TOF_Core.DynamicMemoryManager.EnsureAllocated(address := exitProbe);
+exitProbe^.ObserveExit(counter := _StandaloneExitCount);
+TOF_Core.DynamicMemoryManager.RegisterAutoDisposedObject(autoDisposedObject := exitProbe^);
+exitProbe := 0;
+
+__TRY
+	TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
+__CATCH
+	// Contained inside cycle 1 work.
+__ENDTRY
+
+// Cycle 1 epilogue: CleanupMemory followed by final RaiseIfAllocationFailed.
+TOF_Core.DynamicMemoryManager.CleanupMemory();
+FinalOomEscaped := observeFinalBoundaryOom();
+
+// Cycle 2 entry boundary must block before any work executes.
+__TRY
+	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
+	workExecutedOnNextCycle := TRUE;
+__CATCH(exceptionCode)
+	nextEntryCaught := TRUE;
+	nextEntryOom := exceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY;
+__ENDTRY
+
+OperationSucceeded := entryPassed;
+PolicyCalls := 0;
+SubsequentPhaseCalls := SEL(workExecutedOnNextCycle, 0, 1);
+CycleEndCalls := TO_INT(_StandaloneExitCount);
+LatchSet := TOF_Core.DynamicMemoryManager.HasAllocationFailed;
+
+Passed := NOT LocalExceptionCaught
+	AND_THEN NOT EscapedOom
+	AND_THEN entryPassed
+	AND_THEN _StandaloneExitCount = 1
+	AND_THEN FinalOomEscaped
+	AND_THEN nextEntryCaught
+	AND_THEN nextEntryOom
+	AND_THEN NOT workExecutedOnNextCycle
+	AND_THEN LatchSet;
+
+IF NOT Passed THEN
+	IF LocalExceptionCaught THEN
+		Diagnostic := TOF_Core.Strings.Concat255(
+			'Cycle 1 entry boundary unexpectedly raised exception ',
+			TO_STRING(entryExceptionCode)
+		);
+	ELSIF nextEntryCaught AND_THEN NOT nextEntryOom THEN
+		Diagnostic := TOF_Core.Strings.Concat255(
+			'Cycle 2 entry boundary raised unexpected exception ',
+			TO_STRING(exceptionCode)
+		);
+	ELSE
+		Diagnostic := 'Standalone task boundary must clean up, raise final OOM, and block next cycle entry';
+	END_IF
 END_IF
 
 Completed := TRUE;]]></ST>

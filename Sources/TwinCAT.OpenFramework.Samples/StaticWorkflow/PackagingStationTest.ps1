@@ -60,7 +60,7 @@ function Wait-Observation([string] $Name, [string] $Expected, [int] $TimeoutMs =
         Start-Sleep -Milliseconds 25
     } while ($watch.ElapsedMilliseconds -lt $TimeoutMs)
 
-    throw "$scenario - $Name did not reach '$Expected'. Last value '$actual'. Diagnostic '$(Read-Text Diagnostic 255)'."
+    throw "$scenario - $Name did not reach '$Expected'. Last value '$actual'. Diagnostic '$(Read-Text DiagnosticMessage 255)'."
 }
 
 function Assert-Box([string] $Barcode, [string] $Result, [string] $Details, [bool] $Printed, [bool] $Rejected) {
@@ -69,7 +69,7 @@ function Assert-Box([string] $Barcode, [string] $Result, [string] $Details, [boo
     Assert-Value BoxDetails $Details (Read-Text BoxDetails)
     Assert-Value LabelPrinted $Printed (Read-Bool LabelPrinted)
     Assert-Value BoxRejected $Rejected (Read-Bool BoxRejected)
-    Assert-Value Diagnostic '' (Read-Text Diagnostic 255)
+    Assert-Value DiagnosticMessage '' (Read-Text DiagnosticMessage 255)
 }
 
 function Read-Offset([string] $Name) {

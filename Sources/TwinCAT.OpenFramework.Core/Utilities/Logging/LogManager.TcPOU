@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="LogManager" Id="{5168e535-223e-4560-9821-bca21a9b8561}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -28,15 +28,15 @@ calls, without reentry. Keep replaced logger and filter instances alive until th
 A filter shared by tasks must support concurrent ShouldLog calls and synchronize its own mutable state and
 rule updates. The assigned number describes numbering order, not backend delivery order. Total counters
 count cyclic requests accepted for filtering after the initial input guards. PassedFilter counters are
-incremented after the filter and fatal allocation checks, before calling the logger, regardless of its result.
+incremented after the filter passes, before calling the logger, regardless of its result.
 Message numbers use these post-filter counters and can have gaps in successfully written output. Exception logging
 accepts IReadOnlyException and reads borrowed diagnostics without transferring ownership. Backends may use
-exception references only during the call. A logger or filter invoked by LogManager must not call back into that manager, directly or indirectly, while handling
-the invocation. When such reentrant invocation occurs within the same cyclic task during filtering, backend
-logging, or ExecuteCurrentTaskLogger, LogManager bypasses the active filter, counters, and CurrentTaskLogger
-assignment and routes all categories directly to that task's built-in AdsLogger. Reentrant calls already inside
-the built-in AdsLogger return FALSE immediately to prevent infinite recursion. TryLog methods return
-FALSE on caught exceptions without logging them again. Counters retain increments already performed, and
+exception references only during the call. A logger or filter invoked by LogManager must not call back into that
+manager, directly or indirectly, while handling the invocation. When such reentrant invocation occurs within the
+same cyclic task during filtering, backend logging, or ExecuteCurrentTaskLogger, LogManager bypasses the active
+filter, counters, and CurrentTaskLogger assignment and routes all categories directly to that task's built-in
+AdsLogger. Reentrant calls already inside the built-in AdsLogger return FALSE immediately to prevent infinite
+recursion. TryLog methods return FALSE on caught exceptions without logging them again. Counters retain increments already performed, and
 backend side effects are not rolled back. A fatal allocation latch is not cleared; task boundaries must call
 RaiseIfAllocationFailed outside recoverable handlers. This restriction does not prohibit internal method calls used to
 expand aggregate exceptions.
@@ -57,14 +57,14 @@ VAR_INPUT
 END_VAR
 VAR_OUTPUT
 	//!<summary>Requests reaching filtering after the initial input guard.</summary>
-	TotalMessageCounter : ULINT;
+	TotalMessageCount : ULINT;
 	//!<summary>Requests passing filtering, counted before the logger call regardless of its result.</summary>
-	PassedFilterMessageCounter : ULINT;
+	PassedFilterMessageCount : ULINT;
 	
 	//!<summary>Requests reaching filtering, grouped by category.</summary>
-	TotalMessageByCategoryCounters : ARRAY [LOG_CATEGORY.DEBUG .. LOG_CATEGORY.CRITICAL_ERROR] OF ULINT;   
+	TotalMessageByCategoryCounts : ARRAY [LOG_CATEGORY.DEBUG .. LOG_CATEGORY.CRITICAL_ERROR] OF ULINT;   
 	//!<summary>Requests passing filtering by category, independent of logger success.</summary>
-	PassedFilterMessageByCategoryCounters : ARRAY [LOG_CATEGORY.DEBUG .. LOG_CATEGORY.CRITICAL_ERROR] OF ULINT;   
+	PassedFilterMessageByCategoryCounts : ARRAY [LOG_CATEGORY.DEBUG .. LOG_CATEGORY.CRITICAL_ERROR] OF ULINT;   
 END_VAR
 VAR
 	{attribute 'hide'} 
@@ -288,9 +288,7 @@ and backend side effects. Counter-lock acquisition failure returns FALSE. Counte
 retained. Logger receives a call-local number snapshot. The fatal allocation latch remains set;
 RaiseIfAllocationFailed must be called at the task boundary outside recoverable handlers. Uses
 CurrentTaskLogger; outside a valid cyclic task, returns FALSE before reading diagnostics, filtering, counter
-changes or backend calls. Returns FALSE when fatal allocation state is observed before work or after nested
-calls. After the filter, checks the latch before updating PassedFilter counters or calling the logger. The
-latch remains set for the caller's task boundary.
+changes or backend calls.
 </description>
 <param name="error">Error snapshot to log; an invalid reference is ignored.</param>
 <param name="topic1">Optional filter topic used only by Filter.ShouldLog; not forwarded to logger backends.</param>
@@ -326,7 +324,6 @@ END_VAR]]></Declaration>
 
 	IF taskIndex < 1
 		OR_ELSE taskIndex > System.TASK_COUNT
-		OR_ELSE DynamicMemoryManager.HasAllocationFailed
 		OR_ELSE NOT __ISVALIDREF(error)
 	THEN
 		RETURN;
@@ -345,10 +342,6 @@ END_VAR]]></Declaration>
 
 		_InDefaultLogger[taskIndex] := FALSE;
 		inDefaultLogger := FALSE;
-
-		IF DynamicMemoryManager.HasAllocationFailed THEN
-			TryLogError := FALSE;
-		END_IF
 
 		RETURN;
 	END_IF
@@ -372,7 +365,6 @@ END_VAR]]></Declaration>
 	passedFilter := _Filter = 0 OR_ELSE _Filter.ShouldLog(category := category, topics := topics);
 
 	IF passedFilter
-		AND_THEN NOT DynamicMemoryManager.HasAllocationFailed
 		AND_THEN tryRecordPassedFilterMessage(
 			category := category,
 			sequentialNumber => sequentialNumber,
@@ -403,10 +395,6 @@ END_VAR]]></Declaration>
 
 	_ActiveCallDepth[taskIndex] := _ActiveCallDepth[taskIndex] - 1;
 	depthIncremented := FALSE;
-
-	IF DynamicMemoryManager.HasAllocationFailed THEN
-		TryLogError := FALSE;
-	END_IF
 __CATCH
 	IF inDefaultLogger THEN
 		_InDefaultLogger[taskIndex] := FALSE;
@@ -436,9 +424,6 @@ FALSE. Counter increments already made are retained. Logger
 receives a call-local number snapshot. The fatal allocation latch remains set; RaiseIfAllocationFailed must be
 called at the task boundary outside recoverable handlers. Uses CurrentTaskLogger; outside a valid cyclic
 task, returns FALSE before reading diagnostics, filtering, counter changes or backend calls.
-Returns FALSE when fatal allocation state is observed before work or after nested calls. Checks the latch
-after reading the exception class name and before calling the filter, then again before updating PassedFilter
-counters or calling the logger. The latch remains set for the caller's task boundary.
 </description>
 <param name="exception">Exception view to read; null is ignored.</param>
 <param name="severity">Severity used to select the log category.</param>
@@ -476,7 +461,6 @@ END_VAR]]></Declaration>
 
 	IF taskIndex < 1
 		OR_ELSE taskIndex > System.TASK_COUNT
-		OR_ELSE DynamicMemoryManager.HasAllocationFailed
 		OR_ELSE exception = 0
 	THEN
 		RETURN;
@@ -495,10 +479,6 @@ END_VAR]]></Declaration>
 
 		_InDefaultLogger[taskIndex] := FALSE;
 		inDefaultLogger := FALSE;
-
-		IF DynamicMemoryManager.HasAllocationFailed THEN
-			TryLogException := FALSE;
-		END_IF
 
 		RETURN;
 	END_IF
@@ -522,60 +502,52 @@ END_VAR]]></Declaration>
 	depthIncremented := TRUE;
 
 	topics[0] := TO_WSTRING(loggedException.ClassName);
+	topics[1] := topic1;
+	topics[2] := topic2;
+	topics[3] := topic3;
+	topics[4] := topic4;
 
-	IF NOT DynamicMemoryManager.HasAllocationFailed THEN
-		topics[1] := topic1;
-		topics[2] := topic2;
-		topics[3] := topic3;
-		topics[4] := topic4;
+	passedFilter := _Filter = 0 OR_ELSE _Filter.ShouldLog(category := category, topics := topics);
 
-		passedFilter := _Filter = 0 OR_ELSE _Filter.ShouldLog(category := category, topics := topics);
+	IF passedFilter
+		AND_THEN tryRecordPassedFilterMessage(
+			category := category,
+			sequentialNumber => sequentialNumber,
+			categoryNumber => categoryNumber
+		)
+	THEN
+		IF _TaskLoggers[taskIndex] = 0 THEN
+			_InDefaultLogger[taskIndex] := TRUE;
+			inDefaultLogger := TRUE;
+		END_IF
 
-		IF passedFilter
-			AND_THEN NOT DynamicMemoryManager.HasAllocationFailed
-			AND_THEN tryRecordPassedFilterMessage(
-				category := category,
-				sequentialNumber => sequentialNumber,
-				categoryNumber => categoryNumber
-			)
-		THEN
-			IF _TaskLoggers[taskIndex] = 0 THEN
-				_InDefaultLogger[taskIndex] := TRUE;
-				inDefaultLogger := TRUE;
-			END_IF
+		CASE MessageNumberFormat OF
+			LOG_MESSAGE_NUMBER_FORMAT.NONE:
+				TryLogException := selectedLogger.TryLogException(exception := loggedException, severity := severity);
 
-			CASE MessageNumberFormat OF
-				LOG_MESSAGE_NUMBER_FORMAT.NONE:
-					TryLogException := selectedLogger.TryLogException(exception := loggedException, severity := severity);
+			LOG_MESSAGE_NUMBER_FORMAT.SEQUENTIAL:
+				TryLogException := selectedLogger.TryLogException(
+					exception := loggedException,
+					severity := severity,
+					messageNumber := sequentialNumber
+				);
 
-				LOG_MESSAGE_NUMBER_FORMAT.SEQUENTIAL:
-					TryLogException := selectedLogger.TryLogException(
-						exception := loggedException,
-						severity := severity,
-						messageNumber := sequentialNumber
-					);
+			LOG_MESSAGE_NUMBER_FORMAT.SEQUENTIAL_BY_CATEGORY:
+				TryLogException := selectedLogger.TryLogException(
+					exception := loggedException,
+					severity := severity,
+					messageNumber := categoryNumber
+				);
+		END_CASE
 
-				LOG_MESSAGE_NUMBER_FORMAT.SEQUENTIAL_BY_CATEGORY:
-					TryLogException := selectedLogger.TryLogException(
-						exception := loggedException,
-						severity := severity,
-						messageNumber := categoryNumber
-					);
-			END_CASE
-
-			IF inDefaultLogger THEN
-				_InDefaultLogger[taskIndex] := FALSE;
-				inDefaultLogger := FALSE;
-			END_IF
+		IF inDefaultLogger THEN
+			_InDefaultLogger[taskIndex] := FALSE;
+			inDefaultLogger := FALSE;
 		END_IF
 	END_IF
 
 	_ActiveCallDepth[taskIndex] := _ActiveCallDepth[taskIndex] - 1;
 	depthIncremented := FALSE;
-
-	IF DynamicMemoryManager.HasAllocationFailed THEN
-		TryLogException := FALSE;
-	END_IF
 __CATCH
 	IF inDefaultLogger THEN
 		_InDefaultLogger[taskIndex] := FALSE;
@@ -601,9 +573,7 @@ counters and backend side effects. Counter-lock acquisition failure returns FALS
 made are retained. Logger receives a call-local number snapshot. The fatal allocation latch remains set;
 RaiseIfAllocationFailed must be called at the task boundary outside recoverable handlers. Uses
 CurrentTaskLogger; outside a valid cyclic task, returns FALSE before reading diagnostics, filtering, counter
-changes or backend calls. Returns FALSE when fatal allocation state is observed before work or after nested
-calls. After the filter, checks the latch before updating PassedFilter counters or calling the logger. The
-latch remains set for the caller's task boundary.
+changes or backend calls.
 </description>
 <param name="message">Diagnostic text borrowed read-only for this call.</param>
 <param name="category">Category used for filtering, counters and logger output.</param>
@@ -642,7 +612,6 @@ END_VAR]]></Declaration>
 
 	IF taskIndex < 1
 		OR_ELSE taskIndex > System.TASK_COUNT
-		OR_ELSE DynamicMemoryManager.HasAllocationFailed
 		OR_ELSE message = WideStrings.EMPTY
 	THEN
 		RETURN;
@@ -661,10 +630,6 @@ END_VAR]]></Declaration>
 
 		_InDefaultLogger[taskIndex] := FALSE;
 		inDefaultLogger := FALSE;
-
-		IF DynamicMemoryManager.HasAllocationFailed THEN
-			TryLogMessage := FALSE;
-		END_IF
 
 		RETURN;
 	END_IF
@@ -687,7 +652,6 @@ END_VAR]]></Declaration>
 	passedFilter := _Filter = 0 OR_ELSE _Filter.ShouldLog(category := category, topics := topics);
 
 	IF passedFilter
-		AND_THEN NOT DynamicMemoryManager.HasAllocationFailed
 		AND_THEN tryRecordPassedFilterMessage(
 			category := category,
 			sequentialNumber => sequentialNumber,
@@ -726,10 +690,6 @@ END_VAR]]></Declaration>
 
 	_ActiveCallDepth[taskIndex] := _ActiveCallDepth[taskIndex] - 1;
 	depthIncremented := FALSE;
-
-	IF DynamicMemoryManager.HasAllocationFailed THEN
-		TryLogMessage := FALSE;
-	END_IF
 __CATCH
 	IF inDefaultLogger THEN
 		_InDefaultLogger[taskIndex] := FALSE;
@@ -764,10 +724,10 @@ END_IF
 lockHeld := TRUE;
 
 __TRY
-	PassedFilterMessageCounter := PassedFilterMessageCounter + 1;
-	PassedFilterMessageByCategoryCounters[category] := PassedFilterMessageByCategoryCounters[category] + 1;
-	sequentialNumber := PassedFilterMessageCounter;
-	categoryNumber := PassedFilterMessageByCategoryCounters[category];
+	PassedFilterMessageCount := PassedFilterMessageCount + 1;
+	PassedFilterMessageByCategoryCounts[category] := PassedFilterMessageByCategoryCounts[category] + 1;
+	sequentialNumber := PassedFilterMessageCount;
+	categoryNumber := PassedFilterMessageByCategoryCounts[category];
 	tryRecordPassedFilterMessage := TRUE;
 __CATCH
 	tryRecordPassedFilterMessage := FALSE;
@@ -795,8 +755,8 @@ END_IF
 lockHeld := TRUE;
 
 __TRY
-	TotalMessageCounter := TotalMessageCounter + 1;
-	TotalMessageByCategoryCounters[category] := TotalMessageByCategoryCounters[category] + 1;
+	TotalMessageCount := TotalMessageCount + 1;
+	TotalMessageByCategoryCounts[category] := TotalMessageByCategoryCounts[category] + 1;
 	tryRecordTotalMessage := TRUE;
 __CATCH
 	tryRecordTotalMessage := FALSE;

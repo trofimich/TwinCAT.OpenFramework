@@ -28,7 +28,7 @@ These tags describe the storage representation. Text conversions use the encodin
    * `Release` frees owned dynamic memory when `IsMemoryOwner` is `TRUE` (calling `FB_exit` on `Object` instances when needed) and then calls `Reset`.
 5. **Errors & Running Out of Memory**:
    * Regular methods (without `Try`) may throw exceptions such as `GenericConversionNotSupportedException` or `ArgumentOutOfRangeException`. Wrap them in `__TRY -> __CATCH` if you want to handle those errors.
-   * `Try*` methods never throw — they catch errors and return `FALSE`. If dynamic memory runs out, they respect the global out-of-memory flag (`DynamicMemoryManager.HasAllocationFailed`) without clearing it and still return `FALSE` (the end-of-cycle `RaiseIfAllocationFailed()` check stops the task safely).
+   * `Try*` methods never throw — they catch errors and return `FALSE` without clearing the global out-of-memory latch. If dynamic memory runs out during a `Try*` call, the caught allocation failure returns `FALSE`, while the task-boundary `DynamicMemoryManager.RaiseIfAllocationFailed()` checks stop the task safely.
 
 ---
 

@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="QueuedLogger" Id="{b2c6c979-01fa-442b-855a-08f1c69ad0aa}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -45,7 +45,7 @@ VAR
 	_Queue : ARRAY [0..MAX(UINT#1, Parameters.QUEUED_LOGGER_CAPACITY) - 1] OF QUEUED_LOG_MESSAGE;
 	_ReadIndex : UDINT;
 	_WriteIndex : UDINT;
-	_Count : UDINT;
+	_QueueCount : UDINT;
 
 	_CurrentMessage : QUEUED_LOG_MESSAGE;
 	{attribute 'hide'}
@@ -128,9 +128,8 @@ the lock and copied into owner-only storage, then forwarded without the lock. Ba
 increments FailedDeliveryCount once without retrying the record or logging another error. Backend Execute
 failures and enqueue rejections are excluded. Backend must borrow the record only for the call and must not
 reenter this wrapper. Concurrent producers may refill released slots. Does not guarantee durable output or a
-fixed execution time; backend and lock latency still apply. Backend Execute still advances cleanup. Observed
-fatal allocation state stops further dequeue/delivery, including after a contained backend failure; the task
-boundary remains responsible for the fatal raise.
+fixed execution time; backend and lock latency still apply. Backend Execute still advances cleanup. Terminal
+allocation state is preserved; the task boundary remains responsible for the fatal raise.
 </description>
 *)
 METHOD Execute
@@ -162,7 +161,7 @@ __TRY
 	batchLimit := TO_UDINT(
 		SEL(_MaxMessagesPerExecute = 0, _MaxMessagesPerExecute, Parameters.QUEUED_LOGGER_CAPACITY)
 	);
-	messagesToProcess := MIN(_Count, batchLimit);
+	messagesToProcess := MIN(_QueueCount, batchLimit);
 	_QueueLock.Leave();
 	lockHeld := FALSE;
 
@@ -172,16 +171,7 @@ __TRY
 		// Backend failure must not escape or trigger recursive diagnostics.
 	__ENDTRY
 
-	IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-		RETURN;
-	END_IF
-
 	FOR i := 1 TO messagesToProcess DO
-
-		IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-			RETURN;
-		END_IF
-
 		IF NOT _QueueLock.Enter() THEN
 			RETURN;
 		END_IF
@@ -194,12 +184,11 @@ __TRY
 			_ReadIndex := 0;
 		END_IF
 
-		_Count := _Count - 1;
+		_QueueCount := _QueueCount - 1;
 		_QueueLock.Leave();
 		lockHeld := FALSE;
 
 		__TRY
-
 			IF _CurrentMessage.HasMessageNumber THEN
 				delivered := _Backend.TryLogMessage(
 					category := _CurrentMessage.Category,
@@ -212,23 +201,13 @@ __TRY
 					message := _CurrentMessage.Message
 				);
 			END_IF
-
 		__CATCH
 			delivered := FALSE;
 		__ENDTRY
 
-		IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-			delivered := FALSE;
-		END_IF
-
 		IF NOT delivered AND_THEN _FailedDeliveryCount < TOF_Core.UnsignedInt64.MAX_VALUE THEN
 			_FailedDeliveryCount := _FailedDeliveryCount + 1;
 		END_IF
-
-		IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-			RETURN;
-		END_IF
-
 	END_FOR
 
 __CATCH
@@ -241,11 +220,10 @@ __ENDTRY]]></ST>
     </Method>
     <Property Name="FailedDeliveryCount" Id="{e941ff7a-fc15-4ef1-9c3b-f0b926f0c9ca}">
       <Declaration><![CDATA[(*!
-<summary>Counts dequeued records whose delivery failed or observed terminal allocation state.</summary>
+<summary>Counts dequeued records whose delivery failed.</summary>
 <description>
 Read from the owner task, or with application-level synchronization against Execute. Updated only by
-owner-task Execute. A contained terminal allocation failure counts as a failed attempt even if a hostile
-backend returned TRUE. Starts at zero and saturates at UnsignedInt64.MAX_VALUE; no reset is provided. Excludes
+owner-task Execute. Starts at zero and saturates at UnsignedInt64.MAX_VALUE; no reset is provided. Excludes
 enqueue rejection and backend Execute errors. A failed attempt may have produced partial output; successful
 acceptance does not guarantee durable storage.
 </description>
@@ -336,7 +314,7 @@ PROPERTY PendingMessageCount : DINT]]></Declaration>
           <ST><![CDATA[PendingMessageCount := -1;
 
 IF _QueueLock.Enter() THEN
-	PendingMessageCount := TO_DINT(_Count);
+	PendingMessageCount := TO_DINT(_QueueCount);
 	_QueueLock.Leave();
 END_IF]]></ST>
         </Implementation>
@@ -363,8 +341,6 @@ PROPERTY SelfSize : ULINT]]></Declaration>
 Copies source and local timestamp into the text using ERROR.ToString. Retains no reference to ERROR. Returns
 FALSE for an invalid reference, failed admission or caught formatting exception. Does not clear terminal
 allocation state.
-Returns FALSE when fatal allocation state is observed before work or after nested calls. The latch remains
-set for the caller's task boundary; already accepted or emitted records are not rolled back.
 </description>
 <param name="error">Live error formatted during this call.</param>
 <param name="messageNumber">Optional number copied with the formatted message.</param>
@@ -379,11 +355,6 @@ VAR
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[__TRY
-
-	IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-		RETURN;
-	END_IF
-
 	IF NOT __ISVALIDREF(error) THEN
 		RETURN;
 	END_IF
@@ -401,11 +372,6 @@ END_VAR]]></Declaration>
 		message := message,
 		messageNumber := messageNumber
 	);
-
-	IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-		TryLogError := FALSE;
-	END_IF
-
 __CATCH
 	TryLogError := FALSE;
 __ENDTRY]]></ST>
@@ -420,8 +386,6 @@ the supplied optional request number. Stops on the first failure; already accept
 FALSE may mean partial admission. Concurrent callers may interleave aggregate entries. Empty aggregates are
 formatted as ordinary exceptions. Input graphs must be valid and acyclic. No exception reference or clone is
 retained; terminal allocation state is preserved.
-Returns FALSE when fatal allocation state is observed before work or after nested calls. The latch remains
-set for the caller's task boundary; already accepted or emitted records are not rolled back.
 </description>
 <param name="exception">Live, acyclic exception graph borrowed for formatting.</param>
 <param name="severity">Severity used to choose the queued category.</param>
@@ -441,11 +405,6 @@ VAR
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[__TRY
-
-	IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-		RETURN;
-	END_IF
-
 	IF exception = 0 THEN
 		RETURN;
 	END_IF
@@ -454,19 +413,8 @@ END_VAR]]></Declaration>
 		innerExceptionCount := aggregateException.InnerExceptionCount;
 	END_IF
 
-	IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-		RETURN;
-	END_IF
-
 	IF innerExceptionCount > 0 THEN
-
 		FOR i := 0 TO TO_DINT(innerExceptionCount) - 1 DO
-
-			IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-				TryLogException := FALSE;
-				RETURN;
-			END_IF
-
 			IF NOT THIS^.TryLogException(
 				exception := aggregateException.GetInnerException(index := i),
 				severity := severity,
@@ -475,12 +423,6 @@ END_VAR]]></Declaration>
 			THEN
 				RETURN;
 			END_IF
-
-			IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-				TryLogException := FALSE;
-				RETURN;
-			END_IF
-
 		END_FOR
 
 		TryLogException := TRUE;
@@ -492,11 +434,6 @@ END_VAR]]></Declaration>
 			messageNumber := messageNumber
 		);
 	END_IF
-
-	IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-		TryLogException := FALSE;
-	END_IF
-
 __CATCH
 	TryLogException := FALSE;
 __ENDTRY]]></ST>
@@ -509,8 +446,6 @@ __ENDTRY]]></ST>
 Borrows inputs only for this call; the caller must keep them stable while copied. Returns FALSE before
 configuration, at capacity, on lock failure or on a caught exception. Commits the entry only after copying its
 contents. Does not call the backend or allocate text storage.
-Returns FALSE when fatal allocation state is observed before work or after nested calls. The latch remains
-set for the caller's task boundary; already accepted or emitted records are not rolled back.
 </description>
 <param name="category">Category copied into the queued record.</param>
 <param name="message">Text copied into owned queue storage.</param>
@@ -531,18 +466,13 @@ VAR
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[__TRY
-
-	IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-		RETURN;
-	END_IF
-
 	IF NOT _QueueLock.Enter() THEN
 		RETURN;
 	END_IF
 
 	lockHeld := TRUE;
 
-	IF _OwnerTaskIndex <> 0 AND_THEN _Count < Parameters.QUEUED_LOGGER_CAPACITY THEN
+	IF _OwnerTaskIndex <> 0 AND_THEN _QueueCount < Parameters.QUEUED_LOGGER_CAPACITY THEN
 		_Queue[_WriteIndex].Message := message;
 		_Queue[_WriteIndex].Category := category;
 		_Queue[_WriteIndex].HasMessageNumber := __ISVALIDREF(messageNumber);
@@ -557,17 +487,12 @@ END_VAR]]></Declaration>
 			_WriteIndex := 0;
 		END_IF
 
-		_Count := _Count + 1;
+		_QueueCount := _QueueCount + 1;
 		TryLogMessage := TRUE;
 	END_IF
 
 	_QueueLock.Leave();
 	lockHeld := FALSE;
-
-	IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-		TryLogMessage := FALSE;
-	END_IF
-
 __CATCH
 	IF lockHeld THEN
 		_QueueLock.Leave();

@@ -1,5 +1,24 @@
 # Tasks and FileSystem: current decisions
 
+<a id="tasks-fs-loggers-naming-alignment-2026-12-30"></a>
+
+## 2026-12-30. Naming contract alignment (`Tasks`, `FileSystem`, `Loggers`)
+
+With owner approval (2026-12-30), breaking API renames were applied across `TOF_Tasks`, `TOF_FileSystem`, and
+`TOF_Loggers` (preserving existing GUIDs and runtime behavior):
+
+- **`Tasks` (`TOF_Tasks`)**: `TaskStopReason` `BOOL` properties `ExternalCancel` -> `CancelledExternally`,
+  `Failure` -> `Failed`, and `InternalAbort` -> `AbortedInternally`.
+- **`FileSystem` (`TOF_FileSystem`)**: `ReadString255FromFile.ReadString` -> `ResultString`;
+  `ReadBytesFromFile` `ActuallyReadBytes`/`BytesCountToRead` -> `BytesRead`/`ByteCountToRead`;
+  `WriteBytesToFile` `ActuallyWrittenBytes`/`BytesCountToWrite` -> `BytesWritten`/`ByteCountToWrite`;
+  `LoadFile.LoadedBytesCount` -> `LoadedByteCount`; `FileContentManager.Enqueue(fileHandleTask)` -> `(fileContentTask)`;
+  internal `IFileContentManagerBinding.ClearFileBinding` -> `ClearFileContentManager`.
+- **`Loggers` (`TOF_Loggers`)**: `SimpleTextFileLogger.RequestReset` -> `Reset`;
+  `Parameters.MAX_PENDING_LOG_MESSAGES` -> `SIMPLE_TEXT_FILE_LOGGER_MAX_PENDING_MESSAGES`.
+
+Compatibility (breaking change): external callers and subclasses must update references and rebuild.
+
 <a id="timers-ltime-and-specialized-timers-2026-12-27"></a>
 
 ## 2026-12-27. Migrating `TOF_Timers` to `LTIME`, introducing `ITimer` / `Timer` hierarchy, and adding four specialized timers

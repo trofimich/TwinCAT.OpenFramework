@@ -1,5 +1,28 @@
 # Testing and result publication over ADS
 
+<a id="testing-naming-alignment-2026-12-30"></a>
+
+## 2026-12-30. Naming contract alignment (`TOF_Testing`)
+
+With owner approval (2026-12-30), breaking naming alignments were applied across `TOF_Testing` (preserving existing
+object and member GUIDs and runtime behavior):
+
+- Renamed folder `TestElements\Tests\MultyCycleTest\` -> `TestElements\Tests\MultiCycleTest\`.
+- Aligned 7 typed assertion contexts and `Assertions.That*` entry points with IEC type names:
+  `LongReal`/`ThatLongReal` -> `LReal`/`ThatLReal`, `LongTime`/`ThatLongTime` -> `LTime`/`ThatLTime`,
+  `LongDate`/`ThatLongDate` -> `LDate`/`ThatLDate`, `DateTime`/`ThatDateTime` -> `DateAndTime`/`ThatDateAndTime`,
+  `LongDateTime`/`ThatLongDateTime` -> `LDateAndTime`/`ThatLDateAndTime`,
+  `LongTimeOfDay`/`ThatLongTimeOfDay` -> `LTimeOfDay`/`ThatLTimeOfDay`, and
+  `WideString`/`ThatWideString` -> `WString`/`ThatWString`.
+- `ITestReporter` parameters `totalTests`/`passedTests`/`failedTests`/`skippedTests` ->
+  `totalTestCount`/`passedCount`/`failedCount`/`skippedCount`; `TestRunner` properties
+  `TotalTests`/`PassedTests`/`FailedTests`/`SkippedTests` -> `TotalTestCount`/`PassedCount`/`FailedCount`/`SkippedCount`.
+- `TestCase.Elapsed` -> `ElapsedDuration`; internal `AssertionContext.Prepare` -> `PrepareContext`.
+- **Retained**: `TestCase.Assert` is intentionally kept unchanged as the fluent assertion DSL entry point.
+
+Compatibility (breaking change): external test suites and custom `ITestReporter` implementations must update references
+and rebuild.
+
 <a id="ads-confirmed-run-id-2026-11-30"></a>
 
 ## 2026-11-30. Identification of the requested run
@@ -195,3 +218,20 @@ are not added.
 XML `Id` attributes, folders, parameter names, behavior, and diagnostics are preserved. External callers and tests
 must migrate to the new names and rebuild. Historical entries above (2026-12-18) retain the names in effect at
 that date.
+
+<a id="test-runner-task-boundary-oom-2026-12-30"></a>
+
+## 2026-12-30. `TestRunner.Execute` task-boundary OOM ownership
+
+With owner approval, `TOF_Testing` aligned with the task-boundary OOM model:
+
+- **`TestRunner.Execute(cleanupTaskMemory := TRUE)`** owns the full task boundary: calls
+  `DynamicMemoryManager.RaiseIfAllocationFailed()` outside recoverable handlers at entry before work, executes the
+  cycle, runs `DynamicMemoryManager.CleanupMemory()`, and calls `RaiseIfAllocationFailed()` again as the final
+  action.
+- **`TestRunner.Execute(cleanupTaskMemory := FALSE)`** delegates both entry and final `RaiseIfAllocationFailed()`
+  checks as well as `CleanupMemory()` to the host (e.g. `AutomationRunner` or a standalone task loop).
+  **Replaced prior guarantee:** previously `cleanupTaskMemory := FALSE` still called `RaiseIfAllocationFailed()`
+  inside `TestRunner.Execute`.
+- Internal `RaiseIfAllocationFailed()` polling in `TestCase.Execute`, `TestServices.FormatCaughtException`, and
+  `TestRunner.Reset` was removed.

@@ -32,7 +32,7 @@ it does not equal the raw EtherCAT packet size.
 | EL3356/EL3356-0010 | One-channel INT32 load: Status Tx 0x1A00, Value Tx 0x1A01, Control Rx 0x1600 | Keep both input PDOs enabled and link Status and Value separately. REAL load, voltage mode and optional filter/timestamp PDOs are separate images. |
 | EL3403 | Three specialized phase channels plus terminal Status | Map phase status and the separate terminal Status PDO 0x1A03. |
 | EL3413/EL3433 | Three phase channels plus Auxiliary | Map phase status, auxiliary Tx 0x1A03 and selectors Rx 0x1603. |
-| Serial EL/EP models | 16-bit status/control plus 22-byte payload in each direction | Larger buffers and 9-bit modes are outside the model. Configure the electrical interface separately. |
+| Serial EL/EP models (`EL6001`, `EL6002`, `EL6021`, `EL6022`, `EP6001_0002`, `EP6002_0002`) | Shared `SERIAL_22BYTE_CHANNEL` (16-bit status/control plus 22-byte payload in each direction) | Replaces the former identical `EL6001_CHANNEL` / `EL6002_CHANNEL` / `EL6021_CHANNEL` / `EL6022_CHANNEL` structs. Larger buffers and 9-bit modes are outside the model. Configure the electrical interface separately. |
 
 These models list only the main fields used by the library, not every optional PDO
 listed in Beckhoff's ESI XML file. Check your exact terminal revision, firmware, and ESI

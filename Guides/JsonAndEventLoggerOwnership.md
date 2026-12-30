@@ -12,11 +12,11 @@ an instance again from inside its own callback. `Try` methods catch normal runti
 and return `FALSE`, but they cannot make cross-task access or recursive callbacks on the
 same instance safe.
 
-Assign each program below to its matching PLC task. Every task must also run
-end-of-cycle exception cleanup (`ExceptionManager.Cleanup()`,
-`DynamicMemoryManager.CleanupMemory()`) and call
+Assign each program below to its matching PLC task. Every standalone task must call
 `DynamicMemoryManager.RaiseIfAllocationFailed()` outside `__TRY`/`__CATCH` recovery
-blocks (`AutomationRunner` handles this automatically if you use it).
+blocks at task entry and as the final action after end-of-cycle exception cleanup
+(`ExceptionManager.Cleanup()`, `DynamicMemoryManager.CleanupMemory()`)
+(`AutomationRunner` handles both boundaries and cleanup automatically if you use it).
 
 Use `AutomaticJsonSerializer` for a typed PLC data snapshot. Use the serialization
 reader and writer for a component's explicit `ISerializable` contract.
@@ -56,10 +56,10 @@ END_VAR
 
 IF serializeRequested THEN
     serializeRequested := FALSE;
-    jsonValid := serializer.TrySerialize(
+    jsonValid := serializer.TrySerializeStructure(
         sourceStructure := snapshot,
         extender := 0,
-        targetJson := json,
+        targetDocument := json,
         jsonSize => jsonSize);
 END_IF
 ```
@@ -80,10 +80,10 @@ END_VAR
 
 IF serializeRequested THEN
     serializeRequested := FALSE;
-    jsonValid := serializer.TrySerialize(
+    jsonValid := serializer.TrySerializeStructure(
         sourceStructure := snapshot,
         extender := 0,
-        targetJson := json,
+        targetDocument := json,
         jsonSize => jsonSize);
 END_IF
 ```
@@ -91,7 +91,7 @@ END_IF
 In the code above, both `PRG_ControlJson` and `PRG_DiagnosticsJson` use the same local
 variable names, but they are completely separate instances in separate tasks. Only read
 the output JSON when `jsonValid` is `TRUE` (`jsonSize` includes the trailing null byte).
-If `TrySerialize` returns `FALSE`, the output buffer may be half-written and must not be
+If `TrySerializeStructure` returns `FALSE`, the output buffer may be half-written and must not be
 used.
 
 Having separate serializers does not automatically protect shared PLC data. If the
@@ -112,7 +112,7 @@ For example, while `outerSerializer` is inside `WritePrefix`:
 | Callback action | Contract |
 | --- | --- |
 | Write the prefix through the supplied SAX writer | Supported |
-| Call Serialize/TrySerialize or Deserialize/TryDeserialize on `outerSerializer` | Not allowed (the same serializer is already busy) |
+| Call SerializeStructure/TrySerializeStructure or DeserializeStructure/TryDeserializeStructure on `outerSerializer` | Not allowed (the same serializer is already busy) |
 | Read `outerSerializer.DecimalPlaces` or call `SetDecimalPlaces` | Not allowed while serialization is running |
 | Convert an independent structure with `nestedSerializer` and a separate buffer | Supported if that serializer is idle and belongs to this task |
 

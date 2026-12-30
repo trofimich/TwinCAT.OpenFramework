@@ -136,7 +136,6 @@ IF _RemainingExecutionTime <> TOF_Core.LongTimes.MIN_VALUE THEN
 	END_IF
 END_IF
 
-TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 TOF_Core.Exceptions.ThrowTimeout(
 	sourceNamespaceName := NamespaceName,
 	sourceClassName := ClassName,
@@ -200,7 +199,7 @@ __TRY
 				_CancelReason := "";
 				_HaltReason := "";
 				_FirstRunStepPending := FALSE;
-				_VariableStorage.Restore();
+				_VariableStorage.RestoreInitialValues();
 				transitionToState(newState := WORKFLOW_ELEMENT_STATE.PASSIVE_READY);
 			END_IF
 
@@ -248,7 +247,6 @@ loopControl := exchangeLoopControlReason(reason := ACTIVITY_COMPLETION_REASON.NO
 CASE runningState OF
 	ACTIVITY_RUNNING_STATE.WORK_COMPLETED:
 		IF loopControl <> ACTIVITY_COMPLETION_REASON.NORMAL THEN
-			TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 
 			IF NOT __QUERYINTERFACE(_ParentActivity, parentExclusiveComposite) THEN
 				throwInvalidLoopControlPath(
@@ -259,7 +257,6 @@ CASE runningState OF
 			END_IF
 
 			parentExclusiveComposite.ReceiveChildLoopControl(childActivity := THIS^, reason := loopControl);
-			TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 		END_IF
 
 		transitionToState(newState := WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED);
@@ -387,7 +384,7 @@ Records FailError, invokes OnFail and OnFailing, transitions to ACTIVE_FAILING o
 
 Clones static native exception wrappers before invoking ToError or OnFail so nested exceptions cannot
 overwrite the original payload. When already in ACTIVE_FAILING, a secondary exception inside OnFailing forces
-PASSIVE_FAILED and propagates. Preserves terminal allocation failure priority before rethrowing.
+PASSIVE_FAILED and propagates. Any fatal allocation failure remains latched for the outer task boundary.
 
 exceptionCode — Caught system exception code.
 catchPointPOUName — Method name where the exception was caught.
@@ -423,7 +420,6 @@ exception := CaptureExecutionException(
 );
 
 IF alreadyFailing THEN
-	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 	TOF_Core.ExceptionManager.Throw(exception := exception);
 	RETURN;
 END_IF
@@ -434,12 +430,10 @@ __CATCH
 	// Preserve the original failure if the immediate cleanup hook throws.
 __ENDTRY
 
-TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 
 __TRY
 	failingState := OnFailing(startFailing := TRUE);
 __CATCH(failingExceptionCode)
-	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 	transitionToState(newState := WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED);
 	exception := CaptureExecutionException(
 		exceptionCode := failingExceptionCode,
@@ -447,12 +441,10 @@ __CATCH(failingExceptionCode)
 		catchPointPosition := __POSITION(),
 		fallbackMessage := FALLBACK_MESSAGE
 	);
-	TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 	TOF_Core.ExceptionManager.Throw(exception := exception);
 	RETURN;
 __ENDTRY
 
-TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 
 IF failingState = ACTIVITY_FAILING_STATE.WORK_IN_PROGRESS THEN
 	transitionToState(newState := WORKFLOW_ELEMENT_STATE.ACTIVE_FAILING);
@@ -697,9 +689,7 @@ VAR
 	parallelActivity : IParallelActivity;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
-
-child := THIS^;
+        <ST><![CDATA[child := THIS^;
 
 IF reason <> ACTIVITY_COMPLETION_REASON.EXIT_LOOP AND_THEN reason <> ACTIVITY_COMPLETION_REASON.NEXT_ITERATION THEN
 	throwInvalidLoopControlPath(ancestor := child, detail := "Expected EXIT_LOOP or NEXT_ITERATION");
@@ -962,9 +952,7 @@ VAR
 	message : WSTRING(255);
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
-
-leafName := Name;
+        <ST><![CDATA[leafName := Name;
 
 IF leafName = "" THEN
 	leafName := TO_WSTRING(ClassName);
@@ -1046,8 +1034,7 @@ END_IF]]></ST>
 The first local binding wins. On a miss, the parent activity owns the rest of the lookup. A root activity
 queries its associated workflow. A custom parent may implement its own policy through TryGetVariable.
 Returns FALSE when resolution fails or a nested call raises an exception. Use the output only when TRUE is
-returned. Does not propagate exceptions or clear terminal allocation state. A latched allocation failure returns FALSE
-without entering further lookup callbacks, including when a nested callback contained the allocation exception.
+returned. Does not propagate exceptions or clear terminal allocation state.
 </description>
 <param name="name">ASCII case-insensitive variable name to look up.</param>
 <param name="variable">Resolved variable value when TRUE is returned.</param>
@@ -1060,14 +1047,10 @@ VAR_OUTPUT
 	variable : TOF_Core.GENERIC_VALUE;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-	RETURN;
-END_IF
+        <ST><![CDATA[__TRY
+	TryGetVariable := _VariableStorage.TryGetVariable(name := name, variable => variable);
 
-__TRY
-	TryGetVariable := _VariableStorage.TryGetLocalVariable(name := name, variable => variable);
-
-	IF NOT TryGetVariable AND_THEN NOT TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
+	IF NOT TryGetVariable THEN
 		IF _ParentActivity <> 0 THEN
 			TryGetVariable := _ParentActivity.TryGetVariable(name := name, variable => variable);
 		ELSIF _Workflow <> 0 THEN
@@ -1076,11 +1059,7 @@ __TRY
 	END_IF
 __CATCH
 	TryGetVariable := FALSE;
-__ENDTRY
-
-IF TOF_Core.DynamicMemoryManager.HasAllocationFailed THEN
-	TryGetVariable := FALSE;
-END_IF]]></ST>
+__ENDTRY]]></ST>
       </Implementation>
     </Method>
     <Property Name="Workflow" Id="{5b9f0838-cfd8-4e68-96b0-62c7d023998f}">

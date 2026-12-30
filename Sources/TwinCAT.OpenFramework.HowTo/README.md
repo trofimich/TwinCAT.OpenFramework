@@ -5,8 +5,8 @@
 The supplied 10 ms PlcTask calls MAIN, which calls SingleCycleTestExample.Execute() once per scan.
 Start with [AdditionTest.ExecuteTest](Testing/AdditionTest.TcPOU). It checks that adding 2 and 3 gives 5.
 When the PLC runs, open the SingleCycleTestExample program instance in Watch. After
-`_Runner.Finished` becomes TRUE, expect `_Runner.PassedTests = 1`, `_Runner.AllPassed = TRUE`
-and `_Report.Ready = TRUE`. The reporter builds JUnit XML in memory.
+`_Runner.Finished` becomes TRUE, expect `_Runner.PassedCount = 1`, `_Runner.AllPassed = TRUE`
+and `_Reporter.Ready = TRUE`. The reporter builds JUnit XML in memory.
 
 To try a different row below, replace MAIN in the HowTo task's POU list with the selected program.
 Use one program per example task. Running MAIN and SingleCycleTestExample at the same time would drive
@@ -19,7 +19,7 @@ to the request bit in Watch. The program clears the bit itself. Avoid forcing it
 | --- | --- | --- |
 | [BuildDiagnosticMessageExample](Strings/BuildDiagnosticMessageExample.TcPOU) | Change `_StationName`, `_StationNumber` or `_StatusText`. | Both outputs start as `Station 3: Waiting for part`. With long input `_MessageWithEllipsis` ends in `...`. |
 | [ScaleAnalogInputExample](IO/ScaleAnalogInputExample.TcPOU) | Set `_RawInput` to 5000, 20000, 22000 and -1000 in turn. No I/O links are needed. | `_TemperatureCelsius` reads 25, 100, 100 and 0, respectively. |
-| [BorrowedListExample](Collections/BorrowedListExample.TcPOU) | Change `_SourceValue` from 42 to 7. | `_Value` becomes 7 on the next scan. The list still contains the same entry, which refers to the program variable. |
+| [BorrowedListExample](Collections/BorrowedListExample.TcPOU) | Change `_SourceValue` from 42 to 7. | `_BorrowedValue` becomes 7 on the next scan. The list still contains the same entry, which refers to the program variable. |
 | [ExceptionSnapshotExample](Exceptions/ExceptionSnapshotExample.TcPOU) | Set `_RunRequested`. | `_Error.TopMessage` contains “Example operation failed” and remains available after the scan that caught the exception. |
 | [JsonSerializationExample](JSON/JsonSerializationExample.TcPOU) | Set `_InputValue` to 7 and set `_RunRequested`. | On `_Succeeded`, the JSON in `_Document` has a numeric field named `value` equal to 7, and `_OutputValue` is 7. On failure inspect `_Error.TopMessage`. |
 | [StaticWorkflowExample](Workflow/StaticWorkflowExample.TcPOU) | Set `_StartRequested`. After `_Counter` reaches 1, set `_ResetRequested`, wait for 0 and start again. | The program builds the graph during initialization. Each run waits for one second, then writes 1. If the build fails, inspect `_BuildError.TopMessage`. |

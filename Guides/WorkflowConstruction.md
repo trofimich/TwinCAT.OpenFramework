@@ -230,12 +230,12 @@ calls continue the stop with both flags FALSE. Return `WORK_STOPPED` when the op
 actually stopped. If the work finishes during stopping or halts internally, report
 `WORK_COMPLETED` or `WORK_HALTED` with its reason as appropriate.
 
-In `MoveFromToActivity.OnStopping`, the first stopping `Execute` saves the time
+In `MoveToPositionActivity.OnStopping`, the first stopping `Execute` saves the time
 remaining before the next coordinate change. The hook cancels and advances
 the timer on the stopping path and returns `WORK_STOPPED` once the timer is no
 longer running. Cancellation discards the run. A subsequent fresh start uses the
 full interval. Coordinates keep the values written before stopping.
-[MoveFromToActivity](../Sources/TwinCAT.OpenFramework.Samples/DynamicWorkflow/Classes/MoveFromToActivity/MoveFromToActivity.TcPOU)
+[MoveToPositionActivity](../Sources/TwinCAT.OpenFramework.Samples/DynamicWorkflow/Classes/MoveToPositionActivity/MoveToPositionActivity.TcPOU)
 
 Handle recoverable stop failures in the activity's stopping lifecycle. For example, after a
 communication timeout, an activity can check the remote state or repeat a command that the
@@ -327,7 +327,7 @@ sequence. A read directly on `Workflow` still returns `10`.
 
 For troubleshooting, call `TryGetVariable` on the activity or condition that uses the
 name. A missing name returns `FALSE`. On `TRUE` the descriptor borrows the live value.
-During execution, a missing named operand in a standard variable comparison or
+During execution, a missing named workflow variable in a standard variable comparison or
 assignment raises `WorkflowVariableNotFoundException`. For a JSON recipe,
 `WorkflowLoader` builds the tree, calls `IWorkflowLoadVariableBinder` if supplied, and
 checks that required names resolve from the nodes that use them. A missing name
@@ -397,14 +397,14 @@ restore automatic comparison. For a persisted custom comparer, use the
 ## Reading a declared variable
 
 `GetOwnedVariableValue` returns a writable borrowed `GENERIC_VALUE` for a variable by its
-`variableName`. Pass `initial := TRUE` to access the reset image instead of the current value
+`name`. Pass `returnInitialValue := TRUE` to access the reset image instead of the current value
 (modifying it changes what future resets restore). Missing names and bound external PLC signals
 raise an error.
 
 To inspect all declared variables on a step or workflow, set `position := 0` and keep
 calling `ReadNextVariableDeclaration` until it returns `FALSE` (this skips bound external PLC
 signals). `variable` gives the stored generic type and byte size. Call
-`GetOwnedVariableValue(variableName := name, initial := TRUE)` to read the reset value.
+`GetOwnedVariableValue(name := name, returnInitialValue := TRUE)` to read the reset value.
 Identical types share one canonical name when saved: a `BYTE` is written as `USINT`, and `WORD` as `UINT`.
 
 <a id="migrating-condition-variables"></a>
@@ -430,10 +430,10 @@ configured operands and private fields for condition-specific settings.
 JSON recipes omit the `variables` field on a condition. The loader rejects any
 condition `variables` field, including an empty legacy array, with a configuration
 error. Delete the field and move each declaration to the chosen owner, then update
-every affected operand name. A recipe written by an older version must be corrected
+every affected workflow variable name. A recipe written by an older version must be corrected
 before loading; there is no compatibility mode. For loaded recipes, use
 `IWorkflowLoadVariableBinder` to reconnect external PLC variables before the loader
-validates operand names.
+validates workflow variable names.
 
 Rebuild consumers of the workflow library against the updated interfaces.
 
@@ -464,17 +464,11 @@ END_VAR
 
 ```iecst
 sequence := __NEW(TOF_Workflow.SequenceActivity(workflow := workflow));
-
-IF sequence = 0 THEN
-	TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
-END_IF
+TOF_Core.DynamicMemoryManager.EnsureAllocated(address := sequence);
 
 workflow.RegisterDynamicElement(element := sequence^);
 delay := __NEW(TOF_Workflow.DelayActivity(workflow := workflow));
-
-IF delay = 0 THEN
-	TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
-END_IF
+TOF_Core.DynamicMemoryManager.EnsureAllocated(address := delay);
 
 workflow.RegisterDynamicElement(element := delay^);
 delay^.Interval := LTIME#1S;
@@ -525,24 +519,24 @@ Use `Workflows.IsTransitionAllowed` to query the workflow state table and
 `TOF_JSON` adds JSON support through `JsonSerializationReader` and `JsonSerializationWriter`.
 
 For a recipe that uses built-in types and needs no application bindings, pass the active
-reader and the root node to `WorkflowLoader.Load`.
+reader and the root node to `WorkflowLoader.LoadWorkflow`.
 
 ```iecst
 rootNode := reader.ParseDocument(document := jsonDocument);
-loadedWorkflow := loader.Load(reader := reader, root := rootNode);
+loadedWorkflow := loader.LoadWorkflow(reader := reader, rootNode := rootNode);
 ```
 
-`Load` returns a new dynamic workflow. Release it with `TOF_Core.Memory.TryReleaseDynamicObject`
+`LoadWorkflow` returns a new dynamic workflow. Release it with `TOF_Core.Memory.TryReleaseDynamicObject`
 when finished. If loading fails, the loader disposes of the partial graph before propagating the failure.
 
 Pass the optional arguments when the recipe needs application support.
 
 | Argument | When to pass it |
 | --- | --- |
-| `factory` (`IWorkflowElementFactory`) | The recipe names an application-specific activity or condition. The same factory can create nodes through `WorkflowElementFactory.CreateElement` when assembling the graph from ST. |
-| `dependencyFactory` (`IWorkflowObjectFactory`) | The recipe names a custom root workflow or an embedded task or comparer. The factory supplies a fresh instance. |
-| `resolver` (`IWorkflowDependencyResolver`) | A task or comparer is stored by key. The resolver returns an existing instance that the application keeps alive. |
-| `binder` (`IWorkflowLoadVariableBinder`) | The recipe needs live PLC variables. The binder runs after the graph is built, before required variable names are checked. |
+| `elementFactory` (`IWorkflowElementFactory`) | The recipe names an application-specific activity or condition. The same factory can create nodes through `WorkflowElementFactory.CreateElement` when assembling the graph from ST. |
+| `dependencyFactory` (`IWorkflowDependencyFactory`) | The recipe names a custom root workflow or an embedded task or comparer. The factory supplies a fresh instance. |
+| `dependencyResolver` (`IWorkflowDependencyResolver`) | A task or comparer is stored by key. The resolver returns an existing instance that the application keeps alive. |
+| `variableBinder` (`IWorkflowLoadVariableBinder`) | The recipe needs live PLC variables. The binder runs after the graph is built, before required variable names are checked. |
 
 To save a workflow, call `writer.WriteDocument(source := workflow, document := jsonDocument)` on a
 `JsonSerializationWriter`. Variable declarations store their `initialValue` for the next load.

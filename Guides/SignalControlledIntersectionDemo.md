@@ -4,8 +4,8 @@ This guide walks through the `Intersection` demo application in `Sources/TwinCAT
 
 ## Follow a command from the controller to the output
 
-1. `IntersectionController.setTrafficLigtsColor` calls `TrySetLight` for each member of a signal group. In the
-   working phase, `OnBeforeChildrenWorking` runs the active mode, and `updateTraficLights` applies the phase to
+1. `IntersectionController.setTrafficLightsColor` calls `TrySetLight` for each member of a signal group. In the
+   working phase, `OnBeforeChildrenWorking` runs the active mode, and `updateTrafficLights` applies the phase to
    the groups. [IntersectionController.TcPOU](../Sources/TwinCAT.OpenFramework.Samples/Intersection/IntersectionController/IntersectionController.TcPOU)
 2. `TrafficLight.TrySetLight` asks `Parent.RequestActionAdmission` before setting the three `DigitalOutput.Value`
    commands. The parent checks its configured action admission provider and can delegate up the parent chain. A denial
@@ -58,13 +58,13 @@ Key members:
 * **6 `TOF_Devices_IO.DigitalInput` buttons**: `_ResetButton`, `_TurnOnButton`, `_TurnOffButton`, `_SetYellowFlashingModeOnButton`, `_SetYellowFlashingModeOffButton`, `_AdjustSpeedButton`.
 * **1 `TOF_Devices_IO.AnalogInput`**: `_SwitchSpeedAdjuster` scaled `-20..+20` via `StaticRangeAnalogValueConverter`.
 * **4 `TrafficLight` composites**: `_TrafficLight1`..`_TrafficLight4` (grouped into `_SignalGroup1` = `{1, 3}` and `_SignalGroup2` = `{2, 4}`).
-* **1 `DemoExceptionGenerator`**: `_DemoExceptionGenerator` (`"WatchdogDevice"`, configured with `_DemoExceptionHandlingPolicy` in `FB_init`).
+* **1 `DemoExceptionGenerator`**: `_DemoExceptionGenerator` (`"DemoExceptionGenerator"`, configured with `_DemoExceptionHandlingPolicy` in `FB_init`).
 
 Key lifecycle and cyclic members:
 * **`FB_init(name, plugins)`**: assigns `_DemoExceptionHandlingPolicy` to `_DemoExceptionGenerator` and registers the HMI plugin array via `AssignPlugins(plugins := plugins)` (keep that array alive while the controller runs).
 * **`OnBeforeChildrenInitializing`**: sets timer intervals from `IntersectionConstants` and calls `bindIO()` to link child devices to `TerminalModels`.
 * **`OnBeforeChildrenStopped`**: watches `_ResetButton` so a physical reset button can call `Reset()` while `STOPPED`.
-* **`OnBeforeChildrenWorking`**: updates the timers, reads buttons and speed adjuster, and runs `processNormalMode()` or `processBlinkingYellowMode()`.
+* **`OnBeforeChildrenWorking`**: updates the timers, reads buttons and speed adjuster, and runs `processNormalMode()` or `processFlashingYellowMode()`.
 * **`OnOperationalStateChanged`**: turns all traffic lights off when entering `OPERATIONAL_STATE.STOPPED`.
 * **Commands & Statuses**: `TurnOn`, `TurnOff`, `SetYellowFlashingModeOn`, `SetYellowFlashingModeOff`, `SetSwitchingSpeedCorrectionPercent`, `ThrowExceptionInDemoExceptionGenerator`, `Mode`, `LightsState`, `OperationalStateName`.
 
@@ -101,14 +101,14 @@ In `Sources/TwinCAT.OpenFramework.Samples/MAIN.TcPOU`, declare the HMI plugin, p
 ```iecst
 PROGRAM MAIN
 VAR_OUTPUT
-	IntersectionHMI : HmiIntersectionController;
+	IntersectionHmi : HmiIntersectionController;
 END_VAR
 VAR
 	{attribute 'hide'}
-	_IntersectionPlugings : ARRAY [0..0] OF TOF_Automation.IAutomationControllerPlugin := [IntersectionHMI];
+	_IntersectionPlugins : ARRAY [0..0] OF TOF_Automation.IAutomationControllerPlugin := [IntersectionHmi];
 END_VAR
 VAR_OUTPUT
-	IntersectionController : IntersectionController("IntersectionController", _IntersectionPlugings);
+	IntersectionController : IntersectionController("IntersectionController", _IntersectionPlugins);
 	DemoWorkflowController : DemoWorkflowController("DemoWorkflowController");
 END_VAR
 VAR
@@ -129,4 +129,4 @@ VAR_OUTPUT
 END_VAR
 ```
 
-On the first cycle, `MAIN` installs `_LogFilter` via `TOF_Core.LogManager.Filter := _LogFilter;`, then calls `Runner.Execute();` once per task cycle. Keep `_AutomationControllers`, `_IntersectionPlugings`, and all referenced instances alive and in fixed order for the lifetime of `Runner`.
+On the first cycle, `MAIN` installs `_LogFilter` via `TOF_Core.LogManager.Filter := _LogFilter;`, then calls `Runner.Execute();` once per task cycle. Keep `_AutomationControllers`, `_IntersectionPlugins`, and all referenced instances alive and in fixed order for the lifetime of `Runner`.

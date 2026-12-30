@@ -14,12 +14,12 @@ CreateEnumerator allocates an independent cursor owned by its caller. The collec
 that cursor is used. Successful insertion transfers disposal responsibility for owned payload; borrowed
 payload must remain alive while stored. The caller-side descriptor copy is not reset and must not be released
 again after transfer. Independent owning aliases and overlapping owned allocations are unsupported. Peek and
-GetByIndex borrow entries. RemoveFirst releases the head and shifts remaining entries in linear time. Static
+GetByIndex borrow entries. Dequeue releases the head and shifts remaining entries in linear time. Static
 capacity defaults to zero, which selects dynamic storage. Validators are borrowed for the collection lifetime.
 ContainsGeneric borrows its query by default. Growth checks allocation arithmetic and invokes the terminal
 mechanism on null NEW before replacing the old buffer. No locking or mutation-version checks are implemented.
 Generic lookup with requested query release also attempts cleanup on lookup failure before propagating the
-captured exception; terminal OOM takes precedence.
+captured exception (or any allocation failure raised while cloning a native wrapper).
 Instances cannot be assigned by value: copying backing pointers or disposal responsibility would create
 unsafe aliases. Interface references still borrow this instance; copying an interface does not clone storage.
 </description>
@@ -116,11 +116,7 @@ THEN
 	);
 END_IF
 
-newMemory := __NEW(BYTE, TO_UDINT(ENTRY_ALLOCATION_SIZE * newCapacity));
-
-IF newMemory = 0 THEN
-	TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
-END_IF
+newMemory := TOF_Core.DynamicMemoryManager.AllocateBytes(byteCount := TO_UDINT(ENTRY_ALLOCATION_SIZE * newCapacity));
 
 IF _Length > TOF_Core.SignedInt32.ZERO THEN
 	Tc2_System.MEMCPY(destAddr := newMemory, srcAddr := _Array, n := TO_UDINT(ENTRY_ALLOCATION_SIZE * TO_ULINT(_Length)));
@@ -223,7 +219,7 @@ END_VAR]]></Declaration>
 genericValue := TOF_Core.GenericValueFactory.FromAnyType(
 		value := value,
 		isObject := isObject,
-		memoryManagementBehavior := TOF_Core.GENERIC_MEMORY_MANAGEMENT_BEHAVIOR.STORE_ORIGINAL_REFERENCE_AND_NOT_OWNS_MEMORY
+		memoryManagementBehavior := TOF_Core.GENERIC_MEMORY_MANAGEMENT_BEHAVIOR.BORROW_ORIGINAL_REFERENCE
 	);
 
 FOR i := 0 TO _Length - 1 DO
@@ -282,12 +278,11 @@ __ENDTRY
 IF releaseValue THEN
 	IF caughtException <> 0 AND_THEN NOT caughtException.IsDynamicInstance THEN
 		__TRY
-			TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 			__QUERYINTERFACE(caughtException.Clone(), caughtException);
 		__CATCH(exceptionCode)
 			value.Release();
 
-			TOF_Core.ExceptionManager.ReThrowLastException(
+			TOF_Core.ExceptionManager.RethrowLastException(
 				exceptionCode := exceptionCode,
 				catchPointNamespaceName := NamespaceName,
 				catchPointPOUName := __POUNAME(),
@@ -319,10 +314,7 @@ VAR
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[enumerator := __NEW(QueueEnumerator(queue := THIS^));
-
-IF enumerator = 0 THEN
-	TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
-END_IF
+TOF_Core.DynamicMemoryManager.EnsureAllocated(address := enumerator);
 
 CreateEnumerator := enumerator^;]]></ST>
       </Implementation>
@@ -367,8 +359,8 @@ Borrows the original during the call. isObject = TRUE requires a live Object FB 
 ICloneable; other data is copied as bytes without recursively cloning references. A prepared copy is released
 if insertion fails before acceptance; exceptions propagate. Engine-managed exception objects are unsupported.
 The original failure is captured before cleanup so nested cleanup handling cannot replace its payload.
-A static native wrapper is cloned before cleanup; failure to capture still attempts prepared-copy disposal.
-Terminal allocation failure takes precedence and no exception clone is allocated after its latch is set.
+A static native wrapper is cloned before cleanup; failure to capture still attempts prepared-copy disposal
+and propagates that failure.
 </description>
 *)
 METHOD EnqueueCopy : IQueue
@@ -402,15 +394,13 @@ __ENDTRY
 
 IF caughtException <> 0 THEN
 	__TRY
-		TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
-
 		IF NOT caughtException.IsDynamicInstance THEN
 			__QUERYINTERFACE(caughtException.Clone(), caughtException);
 		END_IF
 	__CATCH(exceptionCode)
 		genericValue.Release();
 
-		TOF_Core.ExceptionManager.ReThrowLastException(
+		TOF_Core.ExceptionManager.RethrowLastException(
 			exceptionCode := exceptionCode,
 			catchPointNamespaceName := NamespaceName,
 			catchPointPOUName := __POUNAME(),
@@ -442,7 +432,7 @@ VAR_INPUT
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF _ValueValidator <> 0 THEN
-	_ValueValidator.Validate(validatedObjectName := GetName(), valueToValidate := value);
+	_ValueValidator.Validate(valueName := GetName(), valueToValidate := value);
 END_IF
 
 IF _Length >= Capacity THEN
@@ -634,7 +624,7 @@ END_IF
 Peek REF= _Array[0];]]></ST>
       </Implementation>
     </Method>
-    <Method Name="RemoveFirst" Id="{54ab5e77-3b71-4028-972c-152ddf087fec}">
+    <Method Name="Dequeue" Id="{54ab5e77-3b71-4028-972c-152ddf087fec}">
       <Declaration><![CDATA[(*!
 <summary>Removes and releases the FIFO head.</summary>
 <description>
@@ -643,7 +633,7 @@ the caller. Remaining descriptors shift left in linear time. Returns this queue;
 change. Cleanup callbacks must not reenter mutation.
 </description>
 *)
-METHOD RemoveFirst : IQueue]]></Declaration>
+METHOD Dequeue : IQueue]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF _Length < 1 THEN
 	TOF_Core.Exceptions.ThrowCollectionEmpty(
@@ -669,7 +659,7 @@ END_IF
 
 _Length := _Length - 1;
 
-RemoveFirst := THIS^;]]></ST>
+Dequeue := THIS^;]]></ST>
       </Implementation>
     </Method>
     <Property Name="SelfSize" Id="{234b0cf7-abf0-4774-8e94-3e6fb2debd40}">

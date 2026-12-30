@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="Stack" Id="{2d4c59dd-1a4d-496a-8e2f-08f6e3a46c3c}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -14,12 +14,13 @@ CreateEnumerator allocates an independent cursor owned by its caller. The collec
 that cursor is used. Successful insertion transfers disposal responsibility for owned payload; borrowed
 payload must remain alive while stored. The caller-side descriptor copy is not reset and must not be released
 again after transfer. Independent owning aliases and overlapping owned allocations are unsupported. Peek and
-GetByIndex borrow entries. RemoveLast releases the top without shifting remaining entries. Indices and
+GetByIndex borrow entries. Pop releases the top without shifting remaining entries. Indices and
 enumeration run from top to bottom. Static capacity defaults to zero, which selects dynamic storage. Validators
 are borrowed for the collection lifetime. ContainsGeneric borrows its query by default. Growth checks
 allocation arithmetic and invokes the terminal mechanism on null NEW before replacing the old buffer. No
 locking or mutation-version checks are implemented. Generic lookup with requested query release also attempts
-cleanup on lookup failure before propagating the captured exception; terminal OOM takes precedence.
+cleanup on lookup failure before propagating the captured exception (or any allocation failure raised while
+cloning a native wrapper).
 Instances cannot be assigned by value: copying backing pointers or disposal responsibility would create
 unsafe aliases. Interface references still borrow this instance; copying an interface does not clone storage.
 </description>
@@ -116,11 +117,7 @@ THEN
 	);
 END_IF
 
-newMemory := __NEW(BYTE, TO_UDINT(ENTRY_ALLOCATION_SIZE * newCapacity));
-
-IF newMemory = 0 THEN
-	TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
-END_IF
+newMemory := TOF_Core.DynamicMemoryManager.AllocateBytes(byteCount := TO_UDINT(ENTRY_ALLOCATION_SIZE * newCapacity));
 
 IF _Length > TOF_Core.SignedInt32.ZERO THEN
 	Tc2_System.MEMCPY(destAddr := newMemory, srcAddr := _Array, n := TO_UDINT(ENTRY_ALLOCATION_SIZE * TO_ULINT(_Length)));
@@ -223,7 +220,7 @@ END_VAR]]></Declaration>
 genericValue := TOF_Core.GenericValueFactory.FromAnyType(
 		value := value,
 		isObject := isObject,
-		memoryManagementBehavior := TOF_Core.GENERIC_MEMORY_MANAGEMENT_BEHAVIOR.STORE_ORIGINAL_REFERENCE_AND_NOT_OWNS_MEMORY
+		memoryManagementBehavior := TOF_Core.GENERIC_MEMORY_MANAGEMENT_BEHAVIOR.BORROW_ORIGINAL_REFERENCE
 	);
 
 FOR i := 0 TO _Length - 1 DO
@@ -282,12 +279,11 @@ __ENDTRY
 IF releaseValue THEN
 	IF caughtException <> 0 AND_THEN NOT caughtException.IsDynamicInstance THEN
 		__TRY
-			TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
 			__QUERYINTERFACE(caughtException.Clone(), caughtException);
 		__CATCH(exceptionCode)
 			value.Release();
 
-			TOF_Core.ExceptionManager.ReThrowLastException(
+			TOF_Core.ExceptionManager.RethrowLastException(
 				exceptionCode := exceptionCode,
 				catchPointNamespaceName := NamespaceName,
 				catchPointPOUName := __POUNAME(),
@@ -319,10 +315,7 @@ VAR
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[enumerator := __NEW(StackEnumerator(stack := THIS^));
-
-IF enumerator = 0 THEN
-	TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
-END_IF
+TOF_Core.DynamicMemoryManager.EnsureAllocated(address := enumerator);
 
 CreateEnumerator := enumerator^;]]></ST>
       </Implementation>
@@ -534,8 +527,8 @@ Borrows the original during the call. isObject = TRUE requires a live Object FB 
 ICloneable; other data is copied as bytes without recursively cloning references. A prepared copy is released
 if insertion fails before acceptance; exceptions propagate. Engine-managed exception objects are unsupported.
 The original failure is captured before cleanup so nested cleanup handling cannot replace its payload.
-A static native wrapper is cloned before cleanup; failure to capture still attempts prepared-copy disposal.
-Terminal allocation failure takes precedence and no exception clone is allocated after its latch is set.
+A static native wrapper is cloned before cleanup; failure to capture still attempts prepared-copy disposal
+and propagates that failure.
 </description>
 *)
 METHOD PushCopy : IStack
@@ -569,15 +562,13 @@ __ENDTRY
 
 IF caughtException <> 0 THEN
 	__TRY
-		TOF_Core.DynamicMemoryManager.RaiseIfAllocationFailed();
-
 		IF NOT caughtException.IsDynamicInstance THEN
 			__QUERYINTERFACE(caughtException.Clone(), caughtException);
 		END_IF
 	__CATCH(exceptionCode)
 		genericValue.Release();
 
-		TOF_Core.ExceptionManager.ReThrowLastException(
+		TOF_Core.ExceptionManager.RethrowLastException(
 			exceptionCode := exceptionCode,
 			catchPointNamespaceName := NamespaceName,
 			catchPointPOUName := __POUNAME(),
@@ -609,7 +600,7 @@ VAR_INPUT
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF _ValueValidator <> 0 THEN
-	_ValueValidator.Validate(validatedObjectName := GetName(), valueToValidate := value);
+	_ValueValidator.Validate(valueName := GetName(), valueToValidate := value);
 END_IF
 
 IF _Length >= Capacity THEN
@@ -633,7 +624,7 @@ _Array[_Length] := value;
 _Length := _Length + 1;]]></ST>
       </Implementation>
     </Method>
-    <Method Name="RemoveLast" Id="{50d918e0-4b2c-4ec1-b4d5-98d139b87699}">
+    <Method Name="Pop" Id="{50d918e0-4b2c-4ec1-b4d5-98d139b87699}">
       <Declaration><![CDATA[(*!
 <summary>Removes and releases the LIFO top.</summary>
 <description>
@@ -642,7 +633,7 @@ caller. Remaining descriptors are not moved; removal takes constant time apart f
 this stack; positions and views may change. Cleanup callbacks must not reenter mutation.
 </description>
 *)
-METHOD RemoveLast : IStack]]></Declaration>
+METHOD Pop : IStack]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF _Length <= TOF_Core.SignedInt32.ZERO THEN
 	TOF_Core.Exceptions.ThrowCollectionEmpty(
@@ -657,7 +648,7 @@ END_IF
 _Length := _Length - 1;
 _Array[_Length].Release();
 
-RemoveLast := THIS^;]]></ST>
+Pop := THIS^;]]></ST>
       </Implementation>
     </Method>
     <Property Name="SelfSize" Id="{74439844-9cb0-4b9e-a4d2-453424aea2cc}">

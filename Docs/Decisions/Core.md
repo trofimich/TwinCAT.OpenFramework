@@ -1,5 +1,47 @@
 # Core: agreed decisions
 
+<a id="naming-alignment-2026-12-30"></a>
+
+## 2026-12-30. Repository-wide naming contract alignment (`Core`, `Collections`, `Comparison`, `JSON`, `IO.Models`)
+
+With owner approval (2026-12-30), breaking API and type renames were applied across the foundational libraries
+(preserving existing member and object GUIDs; only the new shared `SERIAL_22BYTE_CHANNEL` struct received a new GUID)
+without changing runtime behavior or ownership semantics:
+
+- **`Core` (`TOF_Core`)**: `SystemTypeClassConvertor` -> `SystemTypeClassConverter`;
+  `IPredicate.Check(valueToCompare)` -> `Matches(candidate)`; `Memory.IsDynamicData` -> `IsDynamicMemoryArea`;
+  `System`/`TaskSystemState.SystemDataValid` -> `SystemTimeReady` and `SystemTimeSynchronisationInterval` ->
+  `SystemTimeSynchronizationInterval`; `TaskSystemState.TimeZoneAdsErrorId` -> `SystemTimeZoneAdsErrorId`;
+  `SystemAnyTypes.CheckIsNull` -> `IsNull`; `SystemAnyTypes.TryParse` / `GenericTypeClasses.TryParse` ->
+  `TryParseTypeName`; `Bytes.SearchByte(searchingByte)` -> `FindByte(targetByte)` and `Swap*Bytes(data)` -> `(bytes)`;
+  `Strings.GetBoundedLength(capacity)` / `WideStrings.GetBoundedLength(capacityBytes)` -> `(bufferByteSize)`;
+  `Strings.FitTo`/`TryFitTo(maxChars)` -> `(maxByteLength)` and `WideStrings.FitTo`/`TryFitTo(maxChars)` -> `(maxLength)`;
+  `WideStrings.ConvertAnyToString255`/`ConvertAnyToStringFit255`/`ConvertString*ToAnyType` -> `*WString*`;
+  `IGenericValueValidator.Validate(validatedObjectName)` -> `(valueName)`; `Random.GetInRange`/`GetWithDispersion*` ->
+  `GetValue*`; `LogManager.*MessageCounter` / `*ByCategoryCounters` -> `*Count` / `*Counts`;
+  `IObject.ReferenceEquals(object)` -> `(other)` and `Objects.ReferenceEquals(object1, object2)` -> `(first, second)`;
+  `IComparable.CompareTo(otherValue)` -> `(other)`; `GENERIC_MEMORY_MANAGEMENT_BEHAVIOR.STORE_ORIGINAL_REFERENCE_AND_NOT_OWNS_MEMORY`
+  -> `BORROW_ORIGINAL_REFERENCE`; `SerializationValueTypes.STRING_TYPE_NAME_SUFFIX` -> `STRING_TYPE_SUFFIX`;
+  `ExceptionManager.ReThrowLastException` -> `RethrowLastException`; `System.ConvertTimestructToLongDateTime` ->
+  `ConvertTimeStructToLongDateAndTime`; exception helper type-class parameters unified to `*TypeClass`.
+- **`Collections` (`TOF_Collections`)**: `UniqueDataSet` / `IUniqueDataSet` / `IReadOnlyUniqueDataSet` /
+  `UniqueDataSetEnumerator` (`UniqueDataSet\`) -> `UniqueSet` / `IUniqueSet` / `IReadOnlyUniqueSet` /
+  `UniqueSetEnumerator` (`UniqueSet\`); `Dictionary` `FindKeyPosition` / `FindGenericKeyPosition` -> `FindKeyIndex` /
+  `FindGenericKeyIndex` (with `PROTECTED FINAL FindKeyIndex` renamed to `FindKeySlot` to avoid colliding with the
+  public `IReadOnlyDictionary.FindKeyIndex`); `UniqueSet` `FindValuePosition` / `FindGenericValuePosition` ->
+  `FindValueIndex` / `FindGenericValueIndex`; `ByteList` `DataAddress` -> `BufferAddress`, `AppendData`/`LoadFromData`/
+  `WriteData` -> `AppendBytes`/`LoadFromBytes`/`WriteBytes`, `Get`/`Set`/`Find`/`Remove` -> `GetByte`/`SetByte`/
+  `FindByteIndex`/`RemoveByte`; `List.Get` -> `GetByIndex`; `Queue.RemoveFirst` -> `Dequeue`; `Stack.RemoveLast` -> `Pop`.
+- **`Comparison` (`TOF_Comparison`)**: `StringAsciiCaseInsensitiveComparer.EqualsAsciiIgnoreCase` ->
+  `AreEqualAsciiCaseInsensitive` (`*CapacityBytes`); `StandardComparers.GetForTypeClass` -> `GetComparerForTypeClass`.
+- **`JSON` (`TOF_JSON`)**: `AutomaticJsonSerializer` `Serialize`/`Deserialize`/`TrySerialize`/`TryDeserialize`/
+  `InternalSerialize`/`InternalDeserialize` -> `*Structure`, with `json`/`targetJson` -> `document`/`targetDocument`.
+- **`IO.Models` (`TOF_IOModels`)**: Unified identical `EL6001_CHANNEL`, `EL6002_CHANNEL`, `EL6021_CHANNEL`, and
+  `EL6022_CHANNEL` into `Serial\SERIAL_22BYTE_CHANNEL` and updated `EL6001`, `EL6002`, `EL6021`, `EL6022`,
+  `EP6001_0002`, and `EP6002_0002` to reference it.
+
+Compatibility (breaking change): external consumers must update references and rebuild in dependency order.
+
 <a id="serialization-api-naming-unification-2026-12-28"></a>
 
 ## 2026-12-28. Serialization API naming unification (`ISerializationReader`, `TOF_JSON`)
@@ -831,3 +873,33 @@ and without behavioral, lifecycle, or metadata changes):
 Compatibility (breaking change): affects only external code that directly `EXTENDS` one of the four previously
 released base FBs (`EventLoggerAlarm`, `AlarmGroup`, `EventLoggerMessage`, `RangeAnalogValueConverter`); consumers
 of interfaces and concrete descendants are unaffected.
+
+<a id="oom-allocation-centralization-and-task-boundaries-2026-12-30"></a>
+
+## 2026-12-30. Centralized allocation helpers and task-boundary OOM checks
+
+The owner approved centralizing dynamic allocation verification in `DynamicMemoryManager` and moving global OOM
+latch checks exclusively to PLC task boundaries:
+
+- **New public `DynamicMemoryManager` helpers**:
+  - `EnsureAllocated(address : PVOID)`: raises terminal OOM via `RaiseAllocationFailure()` when `address = 0`, and
+    returns immediately without reading `_AllocationFailed` when `address <> 0`. Does not check origin or transfer
+    ownership.
+  - `AllocateBytes(byteCount : UDINT) : POINTER TO BYTE`: rejects `byteCount = 0` with
+    `ArgumentOutOfRangeException` before allocation (without setting the OOM latch), allocates `__NEW(BYTE,
+    byteCount)`, verifies via `EnsureAllocated`, and returns the non-null buffer in exclusive caller ownership.
+- **Shared synchronized read**: `RaiseIfAllocationFailed()` delegates its synchronized read to `HasAllocationFailed`.
+- **Replaced prior guarantees**:
+  - Internal `HasAllocationFailed` / `RaiseIfAllocationFailed` polling across `Core` (including `GENERIC_VALUE`,
+    `Strings`, `WideStrings`, `Memory`, `ExceptionManager`, `DynamicMemoryManager.RegisterAutoDisposedObject`,
+    `AdsLogger`, `LogManager`, `EventLoggerAlarm`, `AlarmGroup`, `ConfigurableAlarmGroup`, `EventLoggerMessage`),
+    `Collections`, `JSON`, and `Loggers` was removed.
+  - `Try*` methods (including `Memory.TryReleaseDynamicMemory`, `TryLog*`, `EventLoggerAlarm.Try*`,
+    `EventLoggerMessage.Try*`, `AlarmGroup.Try*`, `Dictionary.Try*`, `UniqueDataSet.Try*`,
+    `AutomaticJsonSerializer.Try*`, `SimpleTextFileLogger.RequestReset`) no longer force `FALSE`, clear outputs,
+    or trigger rollback solely because `HasAllocationFailed` is set; they contain directly caught OOM and otherwise
+    rely on nested operation results (in particular, a completed release may return `TRUE`).
+  - `SimpleTextFileLogger` no longer polls `HasAllocationFailed` in `Execute`/`advanceInitial`
+    (`stopAfterAllocationFailure` removed).
+  - Existing `FB_IecCriticalSection` synchronization and conservative lock-failure behavior in `HasAllocationFailed`
+    and `RaiseAllocationFailure` are preserved (tracked separately in `BACKLOG.md`).
