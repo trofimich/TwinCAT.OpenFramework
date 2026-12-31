@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1" ProductVersion="3.1.4026.21">
   <POU Name="WorkflowContractTestFixture" Id="{c420144d-dae1-4264-b0c8-03a582be053e}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -44,6 +44,11 @@ VAR
 	// Owns the loaded workflow until the release check or fixture teardown.
 	_Loaded : TOF_Workflow.IWorkflow;
 	_LoadExternal : UINT;
+	_ObserveLoadDependencies : BOOL;
+	_LoadCreatedDependencyCount : DINT;
+	_LoadDependencyExits : ARRAY [0..1] OF DINT;
+	_LoadSourceTaskExits : DINT;
+	_LoadSourceComparerExits : DINT;
 
 	_EmbeddedLifecycleWorkflow : TOF_Workflow.Workflow;
 	_EmbeddedLifecycle : TOF_Workflow.InvokeTaskActivity(workflow := _EmbeddedLifecycleWorkflow);
@@ -53,6 +58,17 @@ VAR
 	_BindingSecond : TOF_Workflow.InvokeTaskActivity(workflow := _BindingWorkflow);
 	_BindingComparer : TOF_Workflow.CompareVariableCondition(workflow := _BindingWorkflow);
 	_BindingExternal : WorkflowBindingTask(name := "External");
+	_BindingFirstTaskExits : DINT;
+	_BindingSecondTaskExits : DINT;
+	_BindingFirstComparerExits : DINT;
+	_BindingSecondComparerExits : DINT;
+	_BindingNonSerializableExits : DINT;
+	_BindingBusyRejectedExits : DINT;
+	_BindingDynamicNodeTaskExits : DINT;
+	_BindingStaticTaskExits : DINT;
+	_BindingStaticComparerExits : DINT;
+	_BindingStandaloneTaskExits : DINT;
+	_BindingStandaloneComparerExits : DINT;
 
 	_WriteWorkflow : TOF_Workflow.Workflow;
 	_WriteSequence : TOF_Workflow.SequenceActivity(workflow := _WriteWorkflow);
@@ -300,6 +316,7 @@ VAR
 	_ConditionGuardTryCatch : TOF_Workflow.TryCatchActivity(workflow := _ConditionGuardWorkflow);
 	_ConditionGuardTryBody : TOF_Workflow.DelayActivity(workflow := _ConditionGuardWorkflow);
 	_ConditionGuardInitialized : BOOL;
+	_ConditionGuardComparerExits : DINT;
 
 	_DelayLifecycleWorkflow : TOF_Workflow.Workflow;
 	_DelayLifecycle : TOF_Workflow.DelayActivity(workflow := _DelayLifecycleWorkflow);
@@ -888,6 +905,14 @@ created := __NEW(WorkflowBindingTask(name := ""));
 
 IF created = 0 THEN
 	TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
+END_IF
+
+IF _ObserveLoadDependencies THEN
+	IF _LoadCreatedDependencyCount <= 1 THEN
+		created^.exitCount REF= _LoadDependencyExits[_LoadCreatedDependencyCount];
+	END_IF
+
+	_LoadCreatedDependencyCount := _LoadCreatedDependencyCount + 1;
 END_IF
 
 CreateDependency := created^;]]></ST>
@@ -1981,6 +2006,14 @@ VAR
 	referenceSeed : INT := 42;
 	rawOperatorByte : BYTE := 99;
 	badOperator : TOF_Workflow.LOGICAL_OPERATOR;
+	guardComparer : POINTER TO WorkflowBindingTask;
+	guardComparerCandidate : TOF_Core.IComparer;
+	actualGuardComparer : TOF_Core.IComparer;
+	releasedGuardObject : TOF_Core.IObject;
+	guardChecksPassed : BOOL;
+	releaseSucceeded : BOOL;
+	transitionAccepted : BOOL;
+	i : INT;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[_ConditionGroup.AddChildCondition(condition := _ConditionLeaf);
@@ -2146,7 +2179,16 @@ assertions.ThatBool(
 	message := "Rejected operator assignment must preserve existing operator"
 ).IsTrue();
 
-_ConditionGuardHost.RequestStart();
+transitionAccepted := _ConditionGuardHost.RequestStart();
+assertions.ThatBool(
+	actual := transitionAccepted,
+	message := "Condition guard host must start before configuration checks"
+).IsTrue();
+
+IF NOT transitionAccepted THEN
+	RETURN;
+END_IF
+
 caught := FALSE;
 
 __TRY
@@ -2207,9 +2249,97 @@ assertions.ThatBool(
 	message := "CompareVariableCondition must reject changes while enclosing activity is busy"
 ).IsTrue();
 
-_ConditionGuardHost.RequestCancel(reason := "Condition guard cleanup");
+// Isolate EnclosingActivity.State from Workflow.Busy for comparer binding entry points.
+actualGuardComparer := _ConditionGuardCompare.Comparer;
+guardChecksPassed := NOT _ConditionGuardWorkflow.Busy
+	AND_THEN _ConditionGuardHost.State <> TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY
+	AND_THEN actualGuardComparer = 0;
+assertions.ThatBool(
+	actual := guardChecksPassed,
+	message := "Comparer must be unbound with a non-PASSIVE_READY enclosing activity and non-busy workflow"
+).IsTrue();
+
+IF guardChecksPassed THEN
+	_ConditionGuardComparerExits := 0;
+	guardComparer := __NEW(WorkflowBindingTask(name := "GuardRejectedComparer"));
+	TOF_Core.DynamicMemoryManager.EnsureAllocated(address := guardComparer);
+	guardComparer^.exitCount REF= _ConditionGuardComparerExits;
+	guardComparerCandidate := guardComparer^;
+
+	FOR i := 1 TO 3 DO
+		caught := FALSE;
+
+		__TRY
+			CASE i OF
+				1:
+					_ConditionGuardCompare.BindEmbeddedComparer(comparer := guardComparerCandidate);
+				2:
+					_ConditionGuardCompare.BindExternalComparer(comparer := _BindingExternal, key := 'guard');
+				3:
+					_ConditionGuardCompare.SetComparer(comparer := 0);
+			END_CASE
+		__CATCH(exceptionCode)
+			exception := TOF_Core.ExceptionManager.GetLastException(
+				exceptionCode := exceptionCode,
+				catchPointNamespaceName := NamespaceName,
+				catchPointPOUName := __POUNAME(),
+				catchPointPosition := __POSITION()
+			);
+			caught := __QUERYINTERFACE(exception, configurationException);
+		__ENDTRY
+
+		actualGuardComparer := _ConditionGuardCompare.Comparer;
+		guardChecksPassed := caught AND_THEN _ConditionGuardComparerExits = 0 AND_THEN actualGuardComparer = 0;
+		assertions.ThatBool(
+			actual := guardChecksPassed,
+			message := "Comparer bindings must reject non-PASSIVE_READY enclosing activity when workflow is not busy"
+		).IsTrue();
+
+		IF NOT guardChecksPassed THEN
+			EXIT;
+		END_IF
+	END_FOR
+
+	IF _ConditionGuardComparerExits = 0 AND_THEN actualGuardComparer <> guardComparerCandidate THEN
+		releasedGuardObject := guardComparer^;
+		releaseSucceeded := TOF_Core.Memory.TryReleaseDynamicObject(instance := releasedGuardObject)
+			AND_THEN _ConditionGuardComparerExits = 1;
+		assertions.ThatBool(
+			actual := releaseSucceeded,
+			message := "Caller must retain and release comparer rejected due to non-PASSIVE_READY enclosing activity"
+		).IsTrue();
+		guardChecksPassed := guardChecksPassed AND_THEN releaseSucceeded;
+	END_IF
+
+	guardComparer := 0;
+END_IF
+
+transitionAccepted := _ConditionGuardHost.RequestCancel(reason := "Condition guard cleanup");
+assertions.ThatBool(
+	actual := transitionAccepted,
+	message := "Condition guard host must accept cleanup cancellation"
+).IsTrue();
+
+IF NOT transitionAccepted THEN
+	RETURN;
+END_IF
+
 _ConditionGuardHost.Execute();
-_ConditionGuardHost.RequestReset();
+
+IF NOT guardChecksPassed THEN
+	RETURN;
+END_IF
+
+transitionAccepted := _ConditionGuardHost.RequestReset();
+assertions.ThatBool(
+	actual := transitionAccepted,
+	message := "Condition guard host must accept reset after cleanup cancellation"
+).IsTrue();
+
+IF NOT transitionAccepted THEN
+	RETURN;
+END_IF
+
 _ConditionGuardHost.Execute();
 
 _ConditionGuardTryCatch.RequestStart();
@@ -2850,9 +2980,10 @@ _DelayLifecycle.Execute();]]></ST>
     </Method>
     <Method Name="testDependencyBindings" Id="{4f68a902-c396-448e-8518-ecdb48a31599}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
-Checks direct task and comparer configuration, external keys and exclusive embedded ownership.
+Checks direct task and comparer configuration, external keys and direct embedded ownership.
 
-Uses a dual-interface object to verify that duplicate detection uses object identity.
+Covers self-rebind rejection, invalid argument and busy-state rejection, immediate release on
+replacement, dynamic versus static disposal, and standalone Workflow = 0 embedded bindings.
 assertions — Valid assertion context borrowed from the active case.
 *)
 METHOD PRIVATE testDependencyBindings
@@ -2864,15 +2995,35 @@ VAR
 	referenceValue : INT := 5;
 	instance : POINTER TO WorkflowBindingTask;
 	otherInstance : POINTER TO WorkflowBindingTask;
+	replacementTask : POINTER TO WorkflowBindingTask;
+	replacementComparer : POINTER TO WorkflowBindingTask;
+	nonSerializable : POINTER TO NonSerializableBindingTask;
+	busyRejected : POINTER TO WorkflowBindingTask;
+	dynamicNode : POINTER TO TOF_Workflow.InvokeTaskActivity;
+	dynamicNodeTask : POINTER TO WorkflowBindingTask;
+	container : POINTER TO StaticEmbeddedBindingContainer;
+	staticTask : POINTER TO WorkflowBindingTask;
+	staticComparer : POINTER TO WorkflowBindingTask;
+	standaloneTask : POINTER TO WorkflowBindingTask;
+	standaloneComparer : POINTER TO WorkflowBindingTask;
+	releasedObject : TOF_Core.IObject;
 	invoke : TOF_Workflow.IInvokeTaskActivity;
 	expectedTask : TOF_Tasks.ITask;
 	actualTask : TOF_Tasks.ITask;
+	expectedSecondTask : TOF_Tasks.ITask;
+	actualSecondTask : TOF_Tasks.ITask;
+	taskCandidate : TOF_Tasks.ITask;
 	expectedComparer : TOF_Core.IComparer;
 	actualComparer : TOF_Core.IComparer;
+	comparerCandidate : TOF_Core.IComparer;
 	exceptionCode : __SYSTEM.ExceptionCode;
 	exception : TOF_Core.IException;
 	configurationError : TOF_Workflow.IWorkflowConfigurationException;
+	argumentNotSpecifiedError : TOF_Core.IArgumentNotSpecifiedException;
 	rejected : BOOL;
+	checkPassed : BOOL;
+	releaseSucceeded : BOOL;
+	transitionAccepted : BOOL;
 	document : Tc3_JsonXml.SJsonValue;
 	binding : Tc3_JsonXml.SJsonValue;
 	keyField : Tc3_JsonXml.SJsonValue;
@@ -2880,9 +3031,25 @@ VAR
 	dependencyFactory : TOF_Workflow.IWorkflowDependencyFactory;
 	dependencyResolver : TOF_Workflow.IWorkflowDependencyResolver;
 	factoryObject : TOF_Core.IObject;
+	i : INT;
+	containerCleanupCode : __SYSTEM.ExceptionCode;
+	containerException : BOOL;
+	dynamicInvoke : TOF_Workflow.IInvokeTaskActivity;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[elementFactory := THIS^;
+        <ST><![CDATA[_BindingFirstTaskExits := 0;
+_BindingSecondTaskExits := 0;
+_BindingFirstComparerExits := 0;
+_BindingSecondComparerExits := 0;
+_BindingNonSerializableExits := 0;
+_BindingBusyRejectedExits := 0;
+_BindingDynamicNodeTaskExits := 0;
+_BindingStaticTaskExits := 0;
+_BindingStaticComparerExits := 0;
+_BindingStandaloneTaskExits := 0;
+_BindingStandaloneComparerExits := 0;
+
+elementFactory := THIS^;
 dependencyFactory := THIS^;
 dependencyResolver := THIS^;
 assertions.ThatBool(
@@ -3050,7 +3217,6 @@ _BindingComparer.BindExternalComparer(
 	comparer := _BindingExternal,
 	key := 'axis'
 );
-rejected := FALSE;
 
 instance := __NEW(WorkflowBindingTask(name := "Embedded"));
 
@@ -3058,8 +3224,11 @@ IF instance = 0 THEN
 	TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
 END_IF
 
+instance^.exitCount REF= _BindingFirstTaskExits;
+expectedTask := instance^;
+
 __TRY
-	_BindingFirst.BindEmbeddedTask(task := instance^);
+	_BindingFirst.BindEmbeddedTask(task := expectedTask);
 __CATCH(exceptionCode)
 	__DELETE(instance);
 	TOF_Core.ExceptionManager.RethrowLastException(
@@ -3071,8 +3240,110 @@ __CATCH(exceptionCode)
 	RETURN;
 __ENDTRY
 
+actualTask := _BindingFirst.Task;
+checkPassed := _BindingFirstTaskExits = 0 AND_THEN actualTask = expectedTask;
+assertions.ThatBool(
+	actual := checkPassed,
+	message := "BindEmbeddedTask must accept a fresh dynamic serializable task"
+).IsTrue();
+
+IF NOT checkPassed THEN
+	RETURN;
+END_IF
+
+// Reject self-rebinding of the currently owned embedded task across all binding entry points.
+FOR i := 1 TO 3 DO
+	rejected := FALSE;
+
+	__TRY
+		CASE i OF
+			1:
+				_BindingFirst.BindEmbeddedTask(task := expectedTask);
+			2:
+				_BindingFirst.BindExternalTask(task := expectedTask, key := 'self');
+			3:
+				_BindingFirst.Configure(task := expectedTask);
+		END_CASE
+	__CATCH(exceptionCode)
+		exception := TOF_Core.ExceptionManager.GetLastException(
+			exceptionCode := exceptionCode,
+			catchPointNamespaceName := NamespaceName,
+			catchPointPOUName := __POUNAME(),
+			catchPointPosition := __POSITION()
+		);
+		rejected := __QUERYINTERFACE(exception, configurationError);
+	__ENDTRY
+
+	actualTask := _BindingFirst.Task;
+	checkPassed := rejected AND_THEN _BindingFirstTaskExits = 0 AND_THEN actualTask = expectedTask;
+	assertions.ThatBool(
+		actual := checkPassed,
+		message := "Self-rebinding the owned embedded task must fail without mutating or releasing it"
+	).IsTrue();
+
+	IF NOT checkPassed THEN
+		RETURN;
+	END_IF
+END_FOR
+
+// Reject invalid arguments on InvokeTaskActivity while preserving the owned embedded task.
+checkPassed := NOT WorkflowBindingTestGlobals.StaticExternal.IsDynamicInstance;
+assertions.ThatBool(
+	actual := checkPassed,
+	message := "Positive control: static negative-test candidate must have IsDynamicInstance = FALSE"
+).IsTrue();
+
+IF NOT checkPassed THEN
+	RETURN;
+END_IF
+
+FOR i := 1 TO 3 DO
+	rejected := FALSE;
+
+	__TRY
+		CASE i OF
+			1:
+				_BindingFirst.BindEmbeddedTask(task := 0);
+			2:
+				_BindingFirst.BindEmbeddedTask(task := WorkflowBindingTestGlobals.StaticExternal);
+			3:
+				_BindingFirst.Configure(task := 0);
+		END_CASE
+	__CATCH(exceptionCode)
+		exception := TOF_Core.ExceptionManager.GetLastException(
+			exceptionCode := exceptionCode,
+			catchPointNamespaceName := NamespaceName,
+			catchPointPOUName := __POUNAME(),
+			catchPointPosition := __POSITION()
+		);
+
+		IF i = 3 THEN
+			rejected := __QUERYINTERFACE(exception, argumentNotSpecifiedError);
+		ELSE
+			rejected := __QUERYINTERFACE(exception, configurationError);
+		END_IF
+	__ENDTRY
+
+	actualTask := _BindingFirst.Task;
+	checkPassed := rejected AND_THEN _BindingFirstTaskExits = 0 AND_THEN actualTask = expectedTask;
+	assertions.ThatBool(
+		actual := checkPassed,
+		message := "Invalid task binding arguments must fail without releasing the owned embedded task"
+	).IsTrue();
+
+	IF NOT checkPassed THEN
+		RETURN;
+	END_IF
+END_FOR
+
+nonSerializable := __NEW(NonSerializableBindingTask(name := "NoSerializer"));
+TOF_Core.DynamicMemoryManager.EnsureAllocated(address := nonSerializable);
+nonSerializable^.exitCount REF= _BindingNonSerializableExits;
+taskCandidate := nonSerializable^;
+rejected := FALSE;
+
 __TRY
-	_BindingComparer.BindEmbeddedComparer(comparer := instance^);
+	_BindingFirst.BindEmbeddedTask(task := taskCandidate);
 __CATCH(exceptionCode)
 	exception := TOF_Core.ExceptionManager.GetLastException(
 		exceptionCode := exceptionCode,
@@ -3083,28 +3354,43 @@ __CATCH(exceptionCode)
 	rejected := __QUERYINTERFACE(exception, configurationError);
 __ENDTRY
 
-expectedComparer := _BindingExternal;
-assertions.ThatBool(actual := rejected, message := "Reject second slot even through another interface").IsTrue();
-actualComparer := _BindingComparer.Comparer;
-assertions.ThatBool(
-	actual := actualComparer = expectedComparer,
-	message := "Keep previous external comparer"
-).IsTrue();
-expectedTask := instance^;
 actualTask := _BindingFirst.Task;
+checkPassed := rejected AND_THEN _BindingFirstTaskExits = 0 AND_THEN _BindingNonSerializableExits = 0
+	AND_THEN actualTask = expectedTask;
 assertions.ThatBool(
-	actual := actualTask = expectedTask,
-	message := "Rejecting duplicate ownership must keep the original embedded task"
+	actual := checkPassed,
+	message := "BindEmbeddedTask must reject a dynamic task without ISerializable and leave ownership unchanged"
 ).IsTrue();
 
-otherInstance := __NEW(WorkflowBindingTask(name := "Another instance"));
+IF _BindingNonSerializableExits = 0 AND_THEN actualTask <> taskCandidate THEN
+	releasedObject := nonSerializable^;
+	releaseSucceeded := TOF_Core.Memory.TryReleaseDynamicObject(instance := releasedObject)
+		AND_THEN _BindingNonSerializableExits = 1;
+	assertions.ThatBool(
+		actual := releaseSucceeded,
+		message := "Caller must retain and release a rejected non-serializable embedded task once"
+	).IsTrue();
+	checkPassed := checkPassed AND_THEN releaseSucceeded;
+END_IF
+
+nonSerializable := 0;
+
+IF NOT checkPassed THEN
+	RETURN;
+END_IF
+
+// Verify embedded comparer binding, self-rebind rejection and invalid argument rejection.
+otherInstance := __NEW(WorkflowBindingTask(name := "Embedded comparer"));
 
 IF otherInstance = 0 THEN
 	TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
 END_IF
 
+otherInstance^.exitCount REF= _BindingFirstComparerExits;
+expectedComparer := otherInstance^;
+
 __TRY
-	_BindingComparer.BindEmbeddedComparer(comparer := otherInstance^);
+	_BindingComparer.BindEmbeddedComparer(comparer := expectedComparer);
 __CATCH(exceptionCode)
 	__DELETE(otherInstance);
 	TOF_Core.ExceptionManager.RethrowLastException(
@@ -3116,12 +3402,267 @@ __CATCH(exceptionCode)
 	RETURN;
 __ENDTRY
 
-expectedComparer := otherInstance^;
 actualComparer := _BindingComparer.Comparer;
+checkPassed := _BindingFirstComparerExits = 0 AND_THEN actualComparer = expectedComparer;
 assertions.ThatBool(
-	actual := actualComparer = expectedComparer,
-	message := "Allow another instance of the same type"
+	actual := checkPassed,
+	message := "BindEmbeddedComparer must accept a fresh dynamic serializable comparer"
 ).IsTrue();
+
+IF NOT checkPassed THEN
+	RETURN;
+END_IF
+
+FOR i := 1 TO 3 DO
+	rejected := FALSE;
+
+	__TRY
+		CASE i OF
+			1:
+				_BindingComparer.BindEmbeddedComparer(comparer := expectedComparer);
+			2:
+				_BindingComparer.BindExternalComparer(comparer := expectedComparer, key := 'self');
+			3:
+				_BindingComparer.SetComparer(comparer := expectedComparer);
+		END_CASE
+	__CATCH(exceptionCode)
+		exception := TOF_Core.ExceptionManager.GetLastException(
+			exceptionCode := exceptionCode,
+			catchPointNamespaceName := NamespaceName,
+			catchPointPOUName := __POUNAME(),
+			catchPointPosition := __POSITION()
+		);
+		rejected := __QUERYINTERFACE(exception, configurationError);
+	__ENDTRY
+
+	actualComparer := _BindingComparer.Comparer;
+	checkPassed := rejected AND_THEN _BindingFirstComparerExits = 0 AND_THEN actualComparer = expectedComparer;
+	assertions.ThatBool(
+		actual := checkPassed,
+		message := "Self-rebinding the owned embedded comparer must fail without mutating or releasing it"
+	).IsTrue();
+
+	IF NOT checkPassed THEN
+		RETURN;
+	END_IF
+END_FOR
+
+FOR i := 1 TO 2 DO
+	rejected := FALSE;
+
+	__TRY
+		CASE i OF
+			1:
+				_BindingComparer.BindEmbeddedComparer(comparer := 0);
+			2:
+				_BindingComparer.BindEmbeddedComparer(comparer := WorkflowBindingTestGlobals.StaticExternal);
+		END_CASE
+	__CATCH(exceptionCode)
+		exception := TOF_Core.ExceptionManager.GetLastException(
+			exceptionCode := exceptionCode,
+			catchPointNamespaceName := NamespaceName,
+			catchPointPOUName := __POUNAME(),
+			catchPointPosition := __POSITION()
+		);
+		rejected := __QUERYINTERFACE(exception, configurationError);
+	__ENDTRY
+
+	actualComparer := _BindingComparer.Comparer;
+	checkPassed := rejected AND_THEN _BindingFirstComparerExits = 0 AND_THEN actualComparer = expectedComparer;
+	assertions.ThatBool(
+		actual := checkPassed,
+		message := "Invalid comparer binding arguments must fail without releasing the owned embedded comparer"
+	).IsTrue();
+
+	IF NOT checkPassed THEN
+		RETURN;
+	END_IF
+END_FOR
+
+_BindingNonSerializableExits := 0;
+nonSerializable := __NEW(NonSerializableBindingTask(name := "NoSerializerComparer"));
+TOF_Core.DynamicMemoryManager.EnsureAllocated(address := nonSerializable);
+nonSerializable^.exitCount REF= _BindingNonSerializableExits;
+comparerCandidate := nonSerializable^;
+rejected := FALSE;
+
+__TRY
+	_BindingComparer.BindEmbeddedComparer(comparer := comparerCandidate);
+__CATCH(exceptionCode)
+	exception := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejected := __QUERYINTERFACE(exception, configurationError);
+__ENDTRY
+
+actualComparer := _BindingComparer.Comparer;
+checkPassed := rejected AND_THEN _BindingFirstComparerExits = 0 AND_THEN _BindingNonSerializableExits = 0
+	AND_THEN actualComparer = expectedComparer;
+assertions.ThatBool(
+	actual := checkPassed,
+	message := "BindEmbeddedComparer must reject a dynamic comparer without ISerializable"
+).IsTrue();
+
+IF _BindingNonSerializableExits = 0 AND_THEN actualComparer <> comparerCandidate THEN
+	releasedObject := nonSerializable^;
+	releaseSucceeded := TOF_Core.Memory.TryReleaseDynamicObject(instance := releasedObject)
+		AND_THEN _BindingNonSerializableExits = 1;
+	assertions.ThatBool(
+		actual := releaseSucceeded,
+		message := "Caller must retain and release a rejected non-serializable embedded comparer once"
+	).IsTrue();
+	checkPassed := checkPassed AND_THEN releaseSucceeded;
+END_IF
+
+nonSerializable := 0;
+
+IF NOT checkPassed THEN
+	RETURN;
+END_IF
+
+// Test workflow Busy on the ready second activity and Configure on the running first activity.
+actualTask := _BindingFirst.Task;
+checkPassed := _BindingFirstTaskExits = 0 AND_THEN actualTask = expectedTask;
+assertions.ThatBool(
+	actual := checkPassed,
+	message := "Busy-state checks require the original live embedded task on the root"
+).IsTrue();
+
+IF NOT checkPassed THEN
+	RETURN;
+END_IF
+
+expectedSecondTask := _ReplacementTask;
+instance^.ProcessingResult := TOF_Tasks.TASK_PROCESSING_STATE.BUSY;
+_BindingWorkflow.SetRootActivity(rootActivity := _BindingFirst);
+transitionAccepted := _BindingWorkflow.RequestStart();
+assertions.ThatBool(
+	actual := transitionAccepted,
+	message := "Positive control: binding workflow must start before busy-state checks"
+).IsTrue();
+
+IF NOT transitionAccepted THEN
+	RETURN;
+END_IF
+
+_BindingWorkflow.Execute();
+actualTask := _BindingFirst.Task;
+actualSecondTask := _BindingSecond.Task;
+checkPassed := _BindingWorkflow.Busy
+	AND_THEN _BindingFirst.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING
+	AND_THEN _BindingSecond.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY
+	AND_THEN _BindingFirstTaskExits = 0 AND_THEN actualTask = expectedTask
+	AND_THEN actualSecondTask = expectedSecondTask;
+assertions.ThatBool(
+	actual := checkPassed,
+	message := "Positive control: busy workflow with a running root and a ready second activity keeping its task"
+).IsTrue();
+
+IF checkPassed THEN
+	busyRejected := __NEW(WorkflowBindingTask(name := "BusyRejectedTask"));
+	TOF_Core.DynamicMemoryManager.EnsureAllocated(address := busyRejected);
+	busyRejected^.exitCount REF= _BindingBusyRejectedExits;
+	taskCandidate := busyRejected^;
+	comparerCandidate := busyRejected^;
+
+	FOR i := 1 TO 6 DO
+		rejected := FALSE;
+
+		__TRY
+			CASE i OF
+				1:
+					_BindingSecond.BindEmbeddedTask(task := taskCandidate);
+				2:
+					_BindingSecond.BindExternalTask(task := _BindingExternal, key := 'busy');
+				3:
+					_BindingFirst.Configure(task := _ReplacementTask);
+				4:
+					_BindingComparer.BindEmbeddedComparer(comparer := comparerCandidate);
+				5:
+					_BindingComparer.BindExternalComparer(comparer := _BindingExternal, key := 'busy');
+				6:
+					_BindingComparer.SetComparer(comparer := 0);
+			END_CASE
+		__CATCH(exceptionCode)
+			exception := TOF_Core.ExceptionManager.GetLastException(
+				exceptionCode := exceptionCode,
+				catchPointNamespaceName := NamespaceName,
+				catchPointPOUName := __POUNAME(),
+				catchPointPosition := __POSITION()
+			);
+			rejected := __QUERYINTERFACE(exception, configurationError);
+		__ENDTRY
+
+		actualTask := _BindingFirst.Task;
+		actualSecondTask := _BindingSecond.Task;
+		actualComparer := _BindingComparer.Comparer;
+		checkPassed := rejected AND_THEN _BindingFirstTaskExits = 0 AND_THEN _BindingFirstComparerExits = 0
+			AND_THEN _BindingBusyRejectedExits = 0 AND_THEN _BindingWorkflow.Busy
+			AND_THEN actualTask = expectedTask
+			AND_THEN actualSecondTask = expectedSecondTask AND_THEN actualComparer = expectedComparer;
+		assertions.ThatBool(
+			actual := checkPassed,
+			message := "Busy workflow and active element must reject rebinding without changing or releasing dependencies"
+		).IsTrue();
+
+		IF NOT checkPassed THEN
+			EXIT;
+		END_IF
+	END_FOR
+
+	// Clean up the candidate only while the caller still owns it, including after an unexpected rejection result.
+	IF _BindingBusyRejectedExits = 0 AND_THEN actualTask <> taskCandidate
+		AND_THEN actualSecondTask <> taskCandidate AND_THEN actualComparer <> comparerCandidate
+	THEN
+		releasedObject := busyRejected^;
+		releaseSucceeded := TOF_Core.Memory.TryReleaseDynamicObject(instance := releasedObject)
+			AND_THEN _BindingBusyRejectedExits = 1;
+		assertions.ThatBool(
+			actual := releaseSucceeded,
+			message := "Caller must retain and release a fresh dependency rejected due to busy state"
+		).IsTrue();
+		checkPassed := checkPassed AND_THEN releaseSucceeded;
+	END_IF
+
+	busyRejected := 0;
+END_IF
+
+IF _BindingWorkflow.Busy THEN
+	// The root can be driven only with its original, still live task.
+	IF _BindingFirstTaskExits <> 0 OR_ELSE actualTask <> expectedTask THEN
+		RETURN;
+	END_IF
+
+	transitionAccepted := _BindingWorkflow.RequestCancel(reason := "Busy-state binding checks complete");
+	transitionAccepted := transitionAccepted AND_THEN driveWorkflowToPassive(wf := _BindingWorkflow);
+	assertions.ThatBool(
+		actual := transitionAccepted,
+		message := "Binding workflow must cancel and stop after busy-state checks"
+	).IsTrue();
+
+	IF NOT transitionAccepted THEN
+		RETURN;
+	END_IF
+END_IF
+
+IF NOT checkPassed THEN
+	RETURN;
+END_IF
+
+transitionAccepted := _BindingWorkflow.RequestReset();
+transitionAccepted := transitionAccepted AND_THEN driveWorkflowToPassive(wf := _BindingWorkflow)
+	AND_THEN _BindingFirst.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY;
+assertions.ThatBool(
+	actual := transitionAccepted,
+	message := "Binding workflow must reset to PASSIVE_READY before replacement checks"
+).IsTrue();
+
+IF NOT transitionAccepted THEN
+	RETURN;
+END_IF
 
 _ConfigWriter.WriteDocument(source := _BindingFirst, document := _ConfigDocument);
 document := _ConfigParser.ParseDocument(sJson := _ConfigDocument);
@@ -3134,7 +3675,259 @@ assertions.ThatBool(
 	actual := _ConfigParser.FindMember(v := binding, member := 'key') = 0,
 	message := "Embedded task has no key"
 ).IsTrue();
+
+// Verify immediate release of previous embedded task on replacement.
+replacementTask := __NEW(WorkflowBindingTask(name := "ReplacementEmbeddedTask"));
+
+IF replacementTask = 0 THEN
+	TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
+END_IF
+
+replacementTask^.exitCount REF= _BindingSecondTaskExits;
+
+__TRY
+	_BindingFirst.BindEmbeddedTask(task := replacementTask^);
+	replacementTask := 0;
+__CATCH(exceptionCode)
+	__DELETE(replacementTask);
+	TOF_Core.ExceptionManager.RethrowLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	RETURN;
+__ENDTRY
+
+assertions.ThatBool(
+	actual := _BindingFirstTaskExits = 1 AND_THEN _BindingSecondTaskExits = 0,
+	message := "BindEmbeddedTask replacement must immediately release the previous embedded task"
+).IsTrue();
+
+_BindingFirst.BindExternalTask(task := _BindingExternal, key := 'axis');
+assertions.ThatBool(
+	actual := _BindingSecondTaskExits = 1,
+	message := "BindExternalTask must immediately release the previous embedded task"
+).IsTrue();
+
+_BindingFirstTaskExits := 0;
+replacementTask := __NEW(WorkflowBindingTask(name := "ReplacementBeforeConfigure"));
+
+IF replacementTask = 0 THEN
+	TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
+END_IF
+
+replacementTask^.exitCount REF= _BindingFirstTaskExits;
+
+__TRY
+	_BindingFirst.BindEmbeddedTask(task := replacementTask^);
+	replacementTask := 0;
+__CATCH(exceptionCode)
+	__DELETE(replacementTask);
+	TOF_Core.ExceptionManager.RethrowLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	RETURN;
+__ENDTRY
+
+_BindingFirst.Configure(task := _ReplacementTask);
+assertions.ThatBool(
+	actual := _BindingFirstTaskExits = 1,
+	message := "Configure must immediately release the previous embedded task"
+).IsTrue();
+
+// Verify immediate release of previous embedded comparer on replacement.
+replacementComparer := __NEW(WorkflowBindingTask(name := "ReplacementEmbeddedComparer"));
+
+IF replacementComparer = 0 THEN
+	TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
+END_IF
+
+replacementComparer^.exitCount REF= _BindingSecondComparerExits;
+
+__TRY
+	_BindingComparer.BindEmbeddedComparer(comparer := replacementComparer^);
+	replacementComparer := 0;
+__CATCH(exceptionCode)
+	__DELETE(replacementComparer);
+	TOF_Core.ExceptionManager.RethrowLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	RETURN;
+__ENDTRY
+
+assertions.ThatBool(
+	actual := _BindingFirstComparerExits = 1 AND_THEN _BindingSecondComparerExits = 0,
+	message := "BindEmbeddedComparer replacement must immediately release the previous embedded comparer"
+).IsTrue();
+
+_BindingComparer.BindExternalComparer(comparer := _BindingExternal, key := 'axis');
+assertions.ThatBool(
+	actual := _BindingSecondComparerExits = 1,
+	message := "BindExternalComparer must immediately release the previous embedded comparer"
+).IsTrue();
+
+_BindingFirstComparerExits := 0;
+replacementComparer := __NEW(WorkflowBindingTask(name := "ReplacementBeforeAuto"));
+
+IF replacementComparer = 0 THEN
+	TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
+END_IF
+
+replacementComparer^.exitCount REF= _BindingFirstComparerExits;
+
+__TRY
+	_BindingComparer.BindEmbeddedComparer(comparer := replacementComparer^);
+	replacementComparer := 0;
+__CATCH(exceptionCode)
+	__DELETE(replacementComparer);
+	TOF_Core.ExceptionManager.RethrowLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	RETURN;
+__ENDTRY
+
 _BindingComparer.SetComparer(comparer := 0);
+assertions.ThatBool(
+	actual := _BindingFirstComparerExits = 1,
+	message := "SetComparer(0) must immediately release the previous embedded comparer"
+).IsTrue();
+
+// Verify dynamic disposal vs static retention, standalone Workflow = 0, and container FB_exit release.
+containerException := FALSE;
+
+__TRY
+	container := __NEW(StaticEmbeddedBindingContainer);
+
+	IF container = 0 THEN
+		TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
+	END_IF
+
+	dynamicNode := __NEW(TOF_Workflow.InvokeTaskActivity(workflow := container^.OwnerWorkflow));
+
+	IF dynamicNode = 0 THEN
+		TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
+	END_IF
+
+	dynamicInvoke := dynamicNode^;
+	container^.OwnerWorkflow.RegisterDynamicElement(element := dynamicNode^);
+	dynamicNode := 0;
+
+	dynamicNodeTask := __NEW(WorkflowBindingTask(name := "DynamicNodeTask"));
+
+	IF dynamicNodeTask = 0 THEN
+		TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
+	END_IF
+
+	dynamicNodeTask^.exitCount REF= _BindingDynamicNodeTaskExits;
+	dynamicInvoke.BindEmbeddedTask(task := dynamicNodeTask^);
+	dynamicNodeTask := 0;
+
+	staticTask := __NEW(WorkflowBindingTask(name := "StaticNodeTask"));
+
+	IF staticTask = 0 THEN
+		TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
+	END_IF
+
+	staticTask^.exitCount REF= _BindingStaticTaskExits;
+	container^.StaticInvoke.BindEmbeddedTask(task := staticTask^);
+	staticTask := 0;
+
+	staticComparer := __NEW(WorkflowBindingTask(name := "StaticNodeComparer"));
+
+	IF staticComparer = 0 THEN
+		TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
+	END_IF
+
+	staticComparer^.exitCount REF= _BindingStaticComparerExits;
+	container^.StaticCompare.BindEmbeddedComparer(comparer := staticComparer^);
+	staticComparer := 0;
+
+	standaloneTask := __NEW(WorkflowBindingTask(name := "StandaloneTask"));
+
+	IF standaloneTask = 0 THEN
+		TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
+	END_IF
+
+	standaloneTask^.exitCount REF= _BindingStandaloneTaskExits;
+	container^.StandaloneInvoke.BindEmbeddedTask(task := standaloneTask^);
+	standaloneTask := 0;
+
+	standaloneComparer := __NEW(WorkflowBindingTask(name := "StandaloneComparer"));
+
+	IF standaloneComparer = 0 THEN
+		TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
+	END_IF
+
+	standaloneComparer^.exitCount REF= _BindingStandaloneComparerExits;
+	container^.StandaloneCompare.BindEmbeddedComparer(comparer := standaloneComparer^);
+	standaloneComparer := 0;
+
+	container^.OwnerWorkflow.DisposeDynamicChildren();
+	assertions.ThatBool(
+		actual := _BindingDynamicNodeTaskExits = 1
+			AND_THEN _BindingStaticTaskExits = 0 AND_THEN _BindingStaticComparerExits = 0
+			AND_THEN _BindingStandaloneTaskExits = 0 AND_THEN _BindingStandaloneComparerExits = 0,
+		message := "DisposeDynamicChildren must release dynamic element dependencies and preserve static/standalone ones"
+	).IsTrue();
+
+	__DELETE(container);
+	assertions.ThatBool(
+		actual := _BindingStaticTaskExits = 1 AND_THEN _BindingStaticComparerExits = 1
+			AND_THEN _BindingStandaloneTaskExits = 1 AND_THEN _BindingStandaloneComparerExits = 1,
+		message := "Destroying the owner container must release static and standalone embedded dependencies"
+	).IsTrue();
+__CATCH(containerCleanupCode)
+	containerException := TRUE;
+__FINALLY
+	IF standaloneComparer <> 0 THEN
+		__DELETE(standaloneComparer);
+	END_IF
+
+	IF standaloneTask <> 0 THEN
+		__DELETE(standaloneTask);
+	END_IF
+
+	IF staticComparer <> 0 THEN
+		__DELETE(staticComparer);
+	END_IF
+
+	IF staticTask <> 0 THEN
+		__DELETE(staticTask);
+	END_IF
+
+	IF dynamicNodeTask <> 0 THEN
+		__DELETE(dynamicNodeTask);
+	END_IF
+
+	IF dynamicNode <> 0 THEN
+		__DELETE(dynamicNode);
+	END_IF
+
+	IF container <> 0 THEN
+		__DELETE(container);
+	END_IF
+__ENDTRY
+
+IF containerException THEN
+	TOF_Core.ExceptionManager.RethrowLastException(
+		exceptionCode := containerCleanupCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	RETURN;
+END_IF
+
 _BindingWorkflow.DisposeDynamicChildren();
 checkExternalComparerRecipe(assertions := assertions);]]></ST>
       </Implementation>
@@ -3712,7 +4505,10 @@ VAR
 	i : DINT;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[_LoadSource.CreateVariable(name := 'LocalStep', initialValue := workflowStep);
+        <ST><![CDATA[_LoadSourceTaskExits := 0;
+_LoadSourceComparerExits := 0;
+
+_LoadSource.CreateVariable(name := 'LocalStep', initialValue := workflowStep);
 _LoadIf.CreateVariable(name := 'FirstLimit', initialValue := firstLimit);
 _LoadIf.CreateVariable(name := 'SecondLimit', initialValue := secondLimit);
 _LoadIf.CreateVariable(name := 'LocalStep', initialValue := initialStep);
@@ -3728,6 +4524,8 @@ embeddedComparer := __NEW(WorkflowBindingTask(name := "Embedded comparer"));
 IF embeddedComparer = 0 THEN
 	TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
 END_IF
+
+embeddedComparer^.exitCount REF= _LoadSourceComparerExits;
 
 __TRY
 	_LoadCompare.BindEmbeddedComparer(comparer := embeddedComparer^);
@@ -3747,6 +4545,8 @@ embeddedTask := __NEW(WorkflowBindingTask(name := "Embedded task"));
 IF embeddedTask = 0 THEN
 	TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
 END_IF
+
+embeddedTask^.exitCount REF= _LoadSourceTaskExits;
 
 __TRY
 	_LoadEmbeddedInvoke.BindEmbeddedTask(task := embeddedTask^);
@@ -3783,6 +4583,11 @@ assertions.ThatBool(
 	message := "V1 serialization must omit the variables field on a condition"
 ).IsTrue();
 
+_ObserveLoadDependencies := TRUE;
+_LoadCreatedDependencyCount := 0;
+_LoadDependencyExits[0] := 0;
+_LoadDependencyExits[1] := 0;
+
 __TRY
 	_Loaded := _LoadLoader.LoadWorkflow(
 		reader := _LoadReader,
@@ -3801,6 +4606,8 @@ __CATCH(exceptionCode)
 	caught := exception <> 0 AND_THEN __QUERYINTERFACE(exception, configurationError);
 __ENDTRY
 
+_ObserveLoadDependencies := FALSE;
+
 IF NOT caught AND_THEN exception <> 0 THEN
 	assertions.ThatBool(
 		actual := FALSE,
@@ -3810,6 +4617,12 @@ ELSE
 	assertions.ThatBool(
 		actual := caught AND_THEN _Loaded = 0,
 		message := "Unresolved required variable must raise WorkflowConfigurationException and roll back load"
+	).IsTrue();
+	assertions.ThatBool(
+		actual := _LoadCreatedDependencyCount = 2
+			AND_THEN _LoadDependencyExits[0] = 1 AND_THEN _LoadDependencyExits[1] = 1
+			AND_THEN _LoadSourceComparerExits = 0 AND_THEN _LoadSourceTaskExits = 0,
+		message := "Failed load must release both created embedded dependencies once without releasing source dependencies"
 	).IsTrue();
 END_IF
 

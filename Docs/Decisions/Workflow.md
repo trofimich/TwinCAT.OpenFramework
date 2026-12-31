@@ -1,5 +1,57 @@
 # Workflow: current status and implementation contracts
 
+<a id="workflow-direct-embedded-ownership-2026-12-31"></a>
+
+## 2026-12-31. Removing `IWorkflow.AttachEmbeddedDependency` and direct ownership of embedded dependencies (`1.1.0.0`)
+
+Superseding the `AttachEmbeddedDependency` portion of
+[2026-12-05](#workflow-interface-consolidation-2026-12-05), `IWorkflow.AttachEmbeddedDependency` was removed from
+`IWorkflow` and `Workflow`. Exclusive ownership of `EMBEDDED` dependencies now lives directly in
+`InvokeTaskActivity` (`TOF_Tasks.ITask`) and `CompareVariableCondition` (`TOF_Core.IComparer`).
+
+- **Motivation**: Keeping `EMBEDDED` dependencies in `Workflow._DynamicChildren` broke direct element ownership,
+  created dangling references on static elements after `Workflow.DisposeDynamicChildren()`, retained replaced
+  dependencies until workflow disposal, and prevented standalone `Workflow = 0` embedded bindings.
+- **Direct ownership and cleanup**:
+  - `_BindingKind = DEPENDENCY_BINDING_KIND.EMBEDDED` together with non-zero `_Task` / `_Comparer` is the single
+    source of truth for ownership (no extra owner flags or global uniqueness registry).
+  - Private no-throw helpers `InvokeTaskActivity.releaseEmbeddedTask` and
+    `CompareVariableCondition.releaseEmbeddedComparer` detach the reference, clear `_Task`/`_Comparer`,
+    `_BindingKind`, and `_ExternalKey`, and call `TOF_Core.Memory.TryReleaseDynamicObject(instance := ...)`.
+  - `FB_exit` calls these helpers only when `NOT bInCopyCode`; Online Change relocation (`bInCopyCode = TRUE`)
+    preserves ownership of the live dynamic dependency for the copied instance.
+  - `Workflow.RegisterDynamicElement` and `Workflow.DisposeDynamicChildren` are unchanged: disposing registered
+    dynamic elements invokes their `FB_exit`, which attempts to release any owned embedded dependency. Static
+    elements attempt release upon rebinding or in their own `FB_exit(bInCopyCode := FALSE)`.
+- **Binding and exception-safety contract**:
+  - `BindEmbeddedTask` and `BindEmbeddedComparer` allow standalone elements (`Workflow = 0`), symmetrically with
+    `BindExternal*`, `Configure`, and `SetComparer`. Both `Bind*Task` methods, both `Bind*Comparer` methods,
+    and `SetComparer` require `Busy = FALSE` on any associated workflow. The comparer methods also require
+    `PASSIVE_READY` from the enclosing activity when one is present.
+  - Callers transfer a fresh, exclusively owned dynamic instance implementing `TOF_Core.ISerializable` (not the
+    element itself or its owning workflow). There is no cross-node uniqueness tracking.
+  - Self-rebinding the currently owned `EMBEDDED` instance is rejected with `WorkflowConfigurationException` without
+    mutation or release in `bindTask`, `Configure`, `bindComparer`, and `SetComparer` (when nonzero).
+  - Validate before changing the binding. Save the previous owned reference locally, update the binding fields
+    in sequence in the owning PLC task, then make one no-throw attempt to release the previous instance through
+    `TryReleaseDynamicObject`. This includes `SetComparer(comparer := 0)`. If release returns `FALSE`, physical
+    deallocation remains unconfirmed and the new binding stays in effect. Discard all references to the previous
+    dependency after the attempt.
+  - Finish outstanding dependency work and end all borrows before replacing or disposing of an embedded instance.
+    Dependency callbacks, including task lifecycle methods, `Compare`, `Serialize`, and `FB_exit`, must avoid
+    reentering configuration or disposal of the node or graph that uses or releases the dependency.
+  - Existing JSON v1 recipes load through the same `WorkflowLoader` and `WorkflowSerialization` interfaces.
+- **Compatibility (breaking change in `1.1.0.0`)**:
+  - Finish active work on the old graph and fully reinitialize the application by reset or download to migrate
+    from a build with `IWorkflow.AttachEmbeddedDependency`. An Online Change across the ownership change could
+    preserve old registry entries alongside the new owners. External implementations of `IWorkflow` must
+    remove `AttachEmbeddedDependency`, and consuming projects must rebuild.
+  - Custom implementations of `IInvokeTaskActivity` or `ICompareVariableCondition` that accept `EMBEDDED`
+    dependencies must manage direct ownership, self-rebind rejection, and non-relocating `FB_exit` release
+    themselves.
+  - `InvokeTaskActivity` and `CompareVariableCondition` rely on inherited `{attribute 'no_assign'}` from
+    `WorkflowLifecycleObject` and `Condition` respectively (pending XAE Build 4026 compile verification).
+
 <a id="workflow-owned-variables-only-2026-12-30"></a>
 
 ## 2026-12-30. Owned-only variable model and redesigned `IVariableScope` (`1.1.0.0`)

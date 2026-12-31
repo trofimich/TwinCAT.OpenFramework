@@ -12,7 +12,7 @@ License: https://opensource.org/license/mit
 <description>
 <h2>Bind a task</h2>
 Use $Configure for a task supplied directly in ST. For saved recipes, use $BindEmbeddedTask
-to transfer a fresh task to the workflow or $BindExternalTask to borrow a task by key.
+to transfer exclusive ownership of a fresh task to this activity or $BindExternalTask to borrow a task by key.
 For a borrowed task, the activity acquires exclusive control within its owning PLC task before starting.
 Other activities may bind the same instance and run it sequentially. The provider keeps it alive and
 excludes lifecycle calls from outside this registry during the run. A borrowed task already running
@@ -35,6 +35,11 @@ acquires control and resets the stopped task before starting. Resetting an embed
 <c>READY</c>; if <c>Reset</c> is refused (for example, by <c>CheckStartPermission</c>), the activity remains
 in <c>ACTIVE_RESETTING</c> until the owner permits recovery. Drain outstanding work before disposing of or
 moving the graph to another PLC task.
+<note type="information">
+Non-copyable: relies on inherited <c>{attribute 'no_assign'}</c> from <c>WorkflowLifecycleObject</c> (pending
+Build 4026 compile verification) because copying would alias owned embedded task references and borrowed
+control state.
+</note>
 </description>
 *)
 
@@ -146,8 +151,13 @@ _ControlSlot := freeSlot;]]></ST>
       <Declaration><![CDATA[(*!
 <summary>Binds a task whose type and configuration will be stored in a workflow recipe.</summary>
 <description>
-Follows $IInvokeTaskActivity.BindEmbeddedTask. The owner retains an accepted embedded task until
-workflow disposal, including after rebinding.
+Follows $IInvokeTaskActivity.BindEmbeddedTask. This activity owns an accepted embedded task until it is
+replaced by another binding or destroyed in non-relocating <c>FB_exit</c>.
+After installing the new binding, the activity makes one no-throw attempt to release the previous embedded task.
+The new binding stays in effect even if physical deallocation cannot be confirmed.
+Finish outstanding work on any previously owned embedded task and end all borrows before replacement or disposal.
+During any embedded task callback, including task lifecycle methods, <c>Serialize</c> and <c>FB_exit</c>, do not
+reenter configuration or disposal of the activity or its graph while either is using or releasing the task.
 </description>
 <param name="task">Fresh dynamic task implementing TOF_Core.ISerializable.</param>
 *)
@@ -169,6 +179,11 @@ END_VAR]]></Declaration>
 <description>
 Follows $IInvokeTaskActivity.BindExternalTask. Keep all nodes that use the same external instance in
 one cyclic PLC task. The activity rejects run conflicts before task lifecycle calls.
+After installing the new binding, the activity makes one no-throw attempt to release the previous embedded task.
+The new binding stays in effect even if physical deallocation cannot be confirmed.
+Finish outstanding work on any previously owned embedded task and end all borrows before replacement or disposal.
+During any embedded task callback, including task lifecycle methods, <c>Serialize</c> and <c>FB_exit</c>, do not
+reenter configuration or disposal of the activity or its graph while either is using or releasing the task.
 </description>
 <param name="task">Existing task owned by the application.</param>
 <param name="key">Stable lookup key for the external dependency resolver.</param>
@@ -196,6 +211,8 @@ VAR_INPUT
 END_VAR
 VAR
 	ownerWorkflow : IWorkflow;
+	serializable : TOF_Core.ISerializable;
+	previousEmbeddedTask : TOF_Core.IObject;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[ownerWorkflow := Workflow;
@@ -218,14 +235,17 @@ CASE kind OF
 			);
 		END_IF
 
-		IF ownerWorkflow = 0 THEN
+		IF task = 0
+			OR_ELSE NOT task.IsDynamicInstance
+			OR_ELSE task.SelfAddress = SelfAddress
+			OR_ELSE (ownerWorkflow <> 0 AND_THEN task.SelfAddress = ownerWorkflow.SelfAddress)
+			OR_ELSE NOT __QUERYINTERFACE(task, serializable)
+		THEN
 			throwTaskConfigurationError(
 				sourcePOUName := __POUNAME(),
-				message := "Workflow does not accept embedded dependencies"
+				message := TOF_Core.WideStrings.Concat255("Expected a dynamic serializable dependency at ", Name)
 			);
 		END_IF
-
-		ownerWorkflow.AttachEmbeddedDependency(dependency := task, element := THIS^);
 
 	DEPENDENCY_BINDING_KIND.EXTERNAL_KEY:
 		IF task = 0 OR_ELSE key = '' THEN
@@ -241,9 +261,27 @@ ELSE
 	);
 END_CASE
 
+IF _BindingKind = DEPENDENCY_BINDING_KIND.EMBEDDED
+	AND_THEN _Task <> 0
+	AND_THEN task.SelfAddress = _Task.SelfAddress
+THEN
+	throwTaskConfigurationError(
+		sourcePOUName := __POUNAME(),
+		message := "Cannot rebind the currently owned embedded task"
+	);
+END_IF
+
+IF _BindingKind = DEPENDENCY_BINDING_KIND.EMBEDDED AND_THEN _Task <> 0 THEN
+	previousEmbeddedTask := _Task;
+END_IF
+
 _Task := task;
 _BindingKind := kind;
-_ExternalKey := key;]]></ST>
+_ExternalKey := key;
+
+IF previousEmbeddedTask <> 0 THEN
+	TOF_Core.Memory.TryReleaseDynamicObject(instance := previousEmbeddedTask);
+END_IF]]></ST>
       </Implementation>
     </Method>
     <Property Name="ClassName" Id="{535d0327-a4db-4687-8471-79785ff04224}">
@@ -268,15 +306,24 @@ PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
 <summary>Configures the task to be executed.</summary>
 <description>
 Requires a nonzero task instance and PASSIVE_READY. Validation precedes mutation; rejection preserves the
-previous dependency and its execution. The task remains borrowed and must stay alive until cleanup completes.
+previous dependency and its execution. Rebinding the currently owned embedded task instance is rejected
+without mutation or release. The task remains borrowed and must stay alive until cleanup completes.
 This execution-only binding clears any previous recipe binding.
+After installing the new binding, the activity makes one no-throw attempt to release the previous embedded task.
+The new binding stays in effect even if physical deallocation cannot be confirmed.
 Reset the activity before replacing the dependency after a finished run; no hot replacement is performed.
+Finish outstanding work on any previously owned embedded task and end all borrows before replacement or disposal.
+During any embedded task callback, including task lifecycle methods, <c>Serialize</c> and <c>FB_exit</c>, do not
+reenter configuration or disposal of the activity or its graph while either is using or releasing the task.
 </description>
 <param name="task">The task instance to execute.</param>
 *)
 METHOD FINAL Configure
 VAR_INPUT
 	task : TOF_Tasks.ITask;
+END_VAR
+VAR
+	previousEmbeddedTask : TOF_Core.IObject;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF task = 0 THEN
@@ -296,9 +343,27 @@ IF State <> WORKFLOW_ELEMENT_STATE.PASSIVE_READY THEN
 	);
 END_IF
 
+IF _BindingKind = DEPENDENCY_BINDING_KIND.EMBEDDED
+	AND_THEN _Task <> 0
+	AND_THEN task.SelfAddress = _Task.SelfAddress
+THEN
+	throwTaskConfigurationError(
+		sourcePOUName := __POUNAME(),
+		message := "Cannot rebind the currently owned embedded task"
+	);
+END_IF
+
+IF _BindingKind = DEPENDENCY_BINDING_KIND.EMBEDDED AND_THEN _Task <> 0 THEN
+	previousEmbeddedTask := _Task;
+END_IF
+
 _Task := task;
 _BindingKind := DEPENDENCY_BINDING_KIND.UNSPECIFIED;
-_ExternalKey := '';]]></ST>
+_ExternalKey := '';
+
+IF previousEmbeddedTask <> 0 THEN
+	TOF_Core.Memory.TryReleaseDynamicObject(instance := previousEmbeddedTask);
+END_IF]]></ST>
       </Implementation>
     </Method>
     <Method Name="Deserialize" Id="{abb6c1cc-abe4-442f-9e98-a8eeee2bb29b}">
@@ -330,9 +395,13 @@ workflowContext.BindTask(node := reader.GetField(node := node, name := FIELD_TAS
     </Method>
     <Method Name="FB_exit" Id="{22ee4f66-92c5-4c2b-8d6d-4749095b9149}">
       <Declaration><![CDATA[(*!
-<summary>Clears this activity's registry slot during non-relocating destruction.</summary>
-<description>Dispose only after draining the task and with its PLC task excluded from concurrent access.
-Does not drive task lifecycle callbacks. A relocating exit preserves the copied control slot.</description>
+<summary>Clears the control slot and attempts to release the embedded task during non-relocating destruction.</summary>
+<description>
+Drain the task and end all borrows before disposal. Exclude concurrent access from its PLC task.
+The activity makes one no-throw release attempt for any owned embedded task. Discard its interfaces
+even if physical deallocation cannot be confirmed. A relocating exit preserves the control slot and
+owned embedded task for the copied activity.
+</description>
 <param name="bInCopyCode">TRUE when the instance is being copied by Online Change.</param>
 *)
 METHOD FB_exit : BOOL
@@ -340,9 +409,10 @@ VAR_INPUT
 	bInCopyCode: BOOL; // TRUE: the instance will be copied to the copy code afterward (online change)
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[(* A relocating exit during online change preserves the copied control slot. *)
+        <ST><![CDATA[(* A relocating exit during online change preserves the copied control slot and owned embedded task. *)
 IF NOT bInCopyCode THEN
 	releaseBorrowedTaskControl();
+	releaseEmbeddedTask();
 END_IF
 
 FB_exit := TRUE;]]></ST>
@@ -673,6 +743,24 @@ METHOD PRIVATE releaseBorrowedTaskControl]]></Declaration>
 END_IF]]></ST>
       </Implementation>
     </Method>
+    <Method Name="releaseEmbeddedTask" Id="{06c9bb92-31ac-4527-ba31-de78f76499c2}" FolderPath="Service members\">
+      <Declaration><![CDATA[(* Releases the owned embedded task without throwing exceptions. *)
+METHOD PRIVATE releaseEmbeddedTask
+VAR
+	ownedTask : TOF_Core.IObject;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _BindingKind <> DEPENDENCY_BINDING_KIND.EMBEDDED OR_ELSE _Task = 0 THEN
+	RETURN;
+END_IF
+
+ownedTask := _Task;
+_Task := 0;
+_BindingKind := DEPENDENCY_BINDING_KIND.UNSPECIFIED;
+_ExternalKey := '';
+TOF_Core.Memory.TryReleaseDynamicObject(instance := ownedTask);]]></ST>
+      </Implementation>
+    </Method>
     <Property Name="SelfSize" Id="{cb67ecf2-c298-4211-a9bc-cf4579b49edf}">
       <Declaration><![CDATA[(*!
 <summary>Reports the size of this concrete function block instance in bytes.</summary>
@@ -739,6 +827,11 @@ END_IF]]></ST>
     <Property Name="Task" Id="{f4475b16-41ef-4101-803e-4db5ae6d2efc}">
       <Declaration><![CDATA[(*!
 <summary>Returns the configured task instance, or 0 before configuration.</summary>
+<description>
+For <c>EMBEDDED</c> bindings, the returned interface is borrowed and valid only until the binding is
+replaced or this activity is destroyed in non-relocating <c>FB_exit</c>; callers must stop using the
+borrowed reference before then.
+</description>
 *)
 {attribute 'monitoring' := 'call'}
 PROPERTY FINAL Task : TOF_Tasks.ITask]]></Declaration>

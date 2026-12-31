@@ -591,14 +591,36 @@ Older recipes without that field load with the budget disabled. Custom node seri
 
 A task supplied directly through `InvokeTaskActivity.Configure` is available for execution. To save that
 step in a recipe, use `IInvokeTaskActivity.BindExternalTask` for an application-owned task resolved by key, or
-`IInvokeTaskActivity.BindEmbeddedTask` for a fresh dynamic task the workflow owns. Embedded tasks implement
-`ISerializable` and need a dependency factory when the recipe is loaded. A custom task
-activity that supports these recipe bindings implements `IInvokeTaskActivity`.
+`IInvokeTaskActivity.BindEmbeddedTask` for a fresh dynamic task owned directly by that activity. Embedded tasks
+implement `ISerializable`, are allowed on standalone activities (`Workflow = 0`), and need a dependency factory
+when the recipe is loaded. Replacing the binding or destroying the activity in non-relocating `FB_exit`
+triggers one attempt to release the owned task. Rebinding the currently owned instance is rejected.
+A custom task activity that supports these recipe bindings implements `IInvokeTaskActivity`.
 
 For a comparer used in a saved recipe, use `ICompareVariableCondition.BindExternalComparer` with a stable key
 for an application-owned instance, or `ICompareVariableCondition.BindEmbeddedComparer` for a fresh dynamic
-serializable instance that the workflow takes ownership of. A custom comparison condition
-that supports these bindings implements `ICompareVariableCondition`.
+serializable instance owned directly by that condition. Standalone conditions (`Workflow = 0`) are permitted.
+For `BindEmbeddedComparer`, `BindExternalComparer`, and `SetComparer`, any enclosing activity must be in
+`PASSIVE_READY` and any associated workflow must have `Busy = FALSE`. Replacement (including via
+`SetComparer(comparer := 0)`) or non-relocating destruction triggers one attempt to release the owned comparer.
+Rebinding the currently owned instance is rejected. A custom comparison condition that supports these bindings
+implements `ICompareVariableCondition`.
+
+Finish outstanding work and end all borrows before replacing or disposing of an embedded dependency.
+Updates in the owning PLC task install the new binding before attempting to release the old dependency.
+If `TryReleaseDynamicObject` returns `FALSE`, deallocation remains unconfirmed and the new binding stays
+in effect. Discard references to the old dependency after the attempt. During dependency callbacks, including
+task lifecycle methods, `Compare`, `Serialize`, and `FB_exit`, do not reenter configuration or disposal of
+the node or graph using or releasing the dependency.
+
+When upgrading from a build that still had `IWorkflow.AttachEmbeddedDependency`, finish active work on the
+old graph and fully reinitialize the application by reset or download. An Online Change across the ownership
+change could preserve old registry entries alongside the new owners. Custom `IWorkflow` implementations
+must remove `AttachEmbeddedDependency`. Custom implementations of `IInvokeTaskActivity` or `ICompareVariableCondition`
+that accept `EMBEDDED` dependencies must manage direct ownership, self-rebind rejection, and non-relocating
+`FB_exit` release themselves.
+`InvokeTaskActivity` and `CompareVariableCondition` rely on inherited `{attribute 'no_assign'}` from
+`WorkflowLifecycleObject` and `Condition` respectively (pending XAE Build 4026 compile verification).
 
 To migrate a saved v1 node of type `TOF_Workflow.WaitVariableValueActivity`, change its
 `type` to `TOF_Workflow.WaitConditionActivity` and keep its nested `condition` object.

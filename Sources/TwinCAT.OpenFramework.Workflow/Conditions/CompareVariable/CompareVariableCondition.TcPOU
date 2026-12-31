@@ -25,6 +25,11 @@ Descriptors must describe live readable storage matching their categories; strin
 their storage. Operands remain borrowed during evaluation. Comparer and conversion exceptions propagate
 without fallback. Evaluation does not update configuration or acquire or release operand ownership.
 Raises an exception when evaluated before configuration or when a referenced variable cannot be resolved.
+<note type="information">
+Non-copyable: relies on inherited <c>{attribute 'no_assign'}</c> from <c>Condition</c> (pending Build 4026
+compile verification) because copying would alias owned embedded comparer references and reference-value
+storage.
+</note>
 </description>
 *)
 
@@ -71,8 +76,15 @@ END_VAR]]></Declaration>
       <Declaration><![CDATA[(*!
 <summary>Binds a comparer whose type and configuration will be stored in a workflow recipe.</summary>
 <description>
-Follows $ICompareVariableCondition.BindEmbeddedComparer. The workflow retains an accepted embedded
-comparer until workflow disposal, including after this condition is rebound.
+Follows $ICompareVariableCondition.BindEmbeddedComparer.
+Any <c>EnclosingActivity</c> must be in <c>PASSIVE_READY</c>. Any associated workflow must have <c>Busy = FALSE</c>.
+This condition owns an accepted embedded comparer until it is replaced or destroyed in non-relocating
+<c>FB_exit</c>.
+After installing the new binding, the condition makes one no-throw attempt to release the previous embedded comparer.
+The new binding stays in effect even if physical deallocation cannot be confirmed.
+Finish using the previous embedded comparer and end all borrows before replacement or disposal.
+During any embedded comparer callback, including <c>Compare</c>, <c>Serialize</c> and <c>FB_exit</c>, do not
+reenter configuration or disposal of the condition or its graph while either is using or releasing the comparer.
 </description>
 <param name="comparer">Fresh dynamic comparer implementing TOF_Core.ISerializable.</param>
 *)
@@ -93,6 +105,12 @@ END_VAR]]></Declaration>
 <summary>Binds a borrowed comparer whose key will be stored in a workflow recipe.</summary>
 <description>
 Follows $ICompareVariableCondition.BindExternalComparer.
+Any <c>EnclosingActivity</c> must be in <c>PASSIVE_READY</c>. Any associated workflow must have <c>Busy = FALSE</c>.
+After installing the new binding, the condition makes one no-throw attempt to release the previous embedded comparer.
+The new binding stays in effect even if physical deallocation cannot be confirmed.
+Finish using the previous embedded comparer and end all borrows before replacement or disposal.
+During any embedded comparer callback, including <c>Compare</c>, <c>Serialize</c> and <c>FB_exit</c>, do not
+reenter configuration or disposal of the condition or its graph while either is using or releasing the comparer.
 </description>
 <param name="comparer">Existing comparer owned by the application.</param>
 <param name="key">Stable lookup key for the external dependency resolver.</param>
@@ -120,6 +138,8 @@ VAR_INPUT
 END_VAR
 VAR
 	ownerWorkflow : IWorkflow;
+	serializable : TOF_Core.ISerializable;
+	previousEmbeddedComparer : TOF_Core.IObject;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[ValidateConfigurationAllowed(sourcePOUName := __POUNAME());
@@ -144,15 +164,17 @@ CASE kind OF
 
 		ownerWorkflow := Workflow;
 
-		IF ownerWorkflow = 0 THEN
+		IF NOT comparer.IsDynamicInstance
+			OR_ELSE comparer.SelfAddress = SelfAddress
+			OR_ELSE (ownerWorkflow <> 0 AND_THEN comparer.SelfAddress = ownerWorkflow.SelfAddress)
+			OR_ELSE NOT __QUERYINTERFACE(comparer, serializable)
+		THEN
 			throwComparerBindingError(
 				sourcePOUName := __POUNAME(),
 				sourcePosition := __POSITION(),
-				message := "Workflow does not accept embedded dependencies"
+				message := TOF_Core.WideStrings.Concat255("Expected a dynamic serializable dependency at ", Name)
 			);
 		END_IF
-
-		ownerWorkflow.AttachEmbeddedDependency(dependency := comparer, element := THIS^);
 
 	DEPENDENCY_BINDING_KIND.EXTERNAL_KEY:
 		IF key = '' THEN
@@ -170,9 +192,28 @@ ELSE
 	);
 END_CASE
 
+IF _BindingKind = DEPENDENCY_BINDING_KIND.EMBEDDED
+	AND_THEN _Comparer <> 0
+	AND_THEN comparer.SelfAddress = _Comparer.SelfAddress
+THEN
+	throwComparerBindingError(
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "Cannot rebind the currently owned embedded comparer"
+	);
+END_IF
+
+IF _BindingKind = DEPENDENCY_BINDING_KIND.EMBEDDED AND_THEN _Comparer <> 0 THEN
+	previousEmbeddedComparer := _Comparer;
+END_IF
+
 _Comparer := comparer;
 _BindingKind := kind;
-_ExternalKey := key;]]></ST>
+_ExternalKey := key;
+
+IF previousEmbeddedComparer <> 0 THEN
+	TOF_Core.Memory.TryReleaseDynamicObject(instance := previousEmbeddedComparer);
+END_IF]]></ST>
       </Implementation>
     </Method>
     <Property Name="ClassName" Id="{fab625c7-99bf-4544-8456-04904e433ff5}">
@@ -243,7 +284,11 @@ compareOperands := activeComparer.Compare(first := first, second := second);]]><
     <Property Name="Comparer" Id="{c5cee58f-97b1-4e3b-b4c0-30a32d650a18}">
       <Declaration><![CDATA[(*!
 <summary>Returns the active custom comparer, or zero when automatic comparison is selected.</summary>
-<description>The returned interface is borrowed. Use $SetComparer to change the strategy for execution.</description>
+<description>
+The returned interface is borrowed. For <c>EMBEDDED</c> bindings, it is valid only until the binding is
+replaced or this condition is destroyed in non-relocating <c>FB_exit</c>; callers must stop using the
+borrowed reference before then. Use $SetComparer to change the strategy for execution.
+</description>
 *)
 {attribute 'monitoring' := 'call'}
 PROPERTY FINAL Comparer : TOF_Core.IComparer]]></Declaration>
@@ -545,12 +590,14 @@ END_CASE]]></ST>
     </Method>
     <Method Name="FB_exit" Id="{a6ce3e19-6f11-4f34-a7c3-4b9eff5768e5}">
       <Declaration><![CDATA[(*!
-<summary>Releases the owned comparison reference snapshot during non-relocating destruction.</summary>
+<summary>Disposes of the snapshot and attempts to release the embedded comparer on ordinary destruction.</summary>
 <description>
-Uses GENERIC_VALUE.Release when bInCopyCode is FALSE and completes without exceptions under its cleanup
-contract. During online-change copy exit (bInCopyCode = TRUE), preserves the owned reference snapshot for the
-copied instance. Borrowed aliases to a released snapshot become invalid.
+Finish using the comparer and reference snapshot and end all borrows before disposal. Ordinary destruction
+uses <c>GENERIC_VALUE.Release</c> for the snapshot and makes one no-throw release attempt for any owned
+embedded comparer. Discard borrowed interfaces even if physical deallocation cannot be confirmed.
+A relocating exit preserves the reference snapshot and owned embedded comparer for the copied condition.
 </description>
+<param name="bInCopyCode">TRUE when the instance is being copied by Online Change.</param>
 *)
 METHOD FB_exit : BOOL
 VAR_INPUT
@@ -561,7 +608,8 @@ END_VAR]]></Declaration>
 	RETURN;
 END_IF
 
-_ReferenceValue.Release();]]></ST>
+_ReferenceValue.Release();
+releaseEmbeddedComparer();]]></ST>
       </Implementation>
     </Method>
     <Property Name="FirstVariableName" Id="{97c2ca05-cf60-4c11-b293-d16b084fe0ab}">
@@ -754,25 +802,73 @@ END_IF]]></ST>
       <Declaration><![CDATA[(*!
 <summary>Sets the custom comparer for execution, or selects automatic comparison if zero is supplied.</summary>
 <description>
-Use in the owning PLC task. The associated workflow, if any, must not be busy.
+Configure in the owning PLC task.
+Any <c>EnclosingActivity</c> must be in <c>PASSIVE_READY</c>. Any associated workflow must have <c>Busy = FALSE</c>.
 Changes only the comparer binding.
 A nonzero comparer is borrowed. Its provider keeps it alive while used. It receives both descriptors
 unchanged and defines its supported representations. Comparer exceptions propagate to the caller.
-This operation clears the persistence role, even for the same instance. A nonzero execution-only
-comparer cannot be saved in a recipe until an explicit recipe binding is installed.
+Rebinding the currently owned embedded comparer instance (nonzero) is rejected without mutation or release.
+This operation clears the persistence role, including for the same borrowed instance or when zero is passed.
+After installing the new binding, the condition makes one no-throw attempt to release the previous embedded comparer.
+The new binding stays in effect even if physical deallocation cannot be confirmed.
+A nonzero execution-only comparer cannot be saved in a recipe until an explicit recipe binding is installed.
+Finish using the previous embedded comparer and end all borrows before replacement or disposal.
+During any embedded comparer callback, including <c>Compare</c>, <c>Serialize</c> and <c>FB_exit</c>, do not
+reenter configuration or disposal of the condition or its graph while either is using or releasing the comparer.
 </description>
 <param name="comparer">Borrowed strategy, or zero to select automatic comparison.</param>
 *)
 METHOD FINAL SetComparer
 VAR_INPUT
 	comparer : TOF_Core.IComparer;
+END_VAR
+VAR
+	previousEmbeddedComparer : TOF_Core.IObject;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[ValidateConfigurationAllowed(sourcePOUName := __POUNAME());
 
+IF _BindingKind = DEPENDENCY_BINDING_KIND.EMBEDDED
+	AND_THEN _Comparer <> 0
+	AND_THEN comparer <> 0
+	AND_THEN comparer.SelfAddress = _Comparer.SelfAddress
+THEN
+	throwComparerBindingError(
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "Cannot rebind the currently owned embedded comparer"
+	);
+END_IF
+
+IF _BindingKind = DEPENDENCY_BINDING_KIND.EMBEDDED AND_THEN _Comparer <> 0 THEN
+	previousEmbeddedComparer := _Comparer;
+END_IF
+
 _Comparer := comparer;
 _BindingKind := DEPENDENCY_BINDING_KIND.UNSPECIFIED;
-_ExternalKey := '';]]></ST>
+_ExternalKey := '';
+
+IF previousEmbeddedComparer <> 0 THEN
+	TOF_Core.Memory.TryReleaseDynamicObject(instance := previousEmbeddedComparer);
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="releaseEmbeddedComparer" Id="{6e1d1de0-7c94-4e5d-a774-523c5d0cbc07}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Releases the owned embedded comparer without throwing exceptions. *)
+METHOD PRIVATE releaseEmbeddedComparer
+VAR
+	ownedComparer : TOF_Core.IObject;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF _BindingKind <> DEPENDENCY_BINDING_KIND.EMBEDDED OR_ELSE _Comparer = 0 THEN
+	RETURN;
+END_IF
+
+ownedComparer := _Comparer;
+_Comparer := 0;
+_BindingKind := DEPENDENCY_BINDING_KIND.UNSPECIFIED;
+_ExternalKey := '';
+TOF_Core.Memory.TryReleaseDynamicObject(instance := ownedComparer);]]></ST>
       </Implementation>
     </Method>
     <Method Name="resolveVariable" Id="{95188d0c-5227-45ed-be92-772d8f1e021f}" FolderPath="Service methods\">
