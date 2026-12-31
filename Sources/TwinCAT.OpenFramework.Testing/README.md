@@ -131,8 +131,15 @@ Run each test tree, runner, and reporter from one cyclic PLC task only, and do n
 
 `TestRunner.Execute(cleanupTaskMemory : BOOL := TRUE)` assigns responsibility for both OOM checks and task memory cleanup.
 
-* For standalone tests, call `runner.Execute()`. The runner calls `DynamicMemoryManager.RaiseIfAllocationFailed()` before work, calls `CleanupMemory()` after handlers and the last use of transient exceptions, then calls `RaiseIfAllocationFailed()` as the final action. Both checks run outside recoverable handlers.
-* Under `AutomationRunner` or when several runners share one task, call `runner.Execute(cleanupTaskMemory := FALSE)`. The host performs the entry check before any task work, cleans up after all handlers and consumers, then performs the final check. The runner skips all three calls.
+* For standalone tests, call `runner.Execute()`. The runner calls `DynamicMemoryManager.RaiseIfAllocationFailed()` before
+  its work. After its cycle and handlers, it calls `CleanupMemory()` to clear the current task's exception payload and
+  delete its registered auto-disposed objects, then calls `RaiseIfAllocationFailed()` as the final action before returning.
+* Call `runner.Execute(cleanupTaskMemory := FALSE)` under `AutomationRunner`, when several runners share one task, or when
+  code in the task continues to handle exceptions or use auto-disposed objects after the runner call. The host calls
+  `RaiseIfAllocationFailed()` before any task work, calls `CleanupMemory()` after all handlers and consumers, then calls
+  `RaiseIfAllocationFailed()` again as the final action.
+
+In either mode, both OOM checks run outside recoverable handlers.
 
 Only application reinitialization clears the fatal allocation latch.
 
