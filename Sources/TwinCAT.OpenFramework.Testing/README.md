@@ -129,7 +129,12 @@ Run each test tree, runner, and reporter from one cyclic PLC task only, and do n
 
 `SingleCycleTestExample` and `MultiCycleTestExample` in `HowTo` use completely separate objects and in-memory reports, so you can map them to different PLC tasks to see this setup. *(By default, `HowTo` maps `MAIN` on `PlcTask` and `MAIN` calls `SingleCycleTestExample.Execute()` — never run the same `PROGRAM` both from `MAIN` and from its own task mapping at the same time.)*
 
-For standalone tests, call `runner.Execute()` (which defaults `cleanupTaskMemory` to `TRUE`). In this mode `Execute` owns the full task boundary: it calls `DynamicMemoryManager.RaiseIfAllocationFailed()` at entry before running work, runs `CleanupMemory()` after handlers, and calls `RaiseIfAllocationFailed()` again as the final action outside `__TRY`/`__CATCH`. Call it after any other code in that cycle that reads temporary exceptions. If you run tests inside `AutomationRunner` (or run multiple test runners in one task), pass `cleanupTaskMemory := FALSE` so the host owns both entry and final `DynamicMemoryManager.RaiseIfAllocationFailed()` checks as well as `CleanupMemory()` at the end of the cycle. (This replaces the earlier behavior where `cleanupTaskMemory := FALSE` still called `RaiseIfAllocationFailed()` inside `TestRunner.Execute`. Once dynamic memory runs out, the global flag stays set until the PLC application restarts.)
+`TestRunner.Execute(cleanupTaskMemory : BOOL := TRUE)` assigns responsibility for both OOM checks and task memory cleanup.
+
+* For standalone tests, call `runner.Execute()`. The runner calls `DynamicMemoryManager.RaiseIfAllocationFailed()` before work, calls `CleanupMemory()` after handlers and the last use of transient exceptions, then calls `RaiseIfAllocationFailed()` as the final action. Both checks run outside recoverable handlers.
+* Under `AutomationRunner` or when several runners share one task, call `runner.Execute(cleanupTaskMemory := FALSE)`. The host performs the entry check before any task work, cleans up after all handlers and consumers, then performs the final check. The runner skips all three calls.
+
+Only application reinitialization clears the fatal allocation latch.
 
 ## Migration from TcUnit / older test versions
 

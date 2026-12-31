@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1" ProductVersion="3.1.4026.21">
   <POU Name="WorkflowContractTestFixture" Id="{c420144d-dae1-4264-b0c8-03a582be053e}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -21,8 +21,7 @@ The case releases it before fixture destruction, including when a scenario repor
 FUNCTION_BLOCK WorkflowContractTestFixture EXTENDS TOF_Core.Object
 	IMPLEMENTS TOF_Workflow.IWorkflowElementFactory,
 		TOF_Workflow.IWorkflowDependencyFactory,
-		TOF_Workflow.IWorkflowDependencyResolver,
-		TOF_Workflow.IWorkflowLoadVariableBinder
+		TOF_Workflow.IWorkflowDependencyResolver
 VAR_STAT
 	// Initialized static metadata available during inherited base initialization.
 	{attribute 'hide'}
@@ -45,7 +44,6 @@ VAR
 	// Owns the loaded workflow until the release check or fixture teardown.
 	_Loaded : TOF_Workflow.IWorkflow;
 	_LoadExternal : UINT;
-	_BindLoadVariables : BOOL;
 
 	_EmbeddedLifecycleWorkflow : TOF_Workflow.Workflow;
 	_EmbeddedLifecycle : TOF_Workflow.InvokeTaskActivity(workflow := _EmbeddedLifecycleWorkflow);
@@ -202,6 +200,7 @@ VAR
 	_ScopeContextParent : TOF_Workflow.SequenceActivity(workflow := _ScopeWorkflow);
 	_ScopeContext : WorkflowContractActivity(workflow := _ScopeWorkflow);
 	_ScopeLegacyActivity : TryCatchRawActivity(workflow := _ScopeWorkflow);
+	_ScopeLegacyChild : WorkflowContractActivity(workflow := _ScopeWorkflow);
 	_ScopeAttached : WorkflowContractActivity(workflow := _ScopeWorkflow);
 	_ScopeForeignContext : WorkflowContractActivity(workflow := _ScopeOtherWorkflow);
 	_ScopeGroup : TOF_Workflow.CompositeCondition(workflow := _ScopeWorkflow);
@@ -315,23 +314,6 @@ END_VAR]]></Declaration>
       <ST><![CDATA[]]></ST>
     </Implementation>
     <Folder Name="Service methods" Id="{b5c88682-5caa-4a78-b22a-ab376ea3afa7}" />
-    <Method Name="BindVariables" Id="{2256e760-cfa4-4f34-be80-fcd785ebbc1e}">
-      <Declaration><![CDATA[(*
-Registers the external PLC variable on the freshly loaded workflow when enabled.
-
-Used to test both unresolved-variable rollback and successful binding.
-workflow — Fresh workflow being loaded.
-*)
-METHOD BindVariables
-VAR_INPUT
-	workflow : TOF_Workflow.IWorkflow;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[IF _BindLoadVariables THEN
-	workflow.CreatePlcBoundVariable(name := 'External', plcVariable := _LoadExternal);
-END_IF]]></ST>
-      </Implementation>
-    </Method>
     <Method Name="checkAcceptedRootFailure" Id="{d773a02d-7358-4e6e-a226-978787db3d70}" FolderPath="Service methods\">
       <Declaration><![CDATA[METHOD PRIVATE checkAcceptedRootFailure
 VAR_INPUT
@@ -457,7 +439,7 @@ END_FOR]]></ST>
       </Implementation>
     </Method>
     <Method Name="checkConditionPlcBindings" Id="{15cc0662-47c4-48b4-8062-2d5511339ff0}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(* Checks that conditions do not host variables and resolve live PLC bindings from their enclosing activity. *)
+      <Declaration><![CDATA[(* Checks that conditions do not host variables and resolve live owned variables from their enclosing activity. *)
 METHOD PRIVATE checkConditionPlcBindings
 VAR_INPUT
 	assertions : REFERENCE TO TOF_Testing.Assertions;
@@ -465,37 +447,35 @@ END_VAR
 VAR
 	leaf : TOF_Workflow.ICondition;
 	parent : TOF_Workflow.ICondition;
-	binder : TOF_Workflow.IVariableScope;
-	declarations : TOF_Workflow.IVariableScope;
+	scope : TOF_Workflow.IVariableScope;
+	activityOwned : TOF_Core.GENERIC_VALUE;
 	operand : TOF_Core.GENERIC_VALUE;
+	updatedSignal : DINT := 41;
 	found : BOOL;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[leaf := _ScopeLeaf;
 parent := _ScopeGroup;
 assertions.ThatBool(
-	actual := NOT __QUERYINTERFACE(leaf, declarations) AND_THEN NOT __QUERYINTERFACE(parent, declarations),
-	message := "Leaf and composite conditions must not expose owned declarations"
-).IsTrue();
-assertions.ThatBool(
-	actual := NOT __QUERYINTERFACE(leaf, binder) AND_THEN NOT __QUERYINTERFACE(parent, binder),
-	message := "Leaf and composite conditions must not expose external variable binders"
+	actual := NOT __QUERYINTERFACE(leaf, scope) AND_THEN NOT __QUERYINTERFACE(parent, scope),
+	message := "Leaf and composite conditions must not expose IVariableScope"
 ).IsTrue();
 
 _ScopeSiblingValue := 40;
-_ScopeAttached.CreatePlcBoundVariable(name := 'LiveSignal', plcVariable := _ScopeSiblingValue);
+_ScopeAttached.CreateVariable(name := 'LiveSignal', initialValue := _ScopeSiblingValue);
+activityOwned := _ScopeAttached.GetVariableByName(name := 'LiveSignal', localOnly := TRUE);
 _ScopeLeaf.Configure(monitoredVariableName := 'LiveSignal', referenceValue := _ScopeSiblingValue);
 found := leaf.TryGetVariable(name := 'LiveSignal', variable => operand);
 assertions.ThatBool(
-	actual := found AND_THEN operand.Address = ADR(_ScopeSiblingValue) AND_THEN NOT operand.IsMemoryOwner
+	actual := found AND_THEN operand.Address = activityOwned.Address AND_THEN NOT operand.IsMemoryOwner
 		AND_THEN leaf.Evaluate(),
-	message := "A nested condition must resolve borrowed PLC bindings from its enclosing activity"
+	message := "A nested condition must resolve owned variables from its enclosing activity"
 ).IsTrue();
 
-_ScopeSiblingValue := 41;
+operand.ChangeValueByAny(value := updatedSignal);
 assertions.ThatBool(
 	actual := NOT leaf.Evaluate(),
-	message := "Evaluating again must observe the live PLC memory"
+	message := "Evaluating again must observe the updated activity variable storage"
 ).IsTrue();]]></ST>
       </Implementation>
     </Method>
@@ -530,7 +510,38 @@ assertions.ThatBool(
 
 found := _ScopeComparison.TryGetVariable(name := 'Missing', variable => resolved);
 _ScopeLegacyActivity.ConfigureParentFault(throwOnGetParent := FALSE);
-assertions.ThatBool(actual := NOT found, message := "A custom provider's missing result must propagate").IsTrue();]]></ST>
+assertions.ThatBool(
+	actual := NOT found AND_THEN resolved.Address = 0 AND_THEN resolved.Size = 0,
+	message := "A custom provider's missing result must propagate and reset the pre-populated output"
+).IsTrue();
+
+// Pre-populate resolved, then verify a throwing parent clears it on FALSE for both Condition and Activity.
+found := _ScopeComparison.TryGetVariable(name := 'Limit', variable => resolved);
+assertions.ThatBool(
+	actual := found AND_THEN resolved.Address <> 0,
+	message := "Positive control: output must be populated before parent exception check"
+).IsTrue();
+_ScopeLegacyActivity.ConfigureTryGetVariableFault(throwOnTryGetVariable := TRUE);
+found := _ScopeComparison.TryGetVariable(name := 'Limit', variable => resolved);
+assertions.ThatBool(
+	actual := NOT found AND_THEN resolved.Address = 0 AND_THEN resolved.Size = 0,
+	message := "Condition.TryGetVariable must catch parent exceptions, return FALSE and reset pre-populated output"
+).IsTrue();
+
+_ScopeLegacyActivity.ConfigureTryGetVariableFault(throwOnTryGetVariable := FALSE);
+_ScopeLegacyChild.ParentActivity := _ScopeLegacyActivity;
+found := _ScopeLegacyChild.TryGetVariable(name := 'Limit', variable => resolved);
+assertions.ThatBool(
+	actual := found AND_THEN resolved.Address <> 0 AND_THEN resolved.AsDInt() = 10,
+	message := "Positive control: child activity must resolve Limit through parent before exception check"
+).IsTrue();
+_ScopeLegacyActivity.ConfigureTryGetVariableFault(throwOnTryGetVariable := TRUE);
+found := _ScopeLegacyChild.TryGetVariable(name := 'Limit', variable => resolved);
+_ScopeLegacyActivity.ConfigureTryGetVariableFault(throwOnTryGetVariable := FALSE);
+assertions.ThatBool(
+	actual := NOT found AND_THEN resolved.Address = 0 AND_THEN resolved.Size = 0,
+	message := "Activity.TryGetVariable must catch parent exceptions, return FALSE and reset pre-populated output"
+).IsTrue();]]></ST>
       </Implementation>
     </Method>
     <Method Name="checkExclusiveCancelFault" Id="{202e7c1b-8540-4ad1-90e1-f750173995b0}" FolderPath="Service methods\">
@@ -655,7 +666,7 @@ assertions.ThatBool(
 		AND_THEN _LocalResetInput = 23
 		AND_THEN _LocalResetB.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED
 		AND_THEN _LocalResetWorkflow.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED,
-	message := TOF_Core.WideStrings.Concat255("B, Workflow and external PLC storage must stay intact after ", phase)
+	message := TOF_Core.WideStrings.Concat255("B, Workflow and initialValue copy source must stay intact after ", phase)
 ).IsTrue();]]></ST>
       </Implementation>
     </Method>
@@ -763,8 +774,8 @@ VAR
 	target : TOF_Core.GENERIC_VALUE;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[_WaitScopeWorkflow.CreateLocalVariable(name := 'Target', initialValue := workflowTarget);
-_WaitScopeActivity.CreateLocalVariable(name := 'Target', initialValue := initialTarget);
+        <ST><![CDATA[_WaitScopeWorkflow.CreateVariable(name := 'Target', initialValue := workflowTarget);
+_WaitScopeActivity.CreateVariable(name := 'Target', initialValue := initialTarget);
 _WaitScopeCondition.Configure(monitoredVariableName := 'Target', referenceValue := referenceValue);
 _WaitScopeActivity.Configure(condition := _WaitScopeCondition);
 _WaitScopeWorkflow.SetRootActivity(rootActivity := _WaitScopeActivity);
@@ -795,7 +806,7 @@ assertions.ThatBool(
 ).IsTrue();
 
 IF scope <> 0 THEN
-	target := scope.GetOwnedVariableValue(name := 'Target');
+	target := scope.GetVariableByName(name := 'Target', localOnly := TRUE);
 	assertions.ThatBool(actual := target.AsDInt() = 20, message := "Restore the wait's initial Target of 20").IsTrue();
 	assertions.ThatBool(actual := _Loaded.RequestStart(), message := "Start the reloaded wait").IsTrue();
 	_Loaded.Execute();
@@ -1237,23 +1248,24 @@ _LocalResetA.deferFirstResetStep := TRUE;
 _LocalResetSequence.AddChildActivity(activity := _LocalResetA);
 _LocalResetSequence.AddChildActivity(activity := _LocalResetB);
 
-_LocalResetA.CreateLocalVariable(name := 'FirstLimit', initialValue := initialFirstLimit);
-_LocalResetA.CreateLocalVariable(name := 'SecondLimit', initialValue := initialCount);
-_LocalResetA.CreateLocalVariable(name := 'Count', initialValue := initialCount);
-_LocalResetA.CreatePlcBoundVariable(name := 'Input', plcVariable := _LocalResetInput);
-_LocalResetB.CreateLocalVariable(name := 'Count', initialValue := initialCount);
-_LocalResetWorkflow.CreateLocalVariable(name := 'Count', initialValue := initialCount);
+_LocalResetInput := initialCount;
+_LocalResetA.CreateVariable(name := 'FirstLimit', initialValue := initialFirstLimit);
+_LocalResetA.CreateVariable(name := 'SecondLimit', initialValue := initialCount);
+_LocalResetA.CreateVariable(name := 'Count', initialValue := _LocalResetInput);
+_LocalResetB.CreateVariable(name := 'Count', initialValue := initialCount);
+_LocalResetWorkflow.CreateVariable(name := 'Count', initialValue := initialCount);
 _LocalResetWorkflow.SetRootActivity(rootActivity := _LocalResetSequence);
 
-_LocalResetCounter := _LocalResetA.GetOwnedVariableValue(name := 'Count');
-_LocalResetFirstLimit := _LocalResetA.GetOwnedVariableValue(name := 'FirstLimit');
-_LocalResetSecondLimit := _LocalResetA.GetOwnedVariableValue(name := 'SecondLimit');
-_LocalResetSiblingCounter := _LocalResetB.GetOwnedVariableValue(name := 'Count');
-_LocalResetWorkflowCounter := _LocalResetWorkflow.GetOwnedVariableValue(name := 'Count');
-found := _LocalResetA.TryGetVariable(name := 'Input', variable => inputBinding);
+_LocalResetCounter := _LocalResetA.GetVariableByName(name := 'Count', localOnly := TRUE);
+_LocalResetFirstLimit := _LocalResetA.GetVariableByName(name := 'FirstLimit', localOnly := TRUE);
+_LocalResetSecondLimit := _LocalResetA.GetVariableByName(name := 'SecondLimit', localOnly := TRUE);
+_LocalResetSiblingCounter := _LocalResetB.GetVariableByName(name := 'Count', localOnly := TRUE);
+_LocalResetWorkflowCounter := _LocalResetWorkflow.GetVariableByName(name := 'Count', localOnly := TRUE);
+found := _LocalResetA.TryGetVariable(name := 'Count', localOnly := TRUE, variable => inputBinding);
 assertions.ThatBool(
-	actual := found AND_THEN inputBinding.Address = ADR(_LocalResetInput),
-	message := "Local reset must exercise a real external binding on A"
+	actual := found AND_THEN inputBinding.Address = _LocalResetCounter.Address
+		AND_THEN _LocalResetCounter.Address <> ADR(_LocalResetInput),
+	message := "Local reset must resolve A's own variable descriptor separate from its initialValue source"
 ).IsTrue();
 
 accepted := _LocalResetWorkflow.RequestStart();
@@ -1833,6 +1845,8 @@ VAR
 	workflowLimit : DINT := 10;
 	parentLimit : DINT := 20;
 	childLimit : DINT := 30;
+	siblingOwned : TOF_Core.GENERIC_VALUE;
+	waitTargetOwned : TOF_Core.GENERIC_VALUE;
 	operand : TOF_Core.GENERIC_VALUE;
 	found : BOOL;
 END_VAR]]></Declaration>
@@ -1843,9 +1857,10 @@ _ScopeGroup.LogicalOperator := TOF_Workflow.LOGICAL_OPERATOR.CONJUNCTION;
 _ScopeNot.Configure(condition := _ScopeLeaf);
 _ScopeGroup.AddChildCondition(condition := _ScopeNot);
 _ScopeGroup.ParentActivity := _ScopeAttached;
-_ScopeWorkflow.CreateLocalVariable(name := 'Limit', initialValue := workflowLimit);
-_ScopeForeignContext.CreatePlcBoundVariable(name := 'Limit', plcVariable := _ScopeContextValue);
-_ScopeContext.CreatePlcBoundVariable(name := 'SiblingOnly', plcVariable := _ScopeSiblingValue);
+_ScopeWorkflow.CreateVariable(name := 'Limit', initialValue := workflowLimit);
+_ScopeForeignContext.CreateVariable(name := 'Limit', initialValue := _ScopeContextValue);
+_ScopeContext.CreateVariable(name := 'SiblingOnly', initialValue := _ScopeSiblingValue);
+siblingOwned := _ScopeContext.GetVariableByName(name := 'SiblingOnly', localOnly := TRUE);
 
 _ScopeLeaf.Configure(monitoredVariableName := 'Limit', referenceValue := workflowLimit);
 assertions.ThatBool(
@@ -1860,14 +1875,14 @@ assertions.ThatBool(
 	message := "Detached condition must resolve its associated Workflow Limit 10"
 ).IsTrue();
 
-_ScopeContextParent.CreateLocalVariable(name := 'Limit', initialValue := parentLimit);
+_ScopeContextParent.CreateVariable(name := 'Limit', initialValue := parentLimit);
 _ScopeLeaf.Configure(monitoredVariableName := 'Limit', referenceValue := parentLimit);
 assertions.ThatBool(
 	actual := _ScopeLeaf.Evaluate(),
 	message := "Nested condition must see parent Limit 20 when the child has no Limit"
 ).IsTrue();
 
-_ScopeAttached.CreateLocalVariable(name := 'Limit', initialValue := childLimit);
+_ScopeAttached.CreateVariable(name := 'Limit', initialValue := childLimit);
 _ScopeLeaf.Configure(monitoredVariableName := 'Limit', referenceValue := childLimit);
 found := _ScopeLeaf.TryGetVariable(name := 'Limit', variable => operand);
 assertions.ThatBool(
@@ -1879,8 +1894,8 @@ assertions.ThatBool(
 
 found := _ScopeContext.TryGetVariable(name := 'SiblingOnly', variable => operand);
 assertions.ThatBool(
-	actual := found AND_THEN operand.Address = ADR(_ScopeSiblingValue),
-	message := "The sibling must resolve its own binding"
+	actual := found AND_THEN operand.Address = siblingOwned.Address,
+	message := "The sibling must resolve its own variable"
 ).IsTrue();
 found := _ScopeLeaf.TryGetVariable(name := 'SiblingOnly', variable => operand);
 assertions.ThatBool(actual := NOT found, message := "A nested condition cannot see its activity's sibling").IsTrue();
@@ -1888,7 +1903,7 @@ found := _ScopeLeaf.TryGetVariable(name := 'Missing', variable => operand);
 assertions.ThatBool(actual := NOT found, message := "An absent name must return FALSE").IsTrue();
 
 _ScopePair.ParentActivity := _ScopeAttached;
-_ScopeAttached.CreatePlcBoundVariable(name := 'Right', plcVariable := _ScopeContextValue);
+_ScopeAttached.CreateVariable(name := 'Right', initialValue := _ScopeContextValue);
 _ScopePair.ConfigureWithVariable(
 	firstVariableName := 'Limit',
 	comparisonOperator := TOF_Workflow.COMPARISON_OPERATOR.EQUAL,
@@ -1900,15 +1915,16 @@ assertions.ThatBool(
 ).IsTrue();
 
 _WaitScopeValue := parentLimit;
-_WaitScopeWorkflow.CreatePlcBoundVariable(name := 'Target', plcVariable := _ScopeWorkflowValue);
-_WaitScopeActivity.CreatePlcBoundVariable(name := 'Target', plcVariable := _WaitScopeValue);
+_WaitScopeWorkflow.CreateVariable(name := 'Target', initialValue := _ScopeWorkflowValue);
+_WaitScopeActivity.CreateVariable(name := 'Target', initialValue := _WaitScopeValue);
+waitTargetOwned := _WaitScopeActivity.GetVariableByName(name := 'Target', localOnly := TRUE);
 _WaitScopeCondition.Configure(monitoredVariableName := 'Target', referenceValue := childLimit);
 _WaitScopeActivity.Configure(condition := _WaitScopeCondition);
 _WaitScopeWorkflow.SetRootActivity(rootActivity := _WaitScopeActivity);
 
 found := _WaitScopeCondition.TryGetVariable(name := 'Target', variable => operand);
 assertions.ThatBool(
-	actual := found AND_THEN operand.Address = ADR(_WaitScopeValue),
+	actual := found AND_THEN operand.Address = waitTargetOwned.Address,
 	message := "The attached condition must resolve Target through its parent activity without an evaluation context"
 ).IsTrue();
 
@@ -1923,7 +1939,7 @@ assertions.ThatBool(
 	message := "WaitCondition must keep waiting while the activity-local Target differs"
 ).IsTrue();
 
-_WaitScopeValue := childLimit;
+waitTargetOwned.ChangeValueByAny(value := childLimit);
 _WaitScopeWorkflow.Execute();
 assertions.ThatBool(
 	actual := _WaitScopeWorkflow.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED,
@@ -2232,82 +2248,179 @@ END_VAR
 VAR
 	flag : BYTE := BYTE#1;
 	number : USINT := USINT#42;
+	rebuiltFlag : BYTE := BYTE#9;
 	element : TOF_Core.GENERIC_VALUE;
+	rebuiltValue : TOF_Core.GENERIC_VALUE;
 	node : TOF_Workflow.IWorkflowElement;
-	position : DINT;
+	zeroIndex : DINT := 0;
+	negativeIndex : DINT := -1;
+	outOfRangeIndex : DINT := 1;
 	bindingName : STRING;
 	variable : TOF_Core.GENERIC_VALUE;
-	more : BOOL;
+	found : BOOL;
 	caught : BOOL;
+	caughtNotFound : BOOL;
 	exceptionCode : __SYSTEM.ExceptionCode;
 	exception : TOF_Core.IException;
 	configurationError : TOF_Workflow.IWorkflowConfigurationException;
+	notFoundError : TOF_Workflow.IWorkflowVariableNotFoundException;
 	i : DINT;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[_ArrayValidation.CreateLocalVariable(name := 'One', initialValue := flag);
-_ArrayValidation.CreatePlcBoundVariable(name := 'Borrowed', plcVariable := _DeclarationInput);
-more := _ArrayValidation.ReadNextVariableDeclaration(
-	position := position,
-	name => bindingName,
-	variable => variable
-);
+        <ST><![CDATA[// Empty scope: VariableCount = 0, index 0 raises, GetVariableByName raises NotFound, TryGetVariable returns FALSE.
+assertions.ThatDInt(
+	actual := _ArrayValidation.VariableCount,
+	message := "An empty scope must report VariableCount = 0"
+).IsEqualTo(expected := 0);
+
+caught := FALSE;
+
+__TRY
+	variable := _ArrayValidation.GetVariableByIndex(index := zeroIndex, name => bindingName);
+__CATCH
+	caught := TRUE;
+__ENDTRY
+
 assertions.ThatBool(
-	actual := more AND_THEN bindingName = 'One' AND_THEN variable.Size = 1,
-	message := "A declared scalar must preserve its storage size"
+	actual := caught,
+	message := "GetVariableByIndex(0) on an empty scope must raise"
 ).IsTrue();
 
-FOR i := 1 TO 11 DO
+caughtNotFound := FALSE;
+
+__TRY
+	element := _ArrayValidation.GetVariableByName(name := 'Missing');
+__CATCH(exceptionCode)
+	exception := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	caughtNotFound := __QUERYINTERFACE(exception, notFoundError);
+__ENDTRY
+
+assertions.ThatBool(
+	actual := caughtNotFound,
+	message := "GetVariableByName on an empty scope must raise WorkflowVariableNotFoundException"
+).IsTrue();
+
+found := _ArrayValidation.TryGetVariable(name := 'Missing', variable => variable);
+assertions.ThatBool(
+	actual := NOT found AND_THEN variable.Address = 0 AND_THEN variable.Size = 0,
+	message := "TryGetVariable on an empty scope must return FALSE and reset output"
+).IsTrue();
+
+_ArrayValidation.CreateVariable(name := 'OneVar', initialValue := flag);
+assertions.ThatDInt(
+	actual := _ArrayValidation.VariableCount,
+	message := "VariableCount must equal 1 after creating one variable"
+).IsEqualTo(expected := 1);
+variable := _ArrayValidation.GetVariableByIndex(index := zeroIndex, name => bindingName);
+assertions.ThatBool(
+	actual := bindingName = 'OneVar' AND_THEN variable.Size = 1 AND_THEN variable.AsByte() = BYTE#1,
+	message := "GetVariableByIndex must preserve original name casing and scalar storage size"
+).IsTrue();
+
+// Both index bounds via local DINT variables (out-of-range literals do not compile for DINT_INDEX).
+caught := FALSE;
+
+__TRY
+	variable := _ArrayValidation.GetVariableByIndex(index := negativeIndex, name => bindingName);
+__CATCH
+	caught := TRUE;
+__ENDTRY
+
+assertions.ThatBool(
+	actual := caught,
+	message := "GetVariableByIndex must reject negative indices at runtime"
+).IsTrue();
+
+outOfRangeIndex := _ArrayValidation.VariableCount;
+caught := FALSE;
+
+__TRY
+	variable := _ArrayValidation.GetVariableByIndex(index := outOfRangeIndex, name => bindingName);
+__CATCH
+	caught := TRUE;
+__ENDTRY
+
+assertions.ThatBool(
+	actual := caught,
+	message := "GetVariableByIndex must reject index = VariableCount at runtime"
+).IsTrue();
+
+// Missing name on GetVariableByName must raise WorkflowVariableNotFoundException for both flags.
+FOR i := 1 TO 2 DO
+	caughtNotFound := FALSE;
+
+	__TRY
+		element := _ArrayValidation.GetVariableByName(
+			name := 'Missing',
+			localOnly := i = 2,
+			returnInitialValue := i = 2
+		);
+	__CATCH(exceptionCode)
+		exception := TOF_Core.ExceptionManager.GetLastException(
+			exceptionCode := exceptionCode,
+			catchPointNamespaceName := NamespaceName,
+			catchPointPOUName := __POUNAME(),
+			catchPointPosition := __POSITION()
+		);
+		caughtNotFound := __QUERYINTERFACE(exception, notFoundError);
+	__ENDTRY
+
+	assertions.ThatBool(
+		actual := caughtNotFound,
+		message := "GetVariableByName must raise WorkflowVariableNotFoundException when variable is absent"
+	).IsTrue();
+END_FOR
+
+FOR i := 1 TO 8 DO
 	caught := FALSE;
 
 	__TRY
 		CASE i OF
 			1:
-				_ArrayValidation.CreateLocalVariable(name := '', initialValue := number);
+				_ArrayValidation.CreateVariable(name := '', initialValue := number);
 			2:
-				_ArrayValidation.CreateLocalVariableFromBuffer(
+				_ArrayValidation.CreateVariableFromBuffer(
 					name := 'Bad',
 					genericTypeClass := TOF_Core.GENERIC_TYPE_CLASS.UINT_8,
 					size := 1,
 					initialData := 0
 				);
 			3:
-				element := _ArrayValidation.GetOwnedVariableValue(name := 'Missing');
-			4:
-				element := _ArrayValidation.GetOwnedVariableValue(name := 'Missing', returnInitialValue := TRUE);
-			5:
-				element := _ArrayValidation.GetOwnedVariableValue(name := 'Borrowed', returnInitialValue := TRUE);
-			6:
 				node := TOF_Workflow.WorkflowElementFactory.CreateElement(
 					typeName := 'Missing.Type',
 					workflow := _ArrayValidation,
 					factory := THIS^
 				);
-			7:
-				_ArrayValidation.CreateLocalVariable(name := 'One', initialValue := number);
-			8:
-				_ArrayValidation.CreateLocalVariableFromBuffer(
+			4:
+				_ArrayValidation.CreateVariable(name := 'onevar', initialValue := number);
+			5:
+				_ArrayValidation.CreateVariableFromBuffer(
 					name := 'BadCategory',
 					genericTypeClass := TOF_Core.GENERIC_TYPE_CLASS.OBJECT,
 					size := 4,
 					initialData := ADR(number)
 				);
-			9:
-				_ArrayValidation.CreateLocalVariableFromBuffer(
+			6:
+				_ArrayValidation.CreateVariableFromBuffer(
 					name := 'BadScalarSize',
 					genericTypeClass := TOF_Core.GENERIC_TYPE_CLASS.INT_32,
 					size := 2,
 					initialData := ADR(number)
 				);
-			10:
-				_ArrayValidation.CreateLocalVariableFromBuffer(
+			7:
+				_ArrayValidation.CreateVariableFromBuffer(
 					name := 'BadWideStringSize',
 					genericTypeClass := TOF_Core.GENERIC_TYPE_CLASS.STRING_16,
 					size := 3,
 					initialData := ADR(number)
 				);
-			11:
-				_ArrayValidation.CreateLocalVariableFromBuffer(
+			8:
+				_ArrayValidation.CreateVariableFromBuffer(
 					name := 'BadStringSize',
 					genericTypeClass := TOF_Core.GENERIC_TYPE_CLASS.STRING_8,
 					size := 0,
@@ -2326,16 +2439,33 @@ FOR i := 1 TO 11 DO
 
 	assertions.ThatBool(
 		actual := caught,
-		message := "Invalid declaration, element access or factory name must raise"
+		message := "Invalid declaration or factory name must raise WorkflowConfigurationException"
 	).IsTrue();
 END_FOR
 
-more := _ArrayValidation.ReadNextVariableDeclaration(
-	position := position,
-	name => bindingName,
-	variable => variable
-);
-assertions.ThatBool(actual := more, message := "Invalid definitions must not add dictionary entries").IsFalse();
+assertions.ThatDInt(
+	actual := _ArrayValidation.VariableCount,
+	message := "Invalid definitions must not add dictionary entries"
+).IsEqualTo(expected := 1);
+
+// Discard cached descriptors before disposal, then rebuild and acquire fresh descriptors.
+variable.Reset();
+element.Reset();
+_ArrayValidation.DisposeDynamicChildren();
+assertions.ThatDInt(
+	actual := _ArrayValidation.VariableCount,
+	message := "DisposeDynamicChildren must clear workflow variables"
+).IsEqualTo(expected := 0);
+
+_ArrayValidation.CreateVariable(name := 'RebuiltVar', initialValue := rebuiltFlag);
+rebuiltValue := _ArrayValidation.GetVariableByName(name := 'RebuiltVar', localOnly := TRUE);
+assertions.ThatBool(
+	actual := _ArrayValidation.VariableCount = 1
+		AND_THEN rebuiltValue.Address <> 0
+		AND_THEN rebuiltValue.AsByte() = BYTE#9,
+	message := "Scope must support rebuilding variables with fresh descriptors after DisposeDynamicChildren"
+).IsTrue();
+rebuiltValue.Reset();
 _ArrayValidation.DisposeDynamicChildren();]]></ST>
       </Implementation>
     </Method>
@@ -2367,11 +2497,11 @@ _DeclarationBody.completeRunning := TRUE;
 _DeclarationGroup.Configure(condition := _DeclarationLeaf);
 _DeclarationGroup.ParentActivity := _DeclarationBody;
 
-_DeclarationWorkflow.CreateLocalVariable(name := 'Count', initialValue := initial);
-_DeclarationLoop.CreateLocalVariable(name := 'Count', initialValue := initial);
-_DeclarationBody.CreateLocalVariable(name := 'Count', initialValue := initial);
-_DeclarationBody.CreateLocalVariable(name := 'Text', initialValue := initialText);
-_DeclarationBody.CreatePlcBoundVariable(name := 'Input', plcVariable := _DeclarationInput);
+_DeclarationInput := initial;
+_DeclarationWorkflow.CreateVariable(name := 'Count', initialValue := _DeclarationInput);
+_DeclarationLoop.CreateVariable(name := 'Count', initialValue := initial);
+_DeclarationBody.CreateVariable(name := 'Count', initialValue := initial);
+_DeclarationBody.CreateVariable(name := 'Text', initialValue := initialText);
 _DeclarationWorkflow.SetRootActivity(rootActivity := _DeclarationLoop);
 initial := 99;
 initialText := "Changed";
@@ -2388,7 +2518,8 @@ assertions.ThatBool(
 IF found THEN
 	assertions.ThatBool(
 		actual := workflowCount.Address <> loopCount.Address AND_THEN loopCount.Address <> bodyCount.Address
-			AND_THEN bodyCount.Address <> workflowCount.Address AND_THEN bodyCount.Address <> ADR(initial),
+			AND_THEN bodyCount.Address <> workflowCount.Address AND_THEN bodyCount.Address <> ADR(initial)
+			AND_THEN workflowCount.Address <> ADR(_DeclarationInput),
 		message := "Equal names in separate scopes must keep independent storage"
 	).IsTrue();
 	assertions.ThatBool(
@@ -2454,7 +2585,7 @@ IF found THEN
 	).IsTrue();
 	assertions.ThatBool(
 		actual := _DeclarationInput = changed,
-		message := "Reset must preserve borrowed PLC storage"
+		message := "Reset must preserve the original initialValue copy source"
 	).IsTrue();
 END_IF]]></ST>
       </Implementation>
@@ -2492,28 +2623,21 @@ IF NOT found THEN
 	RETURN;
 END_IF
 
-_DeclarationValidation.CreatePlcBoundVariable(name := 'Borrowed', plcVariable := _DeclarationInput);
-declarations.CreateLocalVariable(name := 'Owned', initialValue := initial);
+declarations.CreateVariable(name := 'Owned', initialValue := initial);
 
-FOR i := 1 TO 7 DO
+FOR i := 1 TO 4 DO
 	caught := FALSE;
 
 	__TRY
 		CASE i OF
 			1:
-				_DeclarationValidation.CreateLocalVariable(name := 'Borrowed', initialValue := initial);
+				_DeclarationValidation.CreateVariable(name := 'Owned', initialValue := initial);
 			2:
-				_DeclarationValidation.CreatePlcBoundVariable(name := 'Owned', plcVariable := _DeclarationInput);
+				_DeclarationValidation.CreateVariable(name := '', initialValue := initial);
 			3:
-				_DeclarationValidation.CreateLocalVariable(name := 'Owned', initialValue := initial);
+				_DeclarationValidation.CreateVariable(name := 'Invalid', initialValue := recordValue);
 			4:
-				_DeclarationValidation.CreateLocalVariable(name := '', initialValue := initial);
-			5:
-				_DeclarationValidation.CreateLocalVariable(name := 'Invalid', initialValue := recordValue);
-			6:
-				_DeclarationValidation.CreateLocalVariable(name := 'borrowed', initialValue := initial);
-			7:
-				_DeclarationValidation.CreatePlcBoundVariable(name := 'OWNED', plcVariable := _DeclarationInput);
+				_DeclarationValidation.CreateVariable(name := 'OWNED', initialValue := initial);
 		END_CASE
 	__CATCH(exceptionCode)
 		exception := TOF_Core.ExceptionManager.GetLastException(
@@ -2531,15 +2655,14 @@ FOR i := 1 TO 7 DO
 	).IsTrue();
 END_FOR
 
+assertions.ThatDInt(
+	actual := _DeclarationValidation.VariableCount,
+	message := "Invalid declarations must leave VariableCount unchanged"
+).IsEqualTo(expected := 1);
 found := _DeclarationValidation.TryGetVariable(name := 'Owned', variable => resolved);
 assertions.ThatBool(
 	actual := found AND_THEN resolved.AsUInt() = initial,
 	message := "Rejected replacement preserves value"
-).IsTrue();
-found := _DeclarationValidation.TryGetVariable(name := 'Borrowed', variable => resolved);
-assertions.ThatBool(
-	actual := found AND_THEN resolved.Address = ADR(_DeclarationInput),
-	message := "Borrowed binding survives"
 ).IsTrue();
 found := _DeclarationValidation.TryGetVariable(name := 'Invalid', variable => resolved);
 assertions.ThatBool(actual := found, message := "Rejected type must leave the scope unchanged").IsFalse();
@@ -2549,14 +2672,14 @@ assertions.ThatBool(
 	message := "Case-insensitive lookup must resolve Owned"
 ).IsTrue();
 declarationPosition := 0;
-found := _DeclarationValidation.ReadNextVariableDeclaration(
-	position := declarationPosition,
-	name => declaredName,
-	variable => resolved
+resolved := _DeclarationValidation.GetVariableByIndex(
+	index := declarationPosition,
+	returnInitialValue := TRUE,
+	name => declaredName
 );
 assertions.ThatBool(
-	actual := found AND_THEN declaredName = 'Owned',
-	message := "Original declared casing must be preserved for serialization"
+	actual := declaredName = 'Owned' AND_THEN resolved.AsUInt() = initial,
+	message := "Original declared casing and initial value must be preserved for serialization"
 ).IsTrue();]]></ST>
       </Implementation>
     </Method>
@@ -2756,24 +2879,21 @@ VAR
 	elementFactory : TOF_Workflow.IWorkflowElementFactory;
 	dependencyFactory : TOF_Workflow.IWorkflowDependencyFactory;
 	dependencyResolver : TOF_Workflow.IWorkflowDependencyResolver;
-	variableBinder : TOF_Workflow.IWorkflowLoadVariableBinder;
 	factoryObject : TOF_Core.IObject;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[elementFactory := THIS^;
 dependencyFactory := THIS^;
 dependencyResolver := THIS^;
-variableBinder := THIS^;
 assertions.ThatBool(
 	actual := __QUERYINTERFACE(elementFactory, factoryObject)
 		AND_THEN __QUERYINTERFACE(dependencyFactory, factoryObject)
-		AND_THEN __QUERYINTERFACE(dependencyResolver, factoryObject)
-		AND_THEN __QUERYINTERFACE(variableBinder, factoryObject),
+		AND_THEN __QUERYINTERFACE(dependencyResolver, factoryObject),
 	message := "Workflow configuration customization interfaces must inherit IObject identity queries"
 ).IsTrue();
 _BindingFirst.BindExternalTask(task := _BindingExternal, key := 'axis');
 _BindingSecond.BindExternalTask(task := _BindingExternal, key := 'axis');
-_BindingWorkflow.CreateLocalVariable(name := 'Actual', initialValue := actualValue);
+_BindingWorkflow.CreateVariable(name := 'Actual', initialValue := actualValue);
 _BindingComparer.ConfigureWithValue(
 	firstVariableName := 'Actual',
 	comparisonOperator := TOF_Workflow.COMPARISON_OPERATOR.EQUAL,
@@ -3275,13 +3395,13 @@ END_VAR]]></Declaration>
 		_FactoryWorkflow.RegisterDynamicElement(element := element);
 		sequence.AddChildActivity(activity := child);
 		_FactoryWorkflow.SetRootActivity(rootActivity := sequence);
-		binder.CreatePlcBoundVariable(name := 'Input', plcVariable := _DeclarationInput);
-		scope.CreateLocalVariable(name := 'Level', initialValue := secondValue);
-		scope.CreateLocalVariable(name := 'Flags', initialValue := firstValue);
+		scope.CreateVariable(name := 'Level', initialValue := secondValue);
+		scope.CreateVariable(name := 'Flags', initialValue := firstValue);
 		firstValue := BYTE#255;
 		found := FALSE;
 
-		WHILE scope.ReadNextVariableDeclaration(position := position, name => bindingName, variable => variable) DO
+		FOR position := 0 TO scope.VariableCount - 1 DO
+			variable := scope.GetVariableByIndex(index := position, name => bindingName);
 			declarationCount := declarationCount + 1;
 			assertions.ThatBool(
 				actual := variable.TypeClass = TOF_Core.GENERIC_TYPE_CLASS.UINT_8 AND_THEN variable.Size = 1,
@@ -3293,34 +3413,43 @@ END_VAR]]></Declaration>
 			ELSE
 				assertions.ThatBool(
 					actual := bindingName = 'Flags',
-					message := "Only local variables must be enumerated"
+					message := "Only variables declared in this scope must be indexed"
 				).IsTrue();
 			END_IF
-		END_WHILE
+		END_FOR
 
 		assertions.ThatBool(
-			actual := found AND_THEN declarationCount = 2,
-			message := "Enumeration must include both scalars"
+			actual := found AND_THEN declarationCount = 2 AND_THEN scope.VariableCount = 2,
+			message := "Indexed access must include both scalars"
 		).IsTrue();
-		live := scope.GetOwnedVariableValue(name := 'Level');
+		live := scope.GetVariableByName(name := 'Level', localOnly := TRUE);
 		live.ChangeValueByAny(value := firstValue);
-		initialValue := scope.GetOwnedVariableValue(name := 'Level', returnInitialValue := TRUE);
+		initialValue := scope.GetVariableByName(name := 'Level', localOnly := TRUE, returnInitialValue := TRUE);
 		assertions.ThatBool(
 			actual := initialValue.AsByte() = BYTE#5
 				AND_THEN live.AsByte() = BYTE#255
+				AND_THEN live.Address <> initialValue.Address
 				AND_THEN NOT live.IsMemoryOwner
 				AND_THEN NOT initialValue.IsMemoryOwner,
 			message := "Initial value and writable current value must be independent"
+		).IsTrue();
+
+		// Modify the initial value (reset image) and verify current value stays 255 until Reset succeeds.
+		secondValue := BYTE#9;
+		initialValue.ChangeValueByAny(value := secondValue);
+		assertions.ThatBool(
+			actual := live.AsByte() = BYTE#255 AND_THEN initialValue.AsByte() = BYTE#9,
+			message := "Updating the initial value must not alter the current value before Reset"
 		).IsTrue();
 		_FactoryWorkflow.RequestStart();
 		_FactoryWorkflow.Execute();
 		_FactoryWorkflow.RequestReset();
 		_FactoryWorkflow.Execute();
 		assertions.ThatBool(
-			actual := live.AsByte() = BYTE#5,
-			message := "Workflow reset must restore an owned variable in place"
+			actual := live.AsByte() = BYTE#9 AND_THEN initialValue.AsByte() = BYTE#9,
+			message := "Workflow reset must restore the updated initial value in place"
 		).IsTrue();
-		live := scope.GetOwnedVariableValue(name := 'Flags');
+		live := scope.GetVariableByName(name := 'Flags', localOnly := TRUE);
 		assertions.ThatBool(
 			actual := live.AsByte() = BYTE#2,
 			message := "Reset must restore each owned variable from its own initial value"
@@ -3361,11 +3490,20 @@ VAR
 	exception : TOF_Core.IException;
 	standardException : TOF_Core.IStandardException;
 	found : BOOL;
+	preExistingCurrent : TOF_Core.GENERIC_VALUE;
+	preExistingInitial : TOF_Core.GENERIC_VALUE;
 	resolved : TOF_Core.GENERIC_VALUE;
+	resolvedInitial : TOF_Core.GENERIC_VALUE;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[expectedRoot := _RetryRoot;
-_RetryWorkflow.CreatePlcBoundVariable(name := 'External', plcVariable := _ExternalValue);
+_RetryWorkflow.CreateVariable(name := 'External', initialValue := _ExternalValue);
+preExistingCurrent := _RetryWorkflow.GetVariableByName(name := 'External', localOnly := TRUE);
+preExistingInitial := _RetryWorkflow.GetVariableByName(
+	name := 'External',
+	localOnly := TRUE,
+	returnInitialValue := TRUE
+);
 _RetryWorkflow.throwInitialization := TRUE;
 caught := FALSE;
 
@@ -3389,15 +3527,21 @@ assertions.ThatBool(
 ).IsTrue();
 found := _RetryWorkflow.TryGetVariable(name := 'External', variable => resolved);
 assertions.ThatBool(
-	actual := found,
-	message := "A preexisting binding must survive initialization rollback"
+	actual := found
+		AND_THEN _RetryWorkflow.VariableCount = 1
+		AND_THEN resolved.Address = preExistingCurrent.Address,
+	message := "Preexisting variable must survive initialization rollback at the same address"
 ).IsTrue();
+found := _RetryWorkflow.TryGetVariable(name := 'External', returnInitialValue := TRUE, variable => resolvedInitial);
 assertions.ThatBool(
-	actual := resolved.Address = ADR(_ExternalValue),
-	message := "Preexisting storage identity must survive"
+	actual := found AND_THEN resolvedInitial.Address = preExistingInitial.Address,
+	message := "Preexisting variable initial image must survive initialization rollback"
 ).IsTrue();
 found := _RetryWorkflow.TryGetVariable(name := 'Initialized', variable => resolved);
-assertions.ThatBool(actual := found, message := "The failed hook binding must be removed").IsFalse();
+assertions.ThatBool(
+	actual := NOT found AND_THEN resolved.Address = 0 AND_THEN resolved.Size = 0,
+	message := "The failed hook variable must be removed and TryGetVariable must reset its output"
+).IsTrue();
 
 _RetryWorkflow.SetRootActivity(rootActivity := _RetryRoot);
 actualActivity := _RetryWorkflow.RootActivity;
@@ -3568,13 +3712,12 @@ VAR
 	i : DINT;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[_LoadSource.CreateLocalVariable(name := 'LocalStep', initialValue := workflowStep);
-_LoadSource.CreatePlcBoundVariable(name := 'External', plcVariable := _LoadExternal);
-_LoadIf.CreateLocalVariable(name := 'FirstLimit', initialValue := firstLimit);
-_LoadIf.CreateLocalVariable(name := 'SecondLimit', initialValue := secondLimit);
-_LoadIf.CreateLocalVariable(name := 'LocalStep', initialValue := initialStep);
+        <ST><![CDATA[_LoadSource.CreateVariable(name := 'LocalStep', initialValue := workflowStep);
+_LoadIf.CreateVariable(name := 'FirstLimit', initialValue := firstLimit);
+_LoadIf.CreateVariable(name := 'SecondLimit', initialValue := secondLimit);
+_LoadIf.CreateVariable(name := 'LocalStep', initialValue := initialStep);
 
-_LoadIf.CreateLocalVariable(name := 'Threshold', initialValue := initialStep);
+_LoadIf.CreateVariable(name := 'Threshold', initialValue := initialStep);
 _LoadCompare.ConfigureWithVariable(
 	firstVariableName := 'LocalStep',
 	comparisonOperator := TOF_Workflow.COMPARISON_OPERATOR.EQUAL,
@@ -3639,7 +3782,6 @@ assertions.ThatBool(
 	actual := variablesNode = 0,
 	message := "V1 serialization must omit the variables field on a condition"
 ).IsTrue();
-_BindLoadVariables := FALSE;
 
 __TRY
 	_Loaded := _LoadLoader.LoadWorkflow(
@@ -3647,8 +3789,7 @@ __TRY
 		rootNode := _LoadReader.ParseDocument(document := _ConfigDocument),
 		elementFactory := THIS^,
 		dependencyFactory := THIS^,
-		dependencyResolver := THIS^,
-		variableBinder := THIS^
+		dependencyResolver := THIS^
 	);
 __CATCH(exceptionCode)
 	exception := TOF_Core.ExceptionManager.GetLastException(
@@ -3663,24 +3804,25 @@ __ENDTRY
 IF NOT caught AND_THEN exception <> 0 THEN
 	assertions.ThatBool(
 		actual := FALSE,
-		message := TO_WSTRING(TOF_Core.Strings.Concat255('Unbound workflow load: ', TO_STRING(exception.GetMessage())))
+		message := TO_WSTRING(TOF_Core.Strings.Concat255('Missing External load: ', TO_STRING(exception.GetMessage())))
 	).IsTrue();
 ELSE
 	assertions.ThatBool(
 		actual := caught AND_THEN _Loaded = 0,
-		message := "Unresolved required PLC variable must abort and roll back load"
+		message := "Unresolved required variable must raise WorkflowConfigurationException and roll back load"
 	).IsTrue();
 END_IF
 
 IF _Loaded <> 0 THEN
 	assertions.ThatBool(
 		actual := TryReleaseLoadedWorkflow(),
-		message := "Release any unexpected workflow after the unbound load"
+		message := "Release any unexpected workflow after the failed load"
 	).IsTrue();
 END_IF
 
-_BindLoadVariables := TRUE;
 _LoadExternal := 11;
+_LoadSource.CreateVariable(name := 'External', initialValue := _LoadExternal);
+_ConfigWriter.WriteDocument(source := _LoadSource, document := _ConfigDocument);
 caught := FALSE;
 __TRY
 	_Loaded := _LoadLoader.LoadWorkflow(
@@ -3688,8 +3830,7 @@ __TRY
 		rootNode := _LoadReader.ParseDocument(document := _ConfigDocument),
 		elementFactory := THIS^,
 		dependencyFactory := THIS^,
-		dependencyResolver := THIS^,
-		variableBinder := THIS^
+		dependencyResolver := THIS^
 	);
 __CATCH(exceptionCode)
 	caught := TRUE;
@@ -3806,9 +3947,9 @@ IF _Loaded <> 0 THEN
 	).IsTrue();
 
 	IF ready THEN
-		localStep := rootScope.GetOwnedVariableValue(name := 'LocalStep');
-		limitElement := rootScope.GetOwnedVariableValue(name := 'SecondLimit');
-		thresholdElement := rootScope.GetOwnedVariableValue(name := 'Threshold');
+		localStep := rootScope.GetVariableByName(name := 'LocalStep', localOnly := TRUE);
+		limitElement := rootScope.GetVariableByName(name := 'SecondLimit', localOnly := TRUE);
+		thresholdElement := rootScope.GetVariableByName(name := 'Threshold', localOnly := TRUE);
 		assertions.ThatBool(
 			actual := localStep.AsUInt() = 11 AND_THEN limitElement.AsUInt() = 8 AND_THEN thresholdElement.AsUInt() = 3,
 			message := "Loaded execution must update target declaration and preserve the activity limit and threshold values"
@@ -4675,6 +4816,7 @@ VAR
 	attachmentException : TOF_Workflow.IWorkflowAttachmentException;
 	found : BOOL;
 	resolved : TOF_Core.GENERIC_VALUE;
+	workflowOwned : TOF_Core.GENERIC_VALUE;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[caught := FALSE;
@@ -4715,7 +4857,7 @@ __ENDTRY
 
 assertions.ThatBool(actual := caught, message := "A foreign root must be rejected").IsTrue();
 
-_RootWorkflow.CreatePlcBoundVariable(name := 'RootValue', plcVariable := _RootValue);
+_RootWorkflow.CreateVariable(name := 'RootValue', initialValue := _RootValue);
 _RootWorkflow.SetRootActivity(rootActivity := _AssociatedRoot);
 _RootWorkflow.SetRootActivity(rootActivity := _AssociatedRoot);
 assertions.ThatDInt(
@@ -4723,10 +4865,11 @@ assertions.ThatDInt(
 	message := "Repeated assignment is a no-op"
 ).IsEqualTo(expected := 1);
 found := _AssociatedRoot.TryGetVariable(name := 'RootValue', variable => resolved);
-assertions.ThatBool(actual := found, message := "Associated root must resolve its workflow binding").IsTrue();
+assertions.ThatBool(actual := found, message := "Associated root must resolve its workflow variable").IsTrue();
+workflowOwned := _RootWorkflow.GetVariableByName(name := 'RootValue', localOnly := TRUE);
 assertions.ThatBool(
-	actual := resolved.Address = ADR(_RootValue),
-	message := "Lookup must retain the borrowed storage"
+	actual := resolved.Address = workflowOwned.Address,
+	message := "Lookup must return the workflow's owned variable address"
 ).IsTrue();
 
 caught := FALSE;
@@ -4762,7 +4905,7 @@ VAR
 	accepted : BOOL;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[_RequestWorkflow.CreateLocalVariable(name := 'Count', initialValue := initial);
+        <ST><![CDATA[_RequestWorkflow.CreateVariable(name := 'Count', initialValue := initial);
 _RequestWorkflow.SetRootActivity(rootActivity := _RequestRoot);
 found := _RequestWorkflow.TryGetVariable(name := 'Count', variable => _RequestValue);
 assertions.ThatBool(actual := found, message := "Request probe needs the workflow declaration").IsTrue();
@@ -4851,6 +4994,7 @@ VAR
 	firstBranchCondition : TOF_Workflow.ICondition;
 	secondBranchCondition : TOF_Workflow.ICondition;
 	underflowCondition : TOF_Workflow.ICondition;
+	branchEnabledVariable : TOF_Core.GENERIC_VALUE;
 	branchEnabled : BOOL := TRUE;
 	caught : BOOL;
 	exceptionCode : __SYSTEM.ExceptionCode;
@@ -4924,7 +5068,7 @@ __ENDTRY
 
 assertions.ThatBool(actual := caught, message := "Ancestor attachment must be rejected").IsTrue();
 
-_Pick.CreatePlcBoundVariable(name := 'BranchEnabled', plcVariable := _PickBranchEnabled);
+_Pick.CreateVariable(name := 'BranchEnabled', initialValue := _PickBranchEnabled);
 _PickFirstCondition.Configure(monitoredVariableName := 'BranchEnabled', referenceValue := branchEnabled);
 _PickSecondCondition.Configure(monitoredVariableName := 'BranchEnabled', referenceValue := branchEnabled);
 _Pick.AddBranch(condition := _PickFirstCondition, activity := _PickFirstActivity);
@@ -5021,11 +5165,13 @@ pickCurrent := pick.CurrentActivity;
 exclusiveCurrent := exclusivePick.CurrentActivity;
 assertions.ThatBool(
 	actual := pickActivity.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING
-		AND_THEN pickCurrent = 0 AND_THEN exclusiveCurrent = 0,
-	message := "WaitAndPick must remain running without a current activity while both conditions are false"
+		AND_THEN pickCurrent = 0 AND_THEN exclusiveCurrent = 0
+		AND_THEN _Pick.CurrentBranchIndex = TOF_Workflow.Workflows.NO_SELECTED_ACTIVITY_INDEX,
+	message := "WaitAndPick must remain running without a selected branch while both conditions are false"
 ).IsTrue();
 
-_PickBranchEnabled := TRUE;
+branchEnabledVariable := _Pick.GetVariableByName(name := 'BranchEnabled', localOnly := TRUE);
+branchEnabledVariable.ChangeValueByAny(value := branchEnabled);
 pick.Execute();
 pickCurrent := pick.CurrentActivity;
 exclusiveCurrent := exclusivePick.CurrentActivity;
@@ -5146,8 +5292,16 @@ assertions.ThatBool(
 ).IsTrue();
 
 found := workflow.TryGetVariable(name := 'PlcSignal', variable => plcSignal);
-assertions.ThatBool(actual := found, message := "External PLC binding must be present").IsTrue();
-assertions.ThatDInt(actual := plcSignal.AsDInt(), message := "PLC binding must read the owner's field").IsEqualTo(expected := 7);
+assertions.ThatBool(actual := found, message := "PlcSignal variable must be present").IsTrue();
+assertions.ThatDInt(
+	actual := plcSignal.AsDInt(),
+	message := "PlcSignal must copy the owner's initial field value"
+).IsEqualTo(expected := 7);
+_StaticOwner.ChangePlcSignalSource(value := 99);
+assertions.ThatDInt(
+	actual := plcSignal.AsDInt(),
+	message := "PlcSignal must remain independent after the owner's source field changes"
+).IsEqualTo(expected := 7);
 
 found := workflow.TryGetVariable(name := 'StepCounter', variable => counter);
 assertions.ThatBool(actual := found, message := "Declared counter must be available before the first start").IsTrue();
@@ -6441,43 +6595,148 @@ VAR_INPUT
 END_VAR
 VAR
 	found : BOOL;
+	workflowShared : TOF_Core.GENERIC_VALUE;
+	workflowSharedInitial : TOF_Core.GENERIC_VALUE;
+	parentShared : TOF_Core.GENERIC_VALUE;
+	parentSharedInitial : TOF_Core.GENERIC_VALUE;
+	childLocal : TOF_Core.GENERIC_VALUE;
 	resolved : TOF_Core.GENERIC_VALUE;
+	resolvedInitial : TOF_Core.GENERIC_VALUE;
+	mutatedParent : DINT := 555;
+	caughtNotFound : BOOL;
+	exceptionCode : __SYSTEM.ExceptionCode;
+	exception : TOF_Core.IException;
+	notFoundError : TOF_Workflow.IWorkflowVariableNotFoundException;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[_LookupWorkflow.CreatePlcBoundVariable(name := 'Shared', plcVariable := _LookupWorkflowValue);
-_LookupParent.CreatePlcBoundVariable(name := 'Shared', plcVariable := _LookupParentValue);
+        <ST><![CDATA[_LookupWorkflowValue := 111;
+_LookupParentValue := 222;
+_LookupWorkflow.CreateVariable(name := 'Shared', initialValue := _LookupWorkflowValue);
+_LookupParent.CreateVariable(name := 'Shared', initialValue := _LookupParentValue);
 _LookupParent.AddChildActivity(activity := _LookupChild);
 _LookupCondition.ParentActivity := _LookupChild;
-_LookupChild.CreatePlcBoundVariable(name := 'Local', plcVariable := _LookupChildValue);
+_LookupChild.CreateVariable(name := 'Local', initialValue := _LookupChildValue);
+
+workflowShared := _LookupWorkflow.GetVariableByName(name := 'Shared', localOnly := TRUE);
+workflowSharedInitial := _LookupWorkflow.GetVariableByName(
+	name := 'Shared',
+	localOnly := TRUE,
+	returnInitialValue := TRUE
+);
+parentShared := _LookupParent.GetVariableByName(name := 'Shared', localOnly := TRUE);
+parentSharedInitial := _LookupParent.GetVariableByName(
+	name := 'Shared',
+	localOnly := TRUE,
+	returnInitialValue := TRUE
+);
+childLocal := _LookupChild.GetVariableByName(name := 'Local', localOnly := TRUE);
 
 found := _LookupChild.TryGetVariable(name := 'Shared', variable => resolved);
-assertions.ThatBool(actual := found, message := "A child must resolve its parent binding").IsTrue();
+assertions.ThatBool(actual := found, message := "A child must resolve its parent variable").IsTrue();
 assertions.ThatBool(
-	actual := resolved.Address = ADR(_LookupParentValue),
-	message := "Parent binding precedes workflow fallback"
+	actual := resolved.Address = parentShared.Address AND_THEN resolved.Address <> workflowShared.Address,
+	message := "Parent variable precedes workflow fallback"
 ).IsTrue();
+
+// localOnly := TRUE on child must not resolve parent or workflow variables and must reset pre-populated output.
+found := _LookupChild.TryGetVariable(name := 'Shared', localOnly := TRUE, variable => resolved);
+assertions.ThatBool(
+	actual := NOT found AND_THEN resolved.Address = 0 AND_THEN resolved.Size = 0,
+	message := "Child localOnly TryGetVariable must fail for parent variables and reset pre-populated output"
+).IsTrue();
+
+caughtNotFound := FALSE;
+
+__TRY
+	resolved := _LookupChild.GetVariableByName(name := 'Shared', localOnly := TRUE);
+__CATCH(exceptionCode)
+	exception := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	caughtNotFound := __QUERYINTERFACE(exception, notFoundError);
+__ENDTRY
+
+assertions.ThatBool(
+	actual := caughtNotFound,
+	message := "Child localOnly GetVariableByName must raise WorkflowVariableNotFoundException for parent variables"
+).IsTrue();
+
+// Mutate parentShared current value and verify returnInitialValue := FALSE vs TRUE across hierarchy.
+parentShared.ChangeValueByAny(value := mutatedParent);
+resolved := _LookupChild.GetVariableByName(name := 'Shared', localOnly := FALSE, returnInitialValue := FALSE);
+resolvedInitial := _LookupChild.GetVariableByName(name := 'Shared', localOnly := FALSE, returnInitialValue := TRUE);
+assertions.ThatBool(
+	actual := resolved.Address = parentShared.Address
+		AND_THEN resolved.AsDInt() = mutatedParent
+		AND_THEN resolvedInitial.Address = parentSharedInitial.Address
+		AND_THEN resolvedInitial.Address <> parentShared.Address
+		AND_THEN resolvedInitial.Address <> workflowSharedInitial.Address
+		AND_THEN resolvedInitial.AsDInt() = _LookupParentValue,
+	message := "Hierarchical GetVariableByName must distinguish current and parent initial values"
+).IsTrue();
+
+found := _LookupChild.TryGetVariable(
+	name := 'Shared',
+	localOnly := FALSE,
+	returnInitialValue := TRUE,
+	variable => resolvedInitial
+);
+assertions.ThatBool(
+	actual := found
+		AND_THEN resolvedInitial.Address = parentSharedInitial.Address
+		AND_THEN resolvedInitial.Address <> workflowSharedInitial.Address
+		AND_THEN resolvedInitial.AsDInt() = _LookupParentValue,
+	message := "Hierarchical TryGetVariable with returnInitialValue := TRUE must return the parent initial image"
+).IsTrue();
+
 found := _LookupCondition.TryGetVariable(name := 'Shared', variable => resolved);
 assertions.ThatBool(actual := found, message := "A condition must resolve its activity hierarchy").IsTrue();
 assertions.ThatBool(
-	actual := resolved.Address = ADR(_LookupParentValue),
+	actual := resolved.Address = parentShared.Address,
 	message := "Condition lookup must retain parent storage"
 ).IsTrue();
 found := _LookupCondition.TryGetVariable(name := 'Local', variable => resolved);
-assertions.ThatBool(actual := found, message := "A condition must resolve its activity binding").IsTrue();
+assertions.ThatBool(actual := found, message := "A condition must resolve its activity variable").IsTrue();
 assertions.ThatBool(
-	actual := resolved.Address = ADR(_LookupChildValue),
+	actual := resolved.Address = childLocal.Address,
 	message := "Local lookup must retain activity storage"
 ).IsTrue();
+
+// Pre-populated output must be reset on FALSE after parent delegation miss.
+found := _LookupChild.TryGetVariable(name := 'Missing', localOnly := FALSE, variable => resolved);
+assertions.ThatBool(
+	actual := NOT found AND_THEN resolved.Address = 0 AND_THEN resolved.Size = 0,
+	message := "Hierarchical TryGetVariable miss must reset pre-populated output"
+).IsTrue();
+
+// Pre-populated output must be reset on FALSE for workflow direct miss as well.
+found := _LookupWorkflow.TryGetVariable(name := 'Shared', variable => resolved);
+assertions.ThatBool(
+	actual := found AND_THEN resolved.Address = workflowShared.Address,
+	message := "Positive control"
+).IsTrue();
+found := _LookupWorkflow.TryGetVariable(name := 'Missing', variable => resolved);
+assertions.ThatBool(
+	actual := NOT found AND_THEN resolved.Address = 0 AND_THEN resolved.Size = 0,
+	message := "Workflow TryGetVariable miss must reset pre-populated output"
+).IsTrue();
+
 found := _LookupCondition.TryGetVariable(name := 'Missing', variable => resolved);
-assertions.ThatBool(actual := found, message := "Missing variables are a normal Try failure").IsFalse();
+assertions.ThatBool(
+	actual := NOT found AND_THEN resolved.Address = 0 AND_THEN resolved.Size = 0,
+	message := "Missing condition variable is a normal Try failure and resets output"
+).IsTrue();
 found := _LookupChild.TryGetVariable(name := 'shared', variable => resolved);
 assertions.ThatBool(
-	actual := found AND_THEN resolved.Address = ADR(_LookupParentValue),
+	actual := found AND_THEN resolved.Address = parentShared.Address,
 	message := "Activity lookup must match variable names ASCII case-insensitively"
 ).IsTrue();
 found := _LookupCondition.TryGetVariable(name := 'LOCAL', variable => resolved);
 assertions.ThatBool(
-	actual := found AND_THEN resolved.Address = ADR(_LookupChildValue),
+	actual := found AND_THEN resolved.Address = childLocal.Address,
 	message := "Condition lookup must match variable names ASCII case-insensitively"
 ).IsTrue();]]></ST>
       </Implementation>
@@ -6924,7 +7183,9 @@ VAR_INPUT
 END_VAR
 VAR
 	initial : UINT := 5;
+	updatedInitial : UINT := 12;
 	live : TOF_Core.GENERIC_VALUE;
+	initialHandle : TOF_Core.GENERIC_VALUE;
 	number : POINTER TO UINT;
 	document : Tc3_JsonXml.SJsonValue;
 	child : Tc3_JsonXml.SJsonValue;
@@ -6936,8 +7197,8 @@ END_VAR]]></Declaration>
 _WriteWorkflow.SetRootActivity(rootActivity := _WriteSequence);
 _WriteDelay.Name := "Delay step";
 _WriteDelay.ExecutionTimeout := LTIME#7S;
-_WriteDelay.CreateLocalVariable(name := 'Limit', initialValue := initial);
-live := _WriteDelay.GetOwnedVariableValue(name := 'Limit');
+_WriteDelay.CreateVariable(name := 'Limit', initialValue := initial);
+live := _WriteDelay.GetVariableByName(name := 'Limit', localOnly := TRUE);
 number := live.Address;
 number^ := 9;
 _ConfigWriter.WriteDocument(source := _WriteWorkflow, document := _ConfigDocument);
@@ -6998,6 +7259,26 @@ assertions.ThatBool(
 assertions.ThatBool(
 	actual := _ConfigParser.GetUint(v := field) = 5,
 	message := "Serialize the reset image"
+).IsTrue();
+
+// Mutate the initial value via returnInitialValue := TRUE and verify JSON reflects 12 while current stays 9.
+initialHandle := _WriteDelay.GetVariableByName(name := 'Limit', localOnly := TRUE, returnInitialValue := TRUE);
+initialHandle.ChangeValueByAny(value := updatedInitial);
+assertions.ThatBool(
+	actual := live.AsUInt() = 9 AND_THEN initialHandle.AsUInt() = 12,
+	message := "Updating initialValue must leave the current value unchanged"
+).IsTrue();
+_ConfigWriter.WriteDocument(source := _WriteWorkflow, document := _ConfigDocument);
+document := _ConfigParser.ParseDocument(sJson := _ConfigDocument);
+field := _ConfigParser.FindMember(v := document, member := 'root');
+field := _ConfigParser.FindMember(v := field, member := 'children');
+child := _ConfigParser.GetArrayValueByIdx(v := field, idx := 0);
+field := _ConfigParser.FindMember(v := child, member := 'variables');
+declaration := _ConfigParser.GetArrayValueByIdx(v := field, idx := 0);
+field := _ConfigParser.FindMember(v := declaration, member := 'initialValue');
+assertions.ThatBool(
+	actual := field <> 0 AND_THEN _ConfigParser.GetUint(v := field) = 12,
+	message := "JSON serialization must emit the updated initialValue"
 ).IsTrue();]]></ST>
       </Implementation>
     </Method>
@@ -7360,7 +7641,7 @@ assertions.ThatBool(
 	message := "Busy workflow must block VariableCreationAllowed for itself, active and passive activities"
 ).IsTrue();
 
-FOR i := 1 TO 6 DO
+FOR i := 1 TO 4 DO
 	caught := FALSE;
 	rootMessage := "";
 
@@ -7368,34 +7649,24 @@ FOR i := 1 TO 6 DO
 		// Pass empty name to verify VariableCreationAllowed runs before name validation.
 		CASE i OF
 			1:
-				_VariableCreationWorkflow.CreatePlcBoundVariable(
-					name := '',
-					plcVariable := _VariableCreationSampleValue
-				);
-			2:
-				_VariableCreationWorkflow.CreateLocalVariable(
+				_VariableCreationWorkflow.CreateVariable(
 					name := '',
 					initialValue := _VariableCreationSampleValue
 				);
-			3:
-				_VariableCreationWorkflow.CreateLocalVariableFromBuffer(
+			2:
+				_VariableCreationWorkflow.CreateVariableFromBuffer(
 					name := '',
 					genericTypeClass := TOF_Core.GENERIC_TYPE_CLASS.UINT_16,
 					size := 2,
 					initialData := ADR(_VariableCreationSampleValue)
 				);
-			4:
-				_VariableCreationPassiveSibling.CreatePlcBoundVariable(
-					name := '',
-					plcVariable := _VariableCreationSampleValue
-				);
-			5:
-				_VariableCreationPassiveSibling.CreateLocalVariable(
+			3:
+				_VariableCreationPassiveSibling.CreateVariable(
 					name := '',
 					initialValue := _VariableCreationSampleValue
 				);
-			6:
-				_VariableCreationPassiveSibling.CreateLocalVariableFromBuffer(
+			4:
+				_VariableCreationPassiveSibling.CreateVariableFromBuffer(
 					name := '',
 					genericTypeClass := TOF_Core.GENERIC_TYPE_CLASS.UINT_16,
 					size := 2,

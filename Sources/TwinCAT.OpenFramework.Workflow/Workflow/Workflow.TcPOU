@@ -33,8 +33,10 @@ and its first execution step runs in the next <c>Execute</c>.
 Fatal allocation failures exit at the owning PLC task boundary. Diagnostic string inputs
 are borrowed during each call, and retained text is copied into the workflow's storage.
 <h2>Observe and reset variables</h2>
-The variable dictionary uses default key equality and hashing. Named variable lookup reports failure
-without propagating exceptions. Its output is usable only on success. The workflow restores its own declarations
+Variable names are matched using ASCII case-insensitive comparison while preserving original declared casing.
+<c>TryGetVariable</c> returns FALSE and resets its output without propagating exceptions when a name is missing
+(use the output only when TRUE is returned). <c>GetVariableByName</c> raises
+<c>WorkflowVariableNotFoundException</c> when the name is not found. The workflow restores its own declarations
 in place when the root reaches PASSIVE_READY after an accepted workflow reset.
 </description>
 *)
@@ -391,8 +393,8 @@ END_IF]]></ST>
 <description>
 Uses <c>releaseDynamicChildren</c> under the no-throw lifecycle contract when bInCopyCode is FALSE.
 During online-change copy exit (bInCopyCode = TRUE), preserves registered dynamic children, scopes and active
-workflow state for the copied instance; FB_reinit updates direct child workflow links and variable bindings
-after copy code completes. Old borrowed tree aliases must not be used after non-relocating destruction.
+workflow state for the copied instance; FB_reinit updates direct child workflow links after copy code
+completes. Old borrowed tree aliases must not be used after non-relocating destruction.
 </description>
 <param name="bInCopyCode">TwinCAT copy-code exit marker; TRUE preserves dynamic children across online-change relocation.</param>
 *)
@@ -410,10 +412,10 @@ releaseDynamicChildren();]]></ST>
     </Method>
     <Method Name="FB_reinit" Id="{6519a534-2c2d-41c2-a8e2-c61bba953552}">
       <Declaration><![CDATA[(*!
-<summary>Updates dynamic child workflow references and rebound PLC variables after online-change relocation.</summary>
+<summary>Updates dynamic child workflow references after online-change relocation.</summary>
 <description>
-Calls SUPER^.FB_reinit(), updates direct _Workflow associations on registered dynamic activities and conditions
-to THIS^, and invokes OnReinitVariables when variables were already initialized. Completes without exceptions.
+Calls SUPER^.FB_reinit() and updates direct _Workflow associations on registered dynamic activities and
+conditions to THIS^. Completes without exceptions.
 </description>
 *)
 METHOD FB_reinit : BOOL
@@ -442,10 +444,6 @@ FOR i := 0 TO _DynamicChildren.Length - 1 DO
 		END_IF
 	END_IF
 END_FOR
-
-IF _VariablesInitialized THEN
-	OnReinitVariables();
-END_IF
 
 FB_reinit := TRUE;]]></ST>
       </Implementation>
@@ -618,27 +616,15 @@ METHOD PROTECTED OnBeforeRootActivityExecute]]></Declaration>
 <summary>Hook for subclasses to register their initial workflow variables.</summary>
 <description>
 Invoked once during the first SetRootActivity before root activity execution.
-Derived classes override this method to register variables via CreatePlcBoundVariable. If the hook raises, only
-its appended bindings are removed; preexisting bindings remain available and the next assignment retries.
-Do not reenter SetRootActivity, dispose this workflow or retain aliases to keys added by a failed attempt.
-Other subclass side effects are not transactional and must support retry.
+During deserialization, configuration-declared (JSON) workflow variables are already restored before this hook
+runs; derived workflows should check for and reuse an existing local variable when the name matches instead of
+creating a duplicate. Derived classes override this method to register remaining variables via $CreateVariable.
+If the hook raises, only its appended variables are removed; preexisting variables remain available and the
+next assignment retries. Do not reenter SetRootActivity, dispose this workflow or retain descriptors to
+variables added by a failed attempt. Other subclass side effects are not transactional and must support retry.
 </description>
 *)
 METHOD PROTECTED OnInitializeVariables]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="OnReinitVariables" Id="{070256d8-7378-41d7-991d-3f9102aeff78}" FolderPath="Methods to override\">
-      <Declaration><![CDATA[(*!
-<summary>Hook invoked after online-change relocation to rebind PLC variable addresses without losing values.</summary>
-<description>
-Called by FB_reinit when variables were already initialized. Derived classes should call TryRebindPlcVariable
-for each borrowed PLC variable bound in OnInitializeVariables; implementations must not allocate or raise
-exceptions.
-</description>
-*)
-METHOD PROTECTED OnReinitVariables]]></Declaration>
       <Implementation>
         <ST><![CDATA[]]></ST>
       </Implementation>
@@ -703,11 +689,12 @@ Call after successful __NEW, outside FB_init/FB_exit/FB_reinit, before configuri
 Null and static elements are ignored. A dynamic element must already be associated with this workflow.
 A missing or foreign association raises WorkflowAttachmentException. Until association is confirmed,
 any failure leaves ownership unchanged. Pass only a live, exclusively owned element for first registration.
-After confirmation, a registry insertion failure triggers a release attempt and propagates the exception.
-Discard the pointer in that case. Destructors must not raise.
-On success the workflow owns the element until DisposeDynamicChildren or destruction. Callers only borrow it.
-Duplicate addresses are ignored. Distinct addresses are retained regardless of payload equality.
-Post-registration diagnostics do not undo ownership. Terminal allocation failures propagate.
+After confirmation, if address lookup or insertion throws, the workflow attempts to release the element
+and rethrows the exception. Discard the pointer in that case. Destructors must not raise.
+Successful insertion transfers ownership to the workflow until DisposeDynamicChildren or destruction.
+Callers only borrow the element. Duplicate addresses are ignored. Distinct addresses are retained regardless
+of payload equality. The workflow catches subsequent diagnostic exceptions without undoing registration.
+A fatal allocation failure during diagnostics remains latched and is raised at the outer task boundary.
 Registration and disposal must not run concurrently or reenter this workflow.
 </description>
 <param name="element">Constructed workflow element to register.</param>
@@ -1312,22 +1299,31 @@ SuspendingAllowed := Workflows.IsTransitionAllowed(
       <Declaration><![CDATA[(*!
 <summary>Attempts to resolve a named variable from the workflow variable dictionary.</summary>
 <description>
-Returns FALSE when resolution fails or a nested call raises an exception. Use the output only when TRUE is
-returned. Does not propagate exceptions or clear terminal allocation state; the owning task boundary enforces
-terminal OOM.
+Workflow has no parent scope, so <c>localOnly</c> does not change the search scope. Returns FALSE and
+resets <c>variable</c> when resolution fails or a nested call raises an exception. Use <c>variable</c> only
+when TRUE is returned. Does not propagate exceptions or clear terminal allocation state; the owning task
+boundary enforces terminal OOM.
 </description>
-<param name="name">Name of the variable to resolve.</param>
-<param name="variable">Resolved variable descriptor when TRUE is returned.</param>
+<param name="name">ASCII case-insensitive variable name to resolve.</param>
+<param name="localOnly">Accepted for interface compatibility; workflow searches only its own variables.</param>
+<param name="returnInitialValue">TRUE borrows the initial value (reset image); FALSE borrows the current value.</param>
+<param name="variable">Resolved variable descriptor when TRUE is returned; reset on FALSE.</param>
 *)
 METHOD FINAL TryGetVariable : BOOL
 VAR_INPUT
 	name : STRING;
+	localOnly : BOOL := FALSE;
+	returnInitialValue : BOOL := FALSE;
 END_VAR
 VAR_OUTPUT
 	variable : TOF_Core.GENERIC_VALUE;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[TryGetVariable := _VariableStorage.TryGetVariable(name := name, variable => variable);]]></ST>
+        <ST><![CDATA[TryGetVariable := _VariableStorage.TryGetVariable(
+	name := name,
+	returnInitialValue := returnInitialValue,
+	variable => variable
+);]]></ST>
       </Implementation>
     </Method>
   </POU>

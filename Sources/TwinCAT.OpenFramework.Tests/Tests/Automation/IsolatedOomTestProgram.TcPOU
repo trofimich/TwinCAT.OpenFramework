@@ -32,6 +32,7 @@ VAR_OUTPUT
 	SubsequentPhaseCalls : INT;
 	CycleEndCalls : INT;
 	LatchSet : BOOL;
+	InjectedOomCaught : BOOL;
 END_VAR
 VAR
 	{attribute 'hide'}
@@ -59,7 +60,7 @@ VAR
 		amsNetId := ''
 	);
 	_LatchedOomFileLogger : TOF_Loggers.SimpleTextFileLogger(
-		directoryPath := '',
+		directoryPath := 'C:\OpenFrameworkTests\Logger_LatchedOom',
 		logFilePrefix := 'LatchedOomProbe',
 		maxRecordsPerFile := 1,
 		directoryPathType := Tc2_System.E_OpenPath.PATH_GENERIC,
@@ -100,6 +101,7 @@ VAR
 	_StandaloneExitCount : UDINT;
 	{attribute 'hide'}
 	_ResultPublished : BOOL;
+	_InjectionFailure : STRING(255);
 END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
@@ -241,6 +243,11 @@ END_IF
 IF Completed AND_THEN NOT _ResultPublished THEN
 	_ResultPublished := TRUE;
 	scenarioName := TO_STRING(Scenario);
+
+	IF _InjectionFailure <> '' THEN
+		Passed := FALSE;
+		Diagnostic := TOF_Core.Strings.Concat255(scenarioName, ' - ', _InjectionFailure);
+	END_IF
 
 	IF Passed THEN
 		Tc2_System.ADSLOGSTR(
@@ -498,11 +505,7 @@ END_IF
 alarmArguments := 0;
 messageArguments := 0;
 
-__TRY
-	TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
-__CATCH
-	// Set the fatal allocation latch before invoking the Try methods.
-__ENDTRY
+InjectAndCatchOom();
 
 __TRY
 	// Model an already captured native OOM code; no dependence on runtime code remapping.
@@ -537,6 +540,7 @@ FinalOomEscaped := observeFinalBoundaryOom();
 
 Passed := NOT LocalExceptionCaught
 	AND_THEN NOT EscapedOom
+	AND_THEN InjectedOomCaught
 	AND_THEN LatchSet
 	AND_THEN FinalOomEscaped
 	AND_THEN retrievalPassed
@@ -567,11 +571,7 @@ END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[_FailedFileLogger.Execute();
 
-__TRY
-	TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
-__CATCH
-	// Simulate an active fatal allocation latch before invoking Reset.
-__ENDTRY
+InjectAndCatchOom();
 
 __TRY
 	resetAccepted := _FailedFileLogger.Reset();
@@ -590,6 +590,7 @@ FinalOomEscaped := observeFinalBoundaryOom();
 Passed := NOT LocalExceptionCaught
 	AND_THEN NOT EscapedOom
 	AND_THEN OperationSucceeded
+	AND_THEN InjectedOomCaught
 	AND_THEN LatchSet
 	AND_THEN FinalOomEscaped
 	AND_THEN _FailedFileLogger.State = TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.STOPPED
@@ -755,6 +756,7 @@ FinalOomEscaped := observeFinalBoundaryOom();
 Passed := NOT LocalExceptionCaught
 	AND_THEN NOT EscapedOom
 	AND_THEN OperationSucceeded
+	AND_THEN InjectedOomCaught
 	AND_THEN LatchSet
 	AND_THEN FinalOomEscaped
 	AND_THEN _LoopControlCondition.EvaluationCount = 1;
@@ -990,11 +992,7 @@ TOF_Core.LogManager.CurrentTaskLogger := _RunnerLogger;
 
 CASE Scenario OF
 	ISOLATED_OOM_TEST_SCENARIO.RUNNER_PRELATCHED_OOM:
-		__TRY
-			TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
-		__CATCH
-			injectionReached := TRUE;
-		__ENDTRY
+		injectionReached := InjectAndCatchOom();
 
 	ISOLATED_OOM_TEST_SCENARIO.RUNNER_LOGGER_CONTAINED_OOM:
 		_RunnerLogger.ContainAllocationFailureOnExecute := TRUE;
@@ -1112,6 +1110,8 @@ CASE Scenario OF
 			AND_THEN _OomRunner.HasError
 			AND_THEN _OomRunner.Error.Severity = TOF_Core.ERROR_SEVERITY.CRITICAL;
 END_CASE
+
+InjectedOomCaught := injectionReached;
 
 IF NOT Passed THEN
 	IF LocalExceptionCaught AND_THEN NOT EscapedOom THEN
@@ -1348,7 +1348,7 @@ VAR
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[_Workflow.LogLifecycleRequestsAndTransitions := FALSE;
-_Workflow.CreateLocalVariable(name := 'Count', initialValue := initialValue);
+_Workflow.CreateVariable(name := 'Count', initialValue := initialValue);
 _Workflow.SetRootActivity(rootActivity := _TryStep);
 
 IF NOT _Workflow.TryGetVariable(name := 'Count', variable => variable) THEN
@@ -1369,11 +1369,7 @@ END_IF
 
 CASE Scenario OF
 	ISOLATED_OOM_TEST_SCENARIO.WORKFLOW_EXECUTE_PRELATCHED_OOM:
-		__TRY
-			TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
-		__CATCH
-			// Start Execute with an already latched failure.
-		__ENDTRY
+		InjectAndCatchOom();
 
 	ISOLATED_OOM_TEST_SCENARIO.WORKFLOW_BEFORE_EXECUTE_CONTAINED_OOM:
 		_Workflow.InjectBeforeExecuteOom := TRUE;
@@ -1412,7 +1408,12 @@ SubsequentPhaseCalls := TO_INT(_TryStep.RunningCount);
 CycleEndCalls := TO_INT(_Workflow.afterCount);
 FinalOomEscaped := observeFinalBoundaryOom();
 
-IF NOT LocalExceptionCaught AND_THEN NOT EscapedOom AND_THEN LatchSet AND_THEN FinalOomEscaped THEN
+IF NOT LocalExceptionCaught
+	AND_THEN NOT EscapedOom
+	AND_THEN InjectedOomCaught
+	AND_THEN LatchSet
+	AND_THEN FinalOomEscaped
+THEN
 	CASE Scenario OF
 		ISOLATED_OOM_TEST_SCENARIO.WORKFLOW_EXECUTE_PRELATCHED_OOM:
 			Passed := OperationSucceeded
@@ -1434,7 +1435,9 @@ IF NOT LocalExceptionCaught AND_THEN NOT EscapedOom AND_THEN LatchSet AND_THEN F
 				AND_THEN _TryStep.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY;
 
 		ISOLATED_OOM_TEST_SCENARIO.WORKFLOW_START_ADMISSION_CONTAINED_OOM:
-			Passed := PolicyCalls = 1 AND_THEN NOT OperationSucceeded;
+			Passed := PolicyCalls = 1
+				AND_THEN OperationSucceeded
+				AND_THEN _Workflow.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING;
 	END_CASE
 END_IF
 
@@ -1462,7 +1465,7 @@ VAR
 	resolvedAfterOom : BOOL;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[_TryStep.CreateLocalVariable(name := 'Limit', initialValue := initialLimit);
+        <ST><![CDATA[_TryStep.CreateVariable(name := 'Limit', initialValue := initialLimit);
 _TryCondition.ParentActivity := _TryStep;
 _Workflow.SetRootActivity(rootActivity := _TryStep);
 resolvedBeforeOom := _TryCondition.TryGetVariable(name := 'Limit', variable => variable)
@@ -1489,8 +1492,10 @@ FinalOomEscaped := observeFinalBoundaryOom();
 Passed := NOT LocalExceptionCaught
 	AND_THEN NOT EscapedOom
 	AND_THEN OperationSucceeded
+	AND_THEN InjectedOomCaught
 	AND_THEN LatchSet
 	AND_THEN FinalOomEscaped
+	AND_THEN NOT _TryStep.TryResult
 	AND_THEN resolvedBeforeOom
 	AND_THEN resolvedAfterOom
 	AND_THEN _TryStep.RunningCount = 2
@@ -1518,11 +1523,7 @@ VAR
 	exceptionCode : __SYSTEM.ExceptionCode;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[__TRY
-	TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
-__CATCH
-	// Set the fatal allocation latch before invoking Execute on a fresh file logger.
-__ENDTRY
+        <ST><![CDATA[InjectAndCatchOom();
 
 __TRY
 	_LatchedOomFileLogger.Execute();
@@ -1541,6 +1542,7 @@ FinalOomEscaped := observeFinalBoundaryOom();
 Passed := NOT LocalExceptionCaught
 	AND_THEN NOT EscapedOom
 	AND_THEN OperationSucceeded
+	AND_THEN InjectedOomCaught
 	AND_THEN LatchSet
 	AND_THEN FinalOomEscaped
 	AND_THEN _LatchedOomFileLogger.State <> TOF_Loggers.SIMPLE_TEXT_FILE_LOGGER_STATE.FAILED
@@ -1687,11 +1689,7 @@ _RunnerLogger.ResetCapture();
 previousLogger := TOF_Core.LogManager.CurrentTaskLogger;
 TOF_Core.LogManager.CurrentTaskLogger := _RunnerLogger;
 
-__TRY
-	TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
-__CATCH
-	// Set the fatal allocation latch before invoking non-throwing Try* operations.
-__ENDTRY
+InjectAndCatchOom();
 
 MAIN.DiagnosticLogFilter.SetSecondaryExceptionProbe(enabled := TRUE, allowLog := TRUE);
 
@@ -1727,6 +1725,7 @@ Passed := NOT LocalExceptionCaught
 	AND_THEN bufferCleared
 	AND_THEN callbackSucceeded
 	AND_THEN _RunnerLogger.CapturedCount = 1
+	AND_THEN InjectedOomCaught
 	AND_THEN LatchSet
 	AND_THEN FinalOomEscaped;
 
@@ -1809,6 +1808,7 @@ IF standaloneMode THEN
 		AND_THEN SubsequentPhaseCalls = 0
 		AND_THEN exitAfterLeaf = 1
 		AND_THEN _OomTestRunner.Probe.ExitCount = 1
+		AND_THEN InjectedOomCaught
 		AND_THEN LatchSet;
 ELSE
 	// In hosted mode (cleanupTaskMemory := FALSE), re-invoking Execute(FALSE) in the same cycle completes REPORTING_TOTALS
@@ -1843,6 +1843,7 @@ ELSE
 		AND_THEN exitAfterLeaf = 0
 		AND_THEN exitBeforeHostCleanup = 0
 		AND_THEN exitAfterHostCleanup = 1
+		AND_THEN InjectedOomCaught
 		AND_THEN LatchSet
 		AND_THEN FinalOomEscaped;
 END_IF
@@ -1897,11 +1898,7 @@ exitProbe^.ObserveExit(counter := _StandaloneExitCount);
 TOF_Core.DynamicMemoryManager.RegisterAutoDisposedObject(autoDisposedObject := exitProbe^);
 exitProbe := 0;
 
-__TRY
-	TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
-__CATCH
-	// Contained inside cycle 1 work.
-__ENDTRY
+InjectAndCatchOom();
 
 // Cycle 1 epilogue: CleanupMemory followed by final RaiseIfAllocationFailed.
 TOF_Core.DynamicMemoryManager.CleanupMemory();
@@ -1930,6 +1927,7 @@ Passed := NOT LocalExceptionCaught
 	AND_THEN nextEntryCaught
 	AND_THEN nextEntryOom
 	AND_THEN NOT workExecutedOnNextCycle
+	AND_THEN InjectedOomCaught
 	AND_THEN LatchSet;
 
 IF NOT Passed THEN
@@ -1949,6 +1947,29 @@ IF NOT Passed THEN
 END_IF
 
 Completed := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="InjectAndCatchOom" Id="{a4e0f057-f7cb-4023-9ca5-f70ada0b1860}">
+      <Declaration><![CDATA[(* Returns TRUE only if every injection in this isolated scenario raised RTSEXCPT_OUT_OF_MEMORY. *)
+METHOD InjectAndCatchOom : BOOL
+VAR
+	exceptionCode : __SYSTEM.ExceptionCode;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[__TRY
+	TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
+
+	IF _InjectionFailure = '' THEN
+		_InjectionFailure := 'RaiseAllocationFailure returned without raising OOM';
+	END_IF
+__CATCH(exceptionCode)
+	IF exceptionCode <> __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY AND_THEN _InjectionFailure = '' THEN
+		_InjectionFailure := TOF_Core.Strings.Concat255('Unexpected RaiseAllocationFailure code ', TO_STRING(exceptionCode));
+	END_IF
+__ENDTRY
+
+InjectedOomCaught := _InjectionFailure = '';
+InjectAndCatchOom := InjectedOomCaught;]]></ST>
       </Implementation>
     </Method>
   </POU>

@@ -1,5 +1,54 @@
 # Workflow: current status and implementation contracts
 
+<a id="workflow-owned-variables-only-2026-12-30"></a>
+
+## 2026-12-30. Owned-only variable model and redesigned `IVariableScope` (`1.1.0.0`)
+
+With owner approval (2026-12-30), borrowed external PLC variable bindings were removed from `TOF_Workflow` and
+`IVariableScope` / `VariableStorage` were redesigned around owned variables only:
+
+- **Removed APIs**: `IVariableScope.CreatePlcBoundVariable`, `IVariableScope.TryRebindPlcVariable`,
+  `IVariableScope.GetOwnedVariableValue`, `IVariableScope.ReadNextVariableDeclaration`,
+  `Workflow.OnReinitVariables` (and its call in `Workflow.FB_reinit`), `IWorkflowLoadVariableBinder`
+  (`Configuration\IWorkflowLoadVariableBinder.TcIO`), and the `variableBinder` parameter of
+  `WorkflowLoader.LoadWorkflow`.
+- **Motivation**: Owned variables provide clean ownership, JSON serialization/deserialization, and deterministic
+  in-place `Reset` semantics, whereas borrowed PLC bindings were non-serializable, required a separate load-time
+  binder, and created a fragile Online Change rebinding contract (`TryRebindPlcVariable` / `OnReinitVariables`),
+  especially for dynamically allocated (`__NEW`) workflows where `FB_reinit` is not invoked. Synchronous single-cycle
+  PLC exchange is performed by the owning controller by copying values to/from workflow-level variables around
+  `Execute()` (or via direct references in custom static activities/conditions).
+- **Updated `IVariableScope` contract**:
+  - `CreateVariable(name, initialValue)` and `CreateVariableFromBuffer(name, genericTypeClass, size, initialData)`
+    (renamed from `CreateLocalVariable*`, preserving member GUIDs; still limited to elementary scalar and string
+    types).
+  - `VariableCount : DINT` (`{attribute 'monitoring' := 'call'}`) and `VariableCreationAllowed : BOOL`.
+  - `GetVariableByIndex(index : DINT_INDEX, returnInitialValue : BOOL := FALSE, VAR_OUTPUT name : STRING) : GENERIC_VALUE`
+    for $O(1)$ indexed access to owned variables in `0 .. VariableCount - 1` (invalid index raises; order is not a
+    serialization guarantee). `WorkflowSerialization.WriteNodeHeader` iterates `0 .. scope.VariableCount - 1` with
+    `returnInitialValue := TRUE`, eliminating the redundant lookup per variable.
+  - `GetVariableByName(name, localOnly := FALSE, returnInitialValue := FALSE) : GENERIC_VALUE` (raises
+    `WorkflowVariableNotFoundException` on miss) and non-throwing `TryGetVariable(name, localOnly := FALSE,
+    returnInitialValue := FALSE, VAR_OUTPUT variable : GENERIC_VALUE) : BOOL` (resets `variable` on every `FALSE`
+    path, including parent refusal and caught exceptions, while preserving terminal OOM handling).
+  - Both current and initial values are writable in the owning task and independent: modifying the current value does
+    not affect the initial value; modifying `returnInitialValue := TRUE` updates future successful resets and JSON
+    `initialValue` without changing the current value.
+  - Internal `VariableStorage` unconditionally borrows via `BORROW_ORIGINAL_REFERENCE` and restores all entries in
+    `RestoreInitialValues` without `IsMemoryOwner` branches. `IWorkflowRebindTarget` (`RebindWorkflow`) and JSON v1
+    schema keys (`variables`, `name`, `type`, `initialValue`) are preserved unchanged.
+- **Compatibility and migration (breaking change in `1.1.0.0`)**:
+  - External consumers, custom `IVariableScope` implementations, `Workflow` subclasses overriding `OnReinitVariables`,
+    and `WorkflowLoader.LoadWorkflow(..., variableBinder := ...)` callers must migrate and rebuild.
+  - Upgrading to `1.1.0.0` requires full application reinitialization; do not migrate an existing `1.0.x` variable
+    dictionary across Online Change (borrowed entries have no second copy at `Address + Size`).
+  - Cached descriptors acquired after `SetRootActivity` / `LoadWorkflow` remain valid across `Reset` and compatible
+    Online Change of an already-upgraded graph, are invalidated for rolled-back entries on failed
+    `OnInitializeVariables`, and must be discarded before `DisposeDynamicChildren()`.
+  - `USER_DEFINED` and `OBJECT` PLC bindings have no direct replacement in standard scopes; pass scalar fields
+    separately or access objects directly in custom static activities/conditions. JSON v1 recipes that relied on a
+    binder must declare required workflow-level variables in `variables` before loading.
+
 <a id="workflow-naming-alignment-2026-12-30"></a>
 
 ## 2026-12-30. Naming contract alignment (`TOF_Workflow`)

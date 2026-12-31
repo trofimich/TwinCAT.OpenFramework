@@ -8,7 +8,7 @@ owning PLC task during application initialization, outside the TwinCAT lifecycle
 
 ```iecst
 METHOD Build
-_Workflow.CreateLocalVariable(name := 'Counter', initialValue := _InitialCounter);
+_Workflow.CreateVariable(name := 'Counter', initialValue := _InitialCounter);
 _Wait.Interval := LTIME#1S;
 _SetCounter.ConfigureFromValue(targetVariableName := 'Counter', value := _CompletedCounter);
 _Sequence.AddChildActivity(activity := _Wait);
@@ -257,12 +257,12 @@ calls to that activity. During suspension the adapter advances the task toward i
 final result without issuing Cancel. During cancellation it requests Cancel once
 and continues driving the task until it can read the final result.
 
-## Declaring a local variable in a workflow
+## Declaring a variable in a workflow
 
 `Workflow` and `Activity` implement `IVariableScope`.
-Use `CreateLocalVariable` during setup to create a writable scalar that the node owns.
-Pass a typed PLC variable holding the starting value. The source only needs to stay
-alive for the call because the node copies the value.
+Use `CreateVariable` during setup (while `VariableCreationAllowed` is `TRUE`) to create a writable
+variable that the node owns. Pass a typed PLC variable holding the starting value. The source only needs
+to stay alive for the call because the node copies the value into its own storage.
 
 ```iecst
 VAR
@@ -271,67 +271,104 @@ END_VAR
 ```
 
 ```iecst
-_Sequence.CreateLocalVariable(name := 'RetryCount', initialValue := initialRetryCount);
+_Sequence.CreateVariable(name := 'RetryCount', initialValue := initialRetryCount);
 ```
 
-The sequence stores the current value and a separate copy of the starting value.
-Use `TryGetVariable` to borrow the live value. Each activity restores its own scalars
-in place just before its successful transition from `ACTIVE_RESETTING`
-to `PASSIVE_READY`. A composite advances its children's resets through their own
-lifecycle. A local reset of one child leaves the counters on its siblings, enclosing
-activities and Workflow at their current values. Workflow restores its own values
-after the root successfully completes an accepted workflow reset. The owner's
-current values remain in place when its reset is refused, pending or fails.
+Each variable stores a writable current value and a separate writable initial value (reset image).
+Use `GetVariableByName` or `TryGetVariable` to borrow a descriptor. Each activity restores its own variables
+in place just before its successful transition from `ACTIVE_RESETTING` to `PASSIVE_READY`. A composite
+advances its children's resets through their own lifecycle. A local reset of one child leaves the variables
+on its siblings, enclosing activities, and `Workflow` at their current values. `Workflow` restores its own
+values after the root successfully completes an accepted workflow reset. Current values remain in place
+when a reset is refused, pending, or fails.
 
-Use `CreatePlcBoundVariable` through `IVariableScope` to create a named borrowed binding for an existing PLC
-signal from a workflow or activity while `VariableCreationAllowed` is `TRUE`. The application owns the referenced
-memory and keeps it alive for the binding's lifetime. Reset leaves this memory
-intact. An activity or workflow uses a shared namespace for declarations and
-bindings, and duplicate local names raise an error. Scalar declarations support
-numeric types, bit types, dates, times, strings and `BOOL`. Strings retain the
-declared capacity of the initial variable.
+Standard scopes accept elementary numeric types, bit types, dates, times, strings (`STRING`, `WSTRING`),
+and `BOOL`. Strings retain the declared capacity of the initial variable. Duplicate names in the same scope
+raise a configuration error. `USER_DEFINED` structures and `OBJECT` instances are not supported in standard
+`IVariableScope` storage: pass individual scalar fields as separate variables, or access complex objects
+directly inside custom static activities or conditions.
 
-`CreateLocalVariableFromBuffer` is the low-level entry point for deserializing a recipe.
-For workflow construction in ST, use `CreateLocalVariable`.
+`CreateVariableFromBuffer` is the low-level entry point for deserializing a recipe.
+For workflow construction in ST, use `CreateVariable`.
+
+### Synchronous PLC exchange and descriptor lifetime
+
+The external interface for exchanging values with PLC logic consists of workflow-level variables (do not
+reach into nested activity scopes from outside). In the owning PLC task, copy PLC inputs into the
+workflow's current values before `Execute()` and read outputs after `Execute()`:
+
+```iecst
+VAR
+	variableValue : TOF_Core.GENERIC_VALUE;
+END_VAR
+```
+
+```iecst
+// Before Execute(): push PLC inputs into workflow variables
+variableValue := _Workflow.GetVariableByName(name := 'StartSensor');
+variableValue.ChangeValueByAny(value := _StartSensorInput);
+
+_Workflow.Execute();
+
+// After Execute(): read outputs produced by the workflow
+variableValue := _Workflow.GetVariableByName(name := 'TargetPosition');
+_TargetPosition := variableValue.AsLReal();
+```
+
+Keep internal workflow state inside workflow variables without duplicating it in controller fields. For
+bidirectional signals, define a single clear writer and timing for each direction so stale controller fields
+do not overwrite values produced by activities on the next cycle. Before calling `Evaluate()` directly on a
+condition or stepping an activity outside the normal loop, write changes through the variable descriptor
+first. Remember that reset restoration happens when the owner finishes resetting; distinguish that
+restoration from subsequent PLC input updates on later scans.
+
+You may cache `GENERIC_VALUE` descriptors obtained after a successful `SetRootActivity` or `LoadWorkflow`
+within the owning task:
+
+* Both the current and initial value addresses remain stable until the variable entry is removed, including
+  across `Reset` and across a compatible Online Change of an already-upgraded `1.1.0.0` graph.
+* If `OnInitializeVariables` fails and rolls back, descriptors for variables added during that failed
+  attempt become invalid, while previously existing entries remain valid.
+* Before calling `DisposeDynamicChildren()`, discard all cached descriptors for the workflow and any
+  disposed nodes, even if the workflow FB instance itself stays alive. Reacquire descriptors after
+  rebuilding the graph.
 
 ## How workflow variable names are resolved
 
 Lookup stops at the first matching name. Names are ASCII case-insensitive (`A`–`Z`/`a`–`z`),
 so `Limit` and `limit` refer to the same variable and cannot coexist in the same scope;
 the originally declared casing is preserved when saving recipes and in diagnostics.
-Non-ASCII UTF-8 bytes are compared byte-for-byte. Each scope contains only the names
-explicitly declared or bound there. Bind a PLC field or global with `CreatePlcBoundVariable`
-before referring to it by name.
+Non-ASCII UTF-8 bytes are compared byte-for-byte. Each scope contains only the variables
+explicitly declared there.
 
-| Where the lookup starts | Search order for standard elements |
+| Where the lookup starts | Search order for standard elements (`localOnly := FALSE`) |
 | --- | --- |
-| `Workflow.TryGetVariable` | The workflow's own scope. |
-| `Activity.TryGetVariable` | This activity → parent activities, nearest first → the associated workflow. `AssignVariableActivity` uses this order for both its target and its named source. |
+| `Workflow.TryGetVariable` / `GetVariableByName` | The workflow's own scope (`localOnly` has no parent to skip). |
+| `Activity.TryGetVariable` / `GetVariableByName` | This activity → parent activities, nearest first → the associated workflow. Pass `localOnly := TRUE` to check only this activity. `AssignVariableActivity` uses hierarchical lookup for both its target and its named source. |
 | Attached condition | The enclosing activity's lookup: this activity → parent activities, nearest first → the associated workflow. |
 | Condition with no enclosing activity | The condition's associated workflow. With neither an enclosing activity nor a workflow, `TryGetVariable` returns `FALSE`. |
 
-Conditions do not declare or bind variables. Own declarations and borrowed PLC bindings
-belong to an `Activity` or `Workflow`; a condition keeps configured operands, references
-and private state only. `Evaluate()` takes no activity argument.
+Conditions do not declare variables. Declarations belong to an `Activity` or `Workflow`; a condition keeps
+configured operands, references, and private state only. `Evaluate()` takes no activity argument.
 
 Activity lookup goes up the containing hierarchy. It skips sibling branches, child
-activities and attached conditions. Put shared names on the nearest common parent
-activity, or on `Workflow` for recipe-wide names.
-Within an activity or workflow, owned declarations and PLC bindings share the same
-namespace. Across scopes, a nearer name shadows a matching name farther up.
+activities, and attached conditions. Put shared names on the nearest common parent
+activity, or on `Workflow` for recipe-wide names. Across scopes, a nearer name shadows a matching name
+farther up.
 
 For example, declare `Limit` as `10` on `Workflow`, `20` on a `SequenceActivity`,
 and `30` on a `WaitConditionActivity` inside that sequence. A condition attached to
 the wait step sees `30`. Without a declaration on the wait step it sees `20` from the
 sequence. A read directly on `Workflow` still returns `10`.
 
-For troubleshooting, call `TryGetVariable` on the activity or condition that uses the
-name. A missing name returns `FALSE`. On `TRUE` the descriptor borrows the live value.
-During execution, a missing named workflow variable in a standard variable comparison or
-assignment raises `WorkflowVariableNotFoundException`. For a JSON recipe,
-`WorkflowLoader` builds the tree, calls `IWorkflowLoadVariableBinder` if supplied, and
-checks that required names resolve from the nodes that use them. A missing name
-aborts the load with `Unresolved workflow variable` in the configuration error.
+For non-throwing lookup, call `TryGetVariable` on the activity, workflow, or condition. A missing name or
+caught exception returns `FALSE` and resets the `variable` output. On `TRUE` the descriptor borrows the
+stored value. `GetVariableByName` uses the same `localOnly` and `returnInitialValue` parameters and raises
+`WorkflowVariableNotFoundException` when the variable is not found. During execution, a missing named
+workflow variable in a standard variable comparison or assignment raises `WorkflowVariableNotFoundException`.
+For a JSON recipe, `WorkflowLoader` builds the tree and checks that all required names resolve from the
+nodes that use them; a missing name aborts the load with `Unresolved workflow variable` in the configuration
+error.
 
 Custom activities control the search they receive through `TryGetVariable`. The
 standard resolver delegates to that method and uses its result.
@@ -343,8 +380,8 @@ standard resolver delegates to that method and uses its result.
 Use `ReadAdsVariableActivity` to fill a named workflow variable, `WriteAdsVariableActivity` to send
 a named workflow variable, and `ReadWriteAdsVariableActivity` to send one variable and receive the reply into another
 in a single ADS request. The activity finds its workflow variables through the usual workflow scope.
-Use a fixed-size scalar, `STRING` or `WSTRING` declared on a workflow or activity with `CreateLocalVariable` or
-`CreatePlcBoundVariable`, with a buffer size up to 4096 bytes. Fixed-size scalars require the same byte representation and
+Use a fixed-size scalar, `STRING` or `WSTRING` declared on a workflow or activity with `CreateVariable`,
+with a buffer size up to 4096 bytes. Fixed-size scalars require the same byte representation and
 element type on both endpoints.
 
 For `STRING` and `WSTRING`, writes send only the null-terminated string payload (text plus terminator), so shorter text
@@ -394,46 +431,42 @@ call `SetComparer` and keep the comparer alive while the condition uses it. Pass
 restore automatic comparison. For a persisted custom comparer, use the
 [recipe binding methods](#loading-and-saving-workflow-configurations-json).
 
-## Reading a declared variable
+## Reading and inspecting variables
 
-`GetOwnedVariableValue` returns a writable borrowed `GENERIC_VALUE` for a variable by its
-`name`. Pass `returnInitialValue := TRUE` to access the reset image instead of the current value
-(modifying it changes what future resets restore). Missing names and bound external PLC signals
-raise an error.
+`GetVariableByName` returns a writable borrowed `GENERIC_VALUE` for a variable by its `name` (raising
+`WorkflowVariableNotFoundException` if absent). Pass `localOnly := TRUE` to restrict the lookup to the
+node's own storage, and `returnInitialValue := TRUE` to borrow the reset image instead of the current value.
+`TryGetVariable` provides the same options without throwing and resets its `variable` output on `FALSE`.
+Current and initial values are independent: modifying the current value does not change the reset image,
+and modifying the reset image (`returnInitialValue := TRUE`) changes what future successful resets restore
+and what JSON serialization writes as `initialValue` without changing the current value.
 
-To inspect all declared variables on a step or workflow, set `position := 0` and keep
-calling `ReadNextVariableDeclaration` until it returns `FALSE` (this skips bound external PLC
-signals). `variable` gives the stored generic type and byte size. Call
-`GetOwnedVariableValue(name := name, returnInitialValue := TRUE)` to read the reset value.
+To inspect all variables declared directly on a step or workflow, iterate `index` from `0` to
+`scope.VariableCount - 1` and call `scope.GetVariableByIndex(index := index, returnInitialValue := ..., name => variableName)`.
+An out-of-range index raises an exception, and storage order is not a serialization guarantee.
 Identical types share one canonical name when saved: a `BYTE` is written as `USINT`, and `WORD` as `UINT`.
 
 <a id="migrating-condition-variables"></a>
 
 ## Moving condition variables to an activity or workflow
 
-A condition cannot declare or bind variables. Move owned scalars to the activity or
-workflow that should restore them. For example, replace
-`_Check.CreateLocalVariable(...)` with a declaration on the activity that holds the
-condition.
+A condition cannot declare variables. Move declarations to the activity or workflow that should restore
+them. For example, declare the variable on the activity that holds the condition:
 
 ```iecst
-_Wait.CreateLocalVariable(name := 'Limit', initialValue := initialLimit);
+_Wait.CreateVariable(name := 'Limit', initialValue := initialLimit);
 _Check.Configure(monitoredVariableName := 'Limit', referenceValue := initialLimit);
 _Wait.Configure(condition := _Check);
 ```
 
-A name on an activity is visible to its conditions and descendants. Check which
-operands resolve the name after moving a declaration. For a borrowed PLC signal, call
-`CreatePlcBoundVariable` on the activity or workflow that owns the lookup. Conditions keep
-configured operands and private fields for condition-specific settings.
+A name on an activity is visible to its conditions and descendants. Check which operands resolve the name
+after moving a declaration. Conditions keep configured operands and private fields for condition-specific
+settings.
 
-JSON recipes omit the `variables` field on a condition. The loader rejects any
-condition `variables` field, including an empty legacy array, with a configuration
-error. Delete the field and move each declaration to the chosen owner, then update
-every affected workflow variable name. A recipe written by an older version must be corrected
-before loading; there is no compatibility mode. For loaded recipes, use
-`IWorkflowLoadVariableBinder` to reconnect external PLC variables before the loader
-validates workflow variable names.
+JSON recipes omit the `variables` field on a condition. The loader rejects any condition `variables` field,
+including an empty legacy array, with a configuration error. Delete the field and move each declaration to
+the chosen owner, then update every affected workflow variable name. A recipe written by an older version
+must be corrected before loading; there is no compatibility mode.
 
 Rebuild consumers of the workflow library against the updated interfaces.
 
@@ -493,7 +526,7 @@ If setup, adding a node, or initializing the root throws an error, any nodes
 registered earlier still belong to the workflow. You can clean up this unfinished
 build with `DisposeDynamicChildren()` and stop using any old pointers to it. Note
 that `DisposeDynamicChildren()` clears the whole workflow — including its root and
-variable bindings — so only call it when abandoning the entire workflow. If the PLC
+variables — so only call it when abandoning the entire workflow. If the PLC
 runs out of dynamic memory during construction, the global out-of-memory flag is set
 and `RaiseIfAllocationFailed()` at the end of the cycle will stop the task safely.
 
@@ -536,7 +569,18 @@ Pass the optional arguments when the recipe needs application support.
 | `elementFactory` (`IWorkflowElementFactory`) | The recipe names an application-specific activity or condition. The same factory can create nodes through `WorkflowElementFactory.CreateElement` when assembling the graph from ST. |
 | `dependencyFactory` (`IWorkflowDependencyFactory`) | The recipe names a custom root workflow or an embedded task or comparer. The factory supplies a fresh instance. |
 | `dependencyResolver` (`IWorkflowDependencyResolver`) | A task or comparer is stored by key. The resolver returns an existing instance that the application keeps alive. |
-| `variableBinder` (`IWorkflowLoadVariableBinder`) | The recipe needs live PLC variables. The binder runs after the graph is built, before required variable names are checked. |
+
+### Upgrading to `1.1.0.0` and migrating JSON v1 recipes
+
+* **Full reinitialization required**: Upgrading an existing PLC application from `1.0.x` to `1.1.0.0`
+  requires a full application reinitialization (reset/download). Do not migrate a live `1.0.x` variable
+  dictionary across Online Change, because legacy borrowed PLC entries had no reset-image copy at
+  `Address + Size`.
+* **JSON v1 recipes**: Recipes that previously relied on `IWorkflowLoadVariableBinder` may reference
+  variables without declaring them. Before loading, add the required `name`, `type`, and `initialValue`
+  entries to the workflow-level `variables` array for PLC exchange and verify there is no unintended name
+  shadowing in nested activities. Any unresolved variable requirement fails `LoadWorkflow` and rolls back
+  the partial graph.
 
 To save a workflow, call `writer.WriteDocument(source := workflow, document := jsonDocument)` on a
 `JsonSerializationWriter`. Variable declarations store their `initialValue` for the next load.

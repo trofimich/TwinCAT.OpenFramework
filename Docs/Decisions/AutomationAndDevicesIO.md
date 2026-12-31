@@ -8,9 +8,10 @@
 
 - When `IResetInterlock.CheckResetPermission` raises any exception — including terminal OOM —
   `AutomationComponent.CheckResetInterlocks` catches it, attempts to log it at `ERROR` via
-  `LogManager.TryLogException`, and fails closed before any reset hooks run: the component stays `STOPPED`,
-  preserves `OperationalStateReason` and its previous `Error`, and records `"Reset interlock evaluation failed"`
-  (with optional descendant path suffix on branches) in `ResetBlockReason`.
+  `LogManager.TryLogException`, and denies reset. An initial denial skips all reset hooks. A denial on recheck
+  blocks entry into `WORKING` without undoing completed hooks or child resets. In either case the component
+  attempting reset stays `STOPPED`, preserves `OperationalStateReason` and its previous `Error`, and records
+  `"Reset interlock evaluation failed"` in `ResetBlockReason` with an optional descendant path suffix on branches.
 - The fatal allocation latch remains set and exits at the outer task boundary (`AutomationRunner.Execute` or
   standalone `DynamicMemoryManager.RaiseIfAllocationFailed`).
 
@@ -59,10 +60,9 @@ The owner approved extending LightsStateName to full INTERSECTION_LIGHTS_STATE n
   enabled `STOPPED` descendants before clearing `Error` or invoking reset hooks. Parent and ancestor guards are
   not evaluated by a direct descendant `Reset`: alarms and guards belong on the nodes whose conditions they
   represent, and walking ancestors was rejected to avoid unintended blocking and duplicate evaluation.
-  Evaluations are synchronous, side-effect-free and fail closed: ordinary guard exceptions become denials and
-  are logged at `ERROR`, while terminal allocation failure propagates to the task boundary.
-- A denial preserves `Error` and `OperationalStateReason`, does not invoke reset hooks, and records the reason in
-  `ResetBlockReason`; an enabled `STOPPED` Reset attempt clears it before evaluation, and a failed reset hook leaves
+  Evaluations are synchronous and side-effect-free. Guard exceptions cause denial as clarified above.
+- An initial denial skips reset hooks. Any denial preserves `Error` and `OperationalStateReason` and records
+  the reason in `ResetBlockReason`. An enabled `STOPPED` Reset attempt clears it before evaluation. A failed hook leaves
   it empty. A blank guard reason is replaced with `"Reset interlock denied"`. The reason comes before an optional
   bracketed path suffix so path growth cannot truncate the guard reason; the path is built only on denial.
   `Leaf.Reset` rechecks after `OnReset`; `Branch.Reset` rechecks after `OnBeforeChildrenReset`, lets each enabled

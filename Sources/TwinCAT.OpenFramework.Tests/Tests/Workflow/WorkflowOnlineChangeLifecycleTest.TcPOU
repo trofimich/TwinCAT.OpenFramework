@@ -8,11 +8,10 @@ License: https://opensource.org/license/mit
 *)
 
 (*
-Checks TryRebindPlcVariable, OnReinitVariables, and dynamic child execution across Workflow.FB_reinit.
+Checks OnInitializeVariables, owned variable address stability and dynamic child rebinding across Workflow.FB_reinit.
 
-Verifies that FB_reinit skips OnReinitVariables prior to variable initialization, rejects incompatible
-rebind requests, rebinds Counter without overwriting its stored value, and executes dynamic elements
-against the rebound storage.
+Verifies that FB_reinit preserves both current and initial variable addresses and values without rerunning
+OnInitializeVariables, and rebinds dynamic activity/condition ownership for execution and Reset.
 *)
 
 {attribute 'no_assign'}
@@ -25,11 +24,7 @@ END_VAR
 VAR
 	_Workflow : WorkflowOnlineChangeWorkflow;
 	_ActivityScopeWorkflow : TOF_Workflow.Workflow;
-	_FirstCounter : DINT := 10;
-	_SecondCounter : DINT := 42;
 	_OwnedSource : DINT := 7;
-	_WrongTypeCounter : INT := 10;
-	_WrongSizeText : STRING(12) := 'counter';
 END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
@@ -37,40 +32,34 @@ END_VAR]]></Declaration>
     <Folder Name="Overriden methods" Id="{1911eef7-cfa1-4def-a305-4ea8b035d46f}" />
     <Folder Name="Service methods" Id="{2c805996-9aef-4f94-914a-a3068f5f9b83}" />
     <Method Name="ExecuteTest" Id="{64a6daee-5fa9-4201-82e0-a5cbaf59efbb}" FolderPath="Overriden methods\">
-      <Declaration><![CDATA[(* Exercises TryRebindPlcVariable guards, OnReinitVariables hook timing, and post-reinit execution. *)
+      <Declaration><![CDATA[(* Exercises OnInitializeVariables, owned variable address stability and child rebinding across FB_reinit. *)
 METHOD PROTECTED ExecuteTest
 VAR
 	assignElement : TOF_Workflow.IWorkflowElement;
 	compareElement : TOF_Workflow.IWorkflowElement;
 	assignActivity : TOF_Workflow.IAssignVariableActivity;
 	compareCondition : TOF_Workflow.ICompareVariableCondition;
+	mutatedBeforeReinit : DINT := 42;
 	assignedValue : DINT := 77;
-	resolvedValue : TOF_Core.GENERIC_VALUE;
+	currentBeforeReinit : TOF_Core.GENERIC_VALUE;
+	initialBeforeReinit : TOF_Core.GENERIC_VALUE;
+	currentAfterReinit : TOF_Core.GENERIC_VALUE;
+	initialAfterReinit : TOF_Core.GENERIC_VALUE;
 	stepCount : DINT;
 	elementsReady : BOOL;
 	reinitialized : BOOL;
-	found : BOOL;
-	binder : TOF_Workflow.IVariableScope;
-	stackCounter : DINT := 99;
+	foundCurrent : BOOL;
+	foundInitial : BOOL;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[_FirstCounter := 10;
-_SecondCounter := 42;
-_Workflow.ConfigureCounterTargets(
-	initialTarget := ADR(_FirstCounter),
-	relocatedTarget := ADR(_SecondCounter)
-);
+        <ST><![CDATA[_Workflow.ConfigureInitialCounter(initialValue := 10);
 
 reinitialized := _Workflow.FB_reinit();
 Assert.ThatBool(
 	actual := reinitialized
 		AND_THEN _Workflow.InitializeCount = 0
-		AND_THEN _Workflow.ReinitVariablesCount = 0,
-	message := "FB_reinit must not invoke OnReinitVariables before variables initialize"
-).IsTrue();
-Assert.ThatBool(
-	actual := NOT _Workflow.TryRebindPlcVariable(name := 'Counter', plcVariable := _SecondCounter),
-	message := "TryRebindPlcVariable must return FALSE for unbound names"
+		AND_THEN _Workflow.VariableCount = 0,
+	message := "FB_reinit before SetRootActivity must not run OnInitializeVariables"
 ).IsTrue();
 
 assignElement := TOF_Workflow.WorkflowElementFactory.CreateElement(
@@ -101,59 +90,64 @@ compareCondition.ConfigureWithValue(
 
 _Workflow.SetRootActivity(rootActivity := assignActivity);
 Assert.ThatBool(
-	actual := _Workflow.InitializeCount = 1 AND_THEN _Workflow.ReinitVariablesCount = 0,
-	message := "SetRootActivity must run OnInitializeVariables once without triggering OnReinitVariables"
-).IsTrue();
-binder := _Workflow;
-Assert.ThatBool(
-	actual := binder <> 0
-		AND_THEN NOT binder.TryRebindPlcVariable(name := 'Counter', plcVariable := stackCounter),
-	message := "IVariableScope.TryRebindPlcVariable must reject stack-allocated storage"
+	actual := _Workflow.InitializeCount = 1 AND_THEN _Workflow.VariableCount = 1,
+	message := "SetRootActivity must run OnInitializeVariables once and create Counter"
 ).IsTrue();
 Assert.ThatBool(
 	actual := NOT compareCondition.Evaluate(),
 	message := "Initial Counter value 10 must differ from target 77 before execution"
 ).IsTrue();
 
+_Workflow.CreateVariable(name := 'OwnedVar', initialValue := _OwnedSource);
+Assert.ThatDInt(
+	actual := _Workflow.VariableCount,
+	message := "Workflow must expose both initialized and explicitly created owned variables"
+).IsEqualTo(expected := 2);
+
+currentBeforeReinit := _Workflow.GetVariableByName(
+	name := 'Counter',
+	localOnly := TRUE,
+	returnInitialValue := FALSE
+);
+initialBeforeReinit := _Workflow.GetVariableByName(
+	name := 'Counter',
+	localOnly := TRUE,
+	returnInitialValue := TRUE
+);
+currentBeforeReinit.ChangeValueByAny(value := mutatedBeforeReinit);
 Assert.ThatBool(
-	actual := NOT _Workflow.TryRebindPlcVariable(name := 'Missing', plcVariable := _SecondCounter),
-	message := "TryRebindPlcVariable must reject unknown variable names"
-).IsTrue();
-Assert.ThatBool(
-	actual := NOT _Workflow.TryRebindPlcVariable(name := 'Counter', plcVariable := _WrongTypeCounter),
-	message := "TryRebindPlcVariable must reject type mismatches"
-).IsTrue();
-Assert.ThatBool(
-	actual := NOT _Workflow.TryRebindPlcVariable(name := 'Counter', plcVariable := _WrongSizeText),
-	message := "TryRebindPlcVariable must reject byte-size mismatches"
+	actual := currentBeforeReinit.Address <> initialBeforeReinit.Address
+		AND_THEN currentBeforeReinit.AsDInt() = 42
+		AND_THEN initialBeforeReinit.AsDInt() = 10,
+	message := "Current and initial values must occupy distinct addresses with independent contents"
 ).IsTrue();
 
-_Workflow.CreateLocalVariable(name := 'OwnedVar', initialValue := _OwnedSource);
-Assert.ThatBool(
-	actual := NOT _Workflow.TryRebindPlcVariable(name := 'ownedvar', plcVariable := _SecondCounter),
-	message := "TryRebindPlcVariable must reject workflow-owned declared variables case-insensitively"
-).IsTrue();
-Assert.ThatBool(
-	actual := NOT _Workflow.TryRebindPlcVariable(name := 'OwnedVar', plcVariable := _SecondCounter),
-	message := "TryRebindPlcVariable must reject workflow-owned declared variables"
-).IsTrue();
-
-_Workflow.EnableRelocatedRebind();
 reinitialized := _Workflow.FB_reinit();
 Assert.ThatBool(
-	actual := reinitialized
-		AND_THEN _Workflow.InitializeCount = 1
-		AND_THEN _Workflow.ReinitVariablesCount = 1,
-	message := "FB_reinit after variable initialization must invoke OnReinitVariables once"
+	actual := reinitialized AND_THEN _Workflow.InitializeCount = 1,
+	message := "FB_reinit after variable initialization must succeed without rerunning OnInitializeVariables"
 ).IsTrue();
 
-found := _Workflow.TryGetVariable(name := 'Counter', variable => resolvedValue);
+foundCurrent := _Workflow.TryGetVariable(
+	name := 'COUNTER',
+	localOnly := TRUE,
+	returnInitialValue := FALSE,
+	variable => currentAfterReinit
+);
+foundInitial := _Workflow.TryGetVariable(
+	name := 'counter',
+	localOnly := TRUE,
+	returnInitialValue := TRUE,
+	variable => initialAfterReinit
+);
 Assert.ThatBool(
-	actual := found
-		AND_THEN resolvedValue.AsDInt() = 42
-		AND_THEN _SecondCounter = 42
-		AND_THEN _FirstCounter = 10,
-	message := "Rebinding Counter must expose relocated storage without altering stored values"
+	actual := foundCurrent
+		AND_THEN foundInitial
+		AND_THEN currentAfterReinit.Address = currentBeforeReinit.Address
+		AND_THEN initialAfterReinit.Address = initialBeforeReinit.Address
+		AND_THEN currentAfterReinit.AsDInt() = 42
+		AND_THEN initialAfterReinit.AsDInt() = 10,
+	message := "FB_reinit must preserve both workflow variable addresses and values"
 ).IsTrue();
 
 Assert.ThatBool(
@@ -168,26 +162,36 @@ END_WHILE
 
 Assert.ThatBool(
 	actual := _Workflow.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED
-		AND_THEN _SecondCounter = 77
-		AND_THEN _FirstCounter = 10,
-	message := "AssignVariableActivity must write to the rebound PLC variable after FB_reinit"
+		AND_THEN currentBeforeReinit.AsDInt() = 77
+		AND_THEN initialBeforeReinit.AsDInt() = 10,
+	message := "AssignVariableActivity must update the current owned variable in place after FB_reinit"
 ).IsTrue();
 Assert.ThatBool(
 	actual := compareCondition.Evaluate(),
-	message := "CompareVariableCondition must evaluate against the rebound variable after FB_reinit"
+	message := "CompareVariableCondition must evaluate against the updated variable after FB_reinit"
 ).IsTrue();
 
-testActivityScopeAfterReinit();
+Assert.ThatBool(
+	actual := _Workflow.RequestReset(),
+	message := "Workflow must accept RequestReset after FB_reinit execution"
+).IsTrue();
+
+stepCount := 0;
+
+WHILE _Workflow.Busy AND_THEN stepCount < 10 DO
+	stepCount := stepCount + 1;
+	_Workflow.Execute();
+END_WHILE
 
 Assert.ThatBool(
-	actual := _Workflow.TryRebindPlcVariable(name := 'counter', plcVariable := _FirstCounter),
-	message := "TryRebindPlcVariable must match existing borrowed bindings ASCII case-insensitively"
+	actual := _Workflow.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY
+		AND_THEN currentBeforeReinit.AsDInt() = 10
+		AND_THEN initialBeforeReinit.AsDInt() = 10
+		AND_THEN NOT compareCondition.Evaluate(),
+	message := "Workflow Reset after FB_reinit must restore Counter in place from its initial value"
 ).IsTrue();
-found := _Workflow.TryGetVariable(name := 'COUNTER', variable => resolvedValue);
-Assert.ThatBool(
-	actual := found AND_THEN resolvedValue.Address = ADR(_FirstCounter),
-	message := "Case-insensitive rebind must update the stored borrowed address"
-).IsTrue();]]></ST>
+
+testActivityScopeAfterReinit();]]></ST>
       </Implementation>
     </Method>
     <Method Name="OnAfterTest" Id="{4d71f6c2-9fa7-44c5-92b0-73fdd4285cca}" FolderPath="Overriden methods\">
@@ -211,6 +215,8 @@ VAR
 	initialValue : DINT := 10;
 	mutatedValue : DINT := 99;
 	activityValue : TOF_Core.GENERIC_VALUE;
+	activityInitialBeforeReinit : TOF_Core.GENERIC_VALUE;
+	activityInitialAfterReinit : TOF_Core.GENERIC_VALUE;
 	resolvedValue : TOF_Core.GENERIC_VALUE;
 	parentActivity : TOF_Workflow.IActivity;
 	parentCondition : TOF_Workflow.ICondition;
@@ -254,7 +260,7 @@ groupCondition.LogicalOperator := TOF_Workflow.LOGICAL_OPERATOR.CONJUNCTION;
 leafCondition.Configure(monitoredVariableName := 'ActVar', referenceValue := initialValue);
 groupCondition.AddChildCondition(condition := leafCondition);
 waitActivity.Configure(condition := groupCondition);
-waitPtr^.CreateLocalVariable(name := 'ActVar', initialValue := initialValue);
+waitPtr^.CreateVariable(name := 'ActVar', initialValue := initialValue);
 _ActivityScopeWorkflow.SetRootActivity(rootActivity := waitActivity);
 
 Assert.ThatBool(
@@ -279,6 +285,11 @@ IF NOT ready THEN
 	RETURN;
 END_IF
 
+activityInitialBeforeReinit := waitActivity.GetVariableByName(
+	name := 'ActVar',
+	localOnly := TRUE,
+	returnInitialValue := TRUE
+);
 activityValue.ChangeValueByAny(value := mutatedValue);
 reinitialized := _ActivityScopeWorkflow.FB_reinit();
 parentActivity := groupCondition.ParentActivity;
@@ -301,11 +312,18 @@ Assert.ThatBool(
 ).IsTrue();
 
 ready := leafCondition.TryGetVariable(name := 'ActVar', variable => resolvedValue);
+activityInitialAfterReinit := waitActivity.GetVariableByName(
+	name := 'ActVar',
+	localOnly := TRUE,
+	returnInitialValue := TRUE
+);
 Assert.ThatBool(
 	actual := ready
 		AND_THEN resolvedValue.Address = activityValue.Address
-		AND_THEN resolvedValue.AsDInt() = mutatedValue,
-	message := "Nested lookup after FB_reinit must find the same mutated activity variable"
+		AND_THEN resolvedValue.AsDInt() = mutatedValue
+		AND_THEN activityInitialAfterReinit.Address = activityInitialBeforeReinit.Address
+		AND_THEN activityInitialAfterReinit.AsDInt() = initialValue,
+	message := "Nested lookup after FB_reinit must preserve both activity variable addresses and values"
 ).IsTrue();
 Assert.ThatBool(
 	actual := reinitialized AND_THEN NOT leafCondition.Evaluate(),

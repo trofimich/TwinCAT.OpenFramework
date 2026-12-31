@@ -50,11 +50,12 @@ boundaries between subsystems; detailed contracts live beside the declarations i
     `Parent.OperationalState = OPERATIONAL_STATE.WORKING`. A branch calls `ResetFromParent` on
     `IChildAutomationComponent` to reset eligible children while the branch is still `STOPPED`.
     Branches traverse enabled `STOPPED` children through `IChildAutomationComponent.CheckResetInterlocks`.
-    Each implemented `IResetInterlock` can deny the reset before hooks. Reset rechecks after hooks and as
-    needed after examining child Reset results. It clears `Error` only on success. A denial preserves
-    `OperationalStateReason` and records the reason in `ResetBlockReason` without creating a `CRITICAL`
-    error. Guard exceptions (including OOM) are caught, logged at `ERROR`, and fail closed before hooks while
-    preserving `OperationalStateReason` and the previous `Error`; fatal OOM still exits at the outer task boundary.
+    An initial `IResetInterlock` denial prevents reset hooks from running. A denial on recheck after a hook
+    or during child reset blocks entry into `WORKING` without undoing completed hooks or child resets.
+    Either denial records `ResetBlockReason` and preserves `OperationalStateReason` and the previous `Error`.
+    Only a successful reset clears the previous error. The component catches guard exceptions (including OOM),
+    attempts to log them at `ERROR` and denies reset. Fatal OOM is raised at the outer task boundary.
+    Only application reinitialization clears the latch.
     `Reset` and `OnRecover` do not consult `ExceptionHandlingPolicy` for
     their own hooks — their failure always records a `CRITICAL` error and moves/keeps the component in `STOPPED`.
     For child errors in `Branch.Reset`/`doWork`, `IChildCriticalErrorHandlingPolicy` applies
@@ -92,7 +93,8 @@ boundaries between subsystems; detailed contracts live beside the declarations i
     EventLogger message and alarm classes, and `FixedAlarmGroup<N>`/`ConfigurableAlarmGroup<N>` require one owner task
     per instance, without reentrancy ([Guides/JsonAndEventLoggerOwnership.md](../Guides/JsonAndEventLoggerOwnership.md)).
   - `Workflow` executes scenarios of activities, conditions, and variable scopes of activities and of the Workflow
-    (`IVariableScope` — lookup, owned declarations, external PLC bindings and online-change rebinding). The application owner
+    (`IVariableScope` — owned elementary scalar/string variables with current and initial values, indexed access,
+    and hierarchical or local lookup). The application owner
     assembles a static or dynamic graph in ST, and `WorkflowLoader` restores the graph from configuration through
     `ISerializable`. A set root marks readiness in all three cases.
     [Workflow decisions](Decisions/Workflow.md#external-workflow-construction)
