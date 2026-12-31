@@ -33,8 +33,11 @@
 
 - Keep methods focused and flat with guards and early `RETURN`. Inline single-use relay locals when ST permits and
   clarity, evaluation order, types and exception semantics are preserved. Keep locals that clarify intent or avoid repetition.
-- Forward `VAR_IN_OUT` / `VAR_OUTPUT` buffers directly when fresh, disposable or safe to overwrite in place. Keep a
-  local copy when needed to prevent aliasing or partial mutation of caller-owned or shared state on failure.
+- Forward `VAR_IN_OUT` / `VAR_OUTPUT` buffers directly when fresh, disposable or safe to overwrite in place. Bind a
+  `VAR_OUTPUT` directly to the method return variable when ST permits, the types are compatible, and a local would
+  only copy the value to the result with identical behavior on all exit paths. Keep a local when needed to validate
+  or convert the output, preserve a different result on another exit path, or prevent aliasing or partial mutation
+  of caller-owned or shared state on failure.
 - Reuse owned FB values when lifetime and semantics match. Keep separate state, snapshots or meaningful names when
   they protect correctness or improve readability.
 - Extract `PRIVATE` helpers ([TWINCAT.md](TWINCAT.md#member-folders)) only when mixed phases, deep branching, or
