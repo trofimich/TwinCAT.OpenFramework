@@ -25,13 +25,11 @@ and the default diagnostic name. Transfer ownership of dynamic instances by pass
 when attaching them (or construct them via $WorkflowElementFactory.CreateElement); static instances remain
 caller-owned. This activity restores its own declarations in place before publishing PASSIVE_READY after a
 successful reset, including a reset between loop iterations. The optional $ExecutionTimeout bounds the active
-execution of each run and uses the existing failure handling. Leaf descendants can use <c>PublishLoopControl</c>
-during their running step. On successful completion, a loop-control command is delivered to the active exclusive
-parent. Custom composite descendants validate dynamic children with $ValidateChildOwnershipTransfer and register
-requested transfers directly via $IWorkflow.RegisterDynamicElement. Static interconnected Activity/Condition
-graphs do not support online-change memory
-relocation without reinitialization; construct dynamic nodes via $WorkflowElementFactory.CreateElement or attach
-<c>__NEW</c> nodes with ownership transfer when online-change survival is required.
+execution of each run and uses the existing failure handling. Custom composite descendants validate dynamic
+children with $ValidateChildOwnershipTransfer and register requested transfers directly via
+$IWorkflow.RegisterDynamicElement. Static interconnected Activity/Condition graphs do not support online-change
+memory relocation without reinitialization; construct dynamic nodes via $WorkflowElementFactory.CreateElement or
+attach <c>__NEW</c> nodes with ownership transfer when online-change survival is required.
 </description>
 *)
 
@@ -147,21 +145,6 @@ TOF_Core.Exceptions.ThrowTimeout(
 );]]></ST>
       </Implementation>
     </Method>
-    <Method Name="exchangeLoopControlReason" Id="{4e420892-f39b-46bc-b441-7afc321313df}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(* Keeps the pending command writable only inside Activity. *)
-METHOD PRIVATE exchangeLoopControlReason : ACTIVITY_COMPLETION_REASON
-VAR_INPUT
-	reason : ACTIVITY_COMPLETION_REASON;
-END_VAR
-VAR_INST
-	{attribute 'hide'}
-	pendingReason : ACTIVITY_COMPLETION_REASON := ACTIVITY_COMPLETION_REASON.NORMAL;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[exchangeLoopControlReason := pendingReason;
-pendingReason := reason;]]></ST>
-      </Implementation>
-    </Method>
     <Method Name="Execute" Id="{be6fc6c1-8eae-4046-84ea-8d4eaff4bdc8}">
       <Declaration><![CDATA[(*!
 <summary>Advances the current active state by one step and propagates failures.</summary>
@@ -210,13 +193,12 @@ __TRY
 			END_IF
 	END_CASE
 __CATCH(exceptionCode)
-	exchangeLoopControlReason(reason := ACTIVITY_COMPLETION_REASON.NORMAL);
 	handleExecutionException(exceptionCode := exceptionCode, catchPointPOUName := __POUNAME(), catchPointPosition := __POSITION());
 __ENDTRY]]></ST>
       </Implementation>
     </Method>
     <Method Name="executeRunning" Id="{093ff55a-5ca2-4ccf-9a34-551439148307}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(* Executes one ACTIVE_RUNNING step, delivers pending loop control and transitions on completion or halt. *)
+      <Declaration><![CDATA[(* Executes one ACTIVE_RUNNING step and transitions on completion or halt. *)
 METHOD PRIVATE executeRunning
 VAR_INPUT
 	initialStep : BOOL;
@@ -224,8 +206,6 @@ END_VAR
 VAR
 	startRunning : BOOL;
 	runningState : ACTIVITY_RUNNING_STATE;
-	loopControl : ACTIVITY_COMPLETION_REASON;
-	parentExclusiveComposite : IExclusiveCompositeActivity;
 	haltReason : WSTRING(255);
 END_VAR]]></Declaration>
       <Implementation>
@@ -242,24 +222,8 @@ runningState := OnRunning(
 	haltReason => haltReason
 );
 
-// A staged command belongs to the running step that produced it.
-loopControl := exchangeLoopControlReason(reason := ACTIVITY_COMPLETION_REASON.NORMAL);
-
 CASE runningState OF
 	ACTIVITY_RUNNING_STATE.WORK_COMPLETED:
-		IF loopControl <> ACTIVITY_COMPLETION_REASON.NORMAL THEN
-
-			IF NOT __QUERYINTERFACE(_ParentActivity, parentExclusiveComposite) THEN
-				throwInvalidLoopControlPath(
-					ancestor := _ParentActivity,
-					detail := "Expected an exclusive composite parent"
-				);
-				RETURN;
-			END_IF
-
-			parentExclusiveComposite.ReceiveChildLoopControl(childActivity := THIS^, reason := loopControl);
-		END_IF
-
 		transitionToState(newState := WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED);
 
 	ACTIVITY_RUNNING_STATE.WORK_HALTED:
@@ -456,24 +420,6 @@ END_IF
 TOF_Core.ExceptionManager.Throw(exception := exception);]]></ST>
       </Implementation>
     </Method>
-    <Property Name="VariableCreationAllowed" Id="{91e4b308-5d27-4a69-8f13-2c70d48e6b54}">
-      <Declaration><![CDATA[(*!
-<summary>Reports whether new variables can be created on this activity.</summary>
-<description>
-TRUE when neither this activity nor its owning workflow is busy. Checked first in $CreateVariable and
-$CreateVariableFromBuffer before name, type, size or terminal allocation checks. Does not restrict lookup
-or indexed access.
-</description>
-*)
-{attribute 'monitoring' := 'call'}
-PROPERTY FINAL VariableCreationAllowed : BOOL]]></Declaration>
-      <Get Name="Get" Id="{a0e409dc-9633-4e62-98c6-32f9b9d3232f}">
-        <Declaration><![CDATA[]]></Declaration>
-        <Implementation>
-          <ST><![CDATA[VariableCreationAllowed := NOT Busy AND_THEN (_Workflow = 0 OR_ELSE NOT _Workflow.Busy);]]></ST>
-        </Implementation>
-      </Get>
-    </Property>
     <Method Name="logLifecycleRequest" Id="{6be8ccbe-17af-4e51-9b9e-6afe06bbe226}" FolderPath="Service methods\">
       <Declaration><![CDATA[(* Logs a lifecycle request before checking whether the transition is allowed. *)
 METHOD PRIVATE logLifecycleRequest
@@ -663,84 +609,6 @@ _ParentActivity := ParentActivity;]]></ST>
         </Implementation>
       </Set>
     </Property>
-    <Method Name="PublishLoopControl" Id="{94e38040-9bea-4041-afe3-0cdc59e701fa}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(*!
-<summary>Validates the active path and records a leaf's loop-control completion.</summary>
-<description>
-Call from the leaf's <c>OnRunning</c> immediately before returning <c>WORK_COMPLETED</c>.
-Each ancestor below the nearest loop must be an exclusive composite actively running the child on
-its path. The nearest <c>ILoopActivity</c> must actively run that child as its configured body.
-A parallel boundary, absent loop or inactive path raises <c>WorkflowConfigurationException</c>
-before publication. The successful path is checked once without allocation. The reason is delivered
-when the running step completes successfully.
-</description>
-<param name="reason">Specify <c>EXIT_LOOP</c> for Break or <c>NEXT_ITERATION</c> for Continue.</param>
-*)
-METHOD PROTECTED FINAL PublishLoopControl
-VAR_INPUT
-	reason : ACTIVITY_COMPLETION_REASON;
-END_VAR
-VAR
-	child : IActivity;
-	ancestor : IActivity;
-	activeChild : IActivity;
-	loopBody : IActivity;
-	loopActivity : ILoopActivity;
-	composite : IExclusiveCompositeActivity;
-	parallelActivity : IParallelActivity;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[child := THIS^;
-
-IF reason <> ACTIVITY_COMPLETION_REASON.EXIT_LOOP AND_THEN reason <> ACTIVITY_COMPLETION_REASON.NEXT_ITERATION THEN
-	throwInvalidLoopControlPath(ancestor := child, detail := "Expected EXIT_LOOP or NEXT_ITERATION");
-	RETURN;
-END_IF
-
-IF _State <> WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING THEN
-	throwInvalidLoopControlPath(ancestor := child, detail := "Originating activity is not running");
-	RETURN;
-END_IF
-
-ancestor := child.ParentActivity;
-
-WHILE ancestor <> 0 DO
-	IF __QUERYINTERFACE(ancestor, parallelActivity) THEN
-		throwInvalidLoopControlPath(ancestor := ancestor, detail := "Parallel is a loop-control boundary");
-		RETURN;
-	END_IF
-
-	IF NOT __QUERYINTERFACE(ancestor, composite) THEN
-		throwInvalidLoopControlPath(ancestor := ancestor, detail := "Expected an exclusive composite");
-		RETURN;
-	END_IF
-
-	activeChild := composite.CurrentActivity;
-
-	IF ancestor.State <> WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING OR_ELSE activeChild <> child THEN
-		throwInvalidLoopControlPath(ancestor := ancestor, detail := "Child is not the active activity");
-		RETURN;
-	END_IF
-
-	IF __QUERYINTERFACE(ancestor, loopActivity) THEN
-		loopBody := loopActivity.Body;
-
-		IF loopBody <> child THEN
-			throwInvalidLoopControlPath(ancestor := ancestor, detail := "Child is not the configured loop body");
-			RETURN;
-		END_IF
-
-		exchangeLoopControlReason(reason := reason);
-		RETURN;
-	END_IF
-
-	child := ancestor;
-	ancestor := child.ParentActivity;
-END_WHILE
-
-throwInvalidLoopControlPath(ancestor := 0, detail := "No enclosing loop");]]></ST>
-      </Implementation>
-    </Method>
     <Method Name="RebindWorkflow" Id="{a2f50225-31db-4861-be48-92a4478222be}">
       <Declaration><![CDATA[(*!
 <summary>Updates the direct workflow association after the owning workflow relocated during online change.</summary>
@@ -885,16 +753,6 @@ PROPERTY FINAL ResettingAllowed : BOOL]]></Declaration>
         </Implementation>
       </Get>
     </Property>
-    <Method Name="StageChildLoopControl" Id="{804c84a9-137f-4a82-8eb5-4e458d8229ab}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(* Stages the selected child's validated command for completion of this OnRunning step. *)
-METHOD INTERNAL FINAL StageChildLoopControl
-VAR_INPUT
-	reason : ACTIVITY_COMPLETION_REASON;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[exchangeLoopControlReason(reason := reason);]]></ST>
-      </Implementation>
-    </Method>
     <Property Name="StartingAllowed" Id="{0e57024a-4369-4bb0-bb72-733b9c164be7}">
       <Declaration><![CDATA[(*!
 <summary>Indicates whether RequestStart is permitted in the current activity state.</summary>
@@ -940,45 +798,6 @@ PROPERTY FINAL SuspendingAllowed : BOOL]]></Declaration>
         </Implementation>
       </Get>
     </Property>
-    <Method Name="throwInvalidLoopControlPath" Id="{51db312f-e281-49a9-aeb6-aec4f8c023aa}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(* Identifies the originating leaf and the first boundary that rejects its transfer. *)
-METHOD PRIVATE throwInvalidLoopControlPath
-VAR_INPUT
-	ancestor : IActivity;
-	detail : WSTRING(63);
-END_VAR
-VAR
-	leafName : WSTRING;
-	ancestorName : WSTRING;
-	message : WSTRING(255);
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[leafName := Name;
-
-IF leafName = "" THEN
-	leafName := TO_WSTRING(ClassName);
-END_IF
-
-IF ancestor = 0 THEN
-	ancestorName := "end of parent chain";
-ELSE
-	ancestorName := ancestor.Name;
-
-	IF ancestorName = "" THEN
-		ancestorName := TO_WSTRING(ancestor.ClassName);
-	END_IF
-END_IF
-
-message := TOF_Core.WideStrings.Concat255("Loop control from '", leafName, "' reached '", ancestorName, "': ", detail);
-WorkflowExceptions.ThrowWorkflowConfiguration(
-	sourceNamespaceName := NamespaceName,
-	sourceClassName := ClassName,
-	sourcePOUName := __POUNAME(),
-	sourcePosition := __POSITION(),
-	message := message
-);]]></ST>
-      </Implementation>
-    </Method>
     <Method Name="transitionToState" Id="{7af2da96-4196-4a37-93e6-687784f94a02}" FolderPath="Service methods\">
       <Declaration><![CDATA[(* Publishes and logs a state change after the caller has prepared the transition. *)
 METHOD PRIVATE transitionToState
@@ -1087,19 +906,6 @@ IF NOT TryGetVariable THEN
 END_IF]]></ST>
       </Implementation>
     </Method>
-    <Property Name="Workflow" Id="{5b9f0838-cfd8-4e68-96b0-62c7d023998f}">
-      <Declaration><![CDATA[(*!
-<summary>Returns the workflow directly associated with this activity, or 0 when unassociated.</summary>
-*)
-{attribute 'monitoring' := 'call'}
-PROPERTY FINAL Workflow : IWorkflow]]></Declaration>
-      <Get Name="Get" Id="{82ce28f2-8424-4b0f-9ba1-3ba80b3f14e7}">
-        <Declaration><![CDATA[]]></Declaration>
-        <Implementation>
-          <ST><![CDATA[Workflow := _Workflow;]]></ST>
-        </Implementation>
-      </Get>
-    </Property>
     <Method Name="ValidateChildOwnershipTransfer" Id="{4cb37607-d616-4107-98e1-f5ada41f999e}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*!
 <summary>Verifies that an optional child ownership transfer targets an eligible dynamic workflow element.</summary>
@@ -1136,5 +942,36 @@ IF transferOwnership THEN
 END_IF]]></ST>
       </Implementation>
     </Method>
+    <Property Name="VariableCreationAllowed" Id="{91e4b308-5d27-4a69-8f13-2c70d48e6b54}">
+      <Declaration><![CDATA[(*!
+<summary>Reports whether new variables can be created on this activity.</summary>
+<description>
+TRUE when neither this activity nor its owning workflow is busy. Checked first in $CreateVariable and
+$CreateVariableFromBuffer before name, type, size or terminal allocation checks. Does not restrict lookup
+or indexed access.
+</description>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL VariableCreationAllowed : BOOL]]></Declaration>
+      <Get Name="Get" Id="{a0e409dc-9633-4e62-98c6-32f9b9d3232f}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[VariableCreationAllowed := NOT Busy AND_THEN (_Workflow = 0 OR_ELSE NOT _Workflow.Busy);]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Property Name="Workflow" Id="{5b9f0838-cfd8-4e68-96b0-62c7d023998f}">
+      <Declaration><![CDATA[(*!
+<summary>Returns the workflow directly associated with this activity, or 0 when unassociated.</summary>
+*)
+{attribute 'monitoring' := 'call'}
+PROPERTY FINAL Workflow : IWorkflow]]></Declaration>
+      <Get Name="Get" Id="{82ce28f2-8424-4b0f-9ba1-3ba80b3f14e7}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[Workflow := _Workflow;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
   </POU>
 </TcPlcObject>

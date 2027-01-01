@@ -1,5 +1,51 @@
 # Workflow: current status and implementation contracts
 
+<a id="workflow-iloopcontrol-upward-channel-2027-01-01"></a>
+
+## 2027-01-01. Public `ILoopControl` upward loop-control channel (`1.1.0.0`)
+
+With owner approval (2027-01-01), the staged `ACTIVITY_COMPLETION_REASON` / `PublishLoopControl` /
+`ReceiveChildLoopControl` mechanism was removed and replaced by a direct upward `ILoopControl` channel:
+
+- **Removed APIs**: `ACTIVITY_COMPLETION_REASON` (`Activities/Enums/ACTIVITY_COMPLETION_REASON.TcDUT`),
+  `IExclusiveCompositeActivity.ReceiveChildLoopControl`, `Activity.PublishLoopControl`,
+  `Activity.StageChildLoopControl`, `Activity.exchangeLoopControlReason`, and
+  `Activity.throwInvalidLoopControlPath`.
+- **New public interface `ILoopControl`** (`Activities/LoopControl/ILoopControl.TcIO`, `EXTENDS IActivity`):
+  - Exposes parameterless `HandleBreakLoop` and `HandleContinueLoop`.
+  - No `childActivity` parameter is required: checking `State = ACTIVE_RUNNING` and `CurrentActivity <> 0`
+    (or `_CurrentActivity = _Body` in loops) is sufficient in the single-task execution model.
+- **Composite and loop implementations**:
+  - `ExclusiveCompositeActivity` implements `IExclusiveCompositeActivity, ILoopControl` with public non-`FINAL`
+    `HandleBreakLoop` and `HandleContinueLoop`. Both validate `State = ACTIVE_RUNNING` and `CurrentActivity <> 0`,
+    resolve `ILoopControl` on `_ParentActivity` (else raise `WorkflowConfigurationException` with
+    `"No enclosing loop"`), forward upward first, and set `_LoopControlTriggered := TRUE` only after the upward
+    call returns without throwing (preserving post-failure state, including inside `TryCatchActivity`).
+  - `ExclusiveCompositeActivity.AdvanceChildRunning` resets `_LoopControlTriggered := FALSE` on entry and before
+    returning, and reports `VAR_OUTPUT loopControlTriggered : BOOL` when the child finishes with `WORK_COMPLETED`.
+    `SequenceActivity` stops advancing to the next child when `loopControlTriggered` is `TRUE`; single-branch
+    composites (`IfElseActivity`, `CatchActivity`, `TryCatchActivity`, `WaitAndPickActivity`) omit the optional
+    output.
+  - `ForActivity` and `WhileActivity` override `HandleBreakLoop` and `HandleContinueLoop` as `METHOD FINAL`
+    without calling `SUPER^`, validate `State = ACTIVE_RUNNING AND_THEN _Body <> 0 AND_THEN _CurrentActivity = _Body`,
+    and record `_BreakRequested : BOOL` on `HandleBreakLoop` (cleared on `startRunning`, `OnResetting`, and when
+    consumed on `WORK_COMPLETED`).
+  - `ParallelActivity` implements `IParallelActivity, ILoopControl, TOF_Core.ISerializable` with `METHOD FINAL`
+    `HandleBreakLoop` and `HandleContinueLoop` that raise `WorkflowConfigurationException` with
+    `"Parallel is a loop-control boundary"`.
+  - `LoopControlActivity` provides `METHOD PROTECTED FINAL ResolveParentLoopControl : ILoopControl`; `BreakActivity`
+    and `ContinueActivity` call `ResolveParentLoopControl().HandleBreakLoop()` / `HandleContinueLoop()` in
+    `OnRunning` and return `WORK_COMPLETED`.
+- **Compatibility (breaking change in `1.1.0.0`)**:
+  - External custom loops (`ILoopActivity`) must override `HandleBreakLoop` and `HandleContinueLoop` instead of
+    inspecting `ACTIVITY_COMPLETION_REASON`.
+  - External custom loop-control leaves must resolve `ILoopControl` on `ParentActivity` and call `HandleBreakLoop`
+    or `HandleContinueLoop` instead of `Activity.PublishLoopControl`.
+  - Callers of `ExclusiveCompositeActivity.AdvanceChildRunning` that bound `loopControl =>` must switch to
+    `loopControlTriggered =>` (`BOOL`).
+  - Online Change / memory: only scalar `BOOL` flags (`_LoopControlTriggered`, `_BreakRequested`) are stored,
+    with no dynamic allocations or self-address bindings.
+
 <a id="workflow-public-single-register-dynamic-element-2027-01-01"></a>
 
 ## 2027-01-01. Public single-parameter `IWorkflow.RegisterDynamicElement` and pre-registration validation (`1.1.0.0`)

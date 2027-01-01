@@ -13,9 +13,9 @@ License: https://opensource.org/license/mit
 Evaluates Condition before starting the first iteration and at the boundary after each completed body
 iteration. Before starting a subsequent iteration, resets the completed body child back to PASSIVE_READY via
 ResetChildActivity. An empty body with a TRUE condition remains in ACTIVE_RUNNING and re-evaluates Condition
-once per Execute call. A body requesting <c>EXIT_LOOP</c> completes this loop successfully without another
-condition check. A body requesting <c>NEXT_ITERATION</c> follows the ordinary iteration boundary on the next
-Execute. The loop consumes both commands locally. If the body fails during reset,
+once per Execute call. A body triggering $ILoopControl.HandleBreakLoop completes this loop successfully without
+another condition check. A body triggering $ILoopControl.HandleContinueLoop follows the ordinary iteration
+boundary on the next Execute. The loop consumes both commands locally. If the body fails during reset,
 the loop stays busy until failure cleanup finishes and reports the initial reset error.
 Descendants that override running behavior must preserve the active body and loop-control contract.
 </description>
@@ -41,12 +41,27 @@ VAR
 
 	// The configured body remains the reset target even when no running child is selected.
 	_ResettingBody : BOOL;
+	_BreakRequested : BOOL;
 END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
     </Implementation>
     <Folder Name="Overriden methods" Id="{3a846102-1275-47f2-95f8-2c49e0a298d1}" />
     <Folder Name="Service methods" Id="{37dda0c6-48eb-4be3-ba11-7833020a114a}" />
+    <Method Name="advanceBodyReset" Id="{8e4f5202-f250-4d6d-a735-f9f51c7492d8}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Keeps the reset target identifiable if resetting raises before it reaches READY. *)
+METHOD PRIVATE advanceBodyReset : BOOL]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_ResettingBody := TRUE;
+
+IF ResetChildActivity(childActivity := _Body) = ACTIVITY_RESETTING_STATE.WORK_IN_PROGRESS THEN
+	RETURN;
+END_IF
+
+_ResettingBody := FALSE;
+advanceBodyReset := TRUE;]]></ST>
+      </Implementation>
+    </Method>
     <Property Name="Body" Id="{fa7258ea-4392-4132-adce-c58b4750d291}">
       <Declaration><![CDATA[(*!
 <summary>Returns the body activity executed by this loop, or 0 when no body is configured.</summary>
@@ -285,6 +300,7 @@ END_IF
 
 _ResettingBody := FALSE;
 _CurrentActivity := 0;
+_BreakRequested := FALSE;
 
 OnResetting := ACTIVITY_RESETTING_STATE.WORK_RESET;]]></ST>
       </Implementation>
@@ -308,7 +324,6 @@ VAR_OUTPUT
 END_VAR
 VAR
 	startBody : BOOL;
-	loopControl : ACTIVITY_COMPLETION_REASON;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF _Condition = 0 THEN
@@ -324,6 +339,7 @@ END_IF
 IF startRunning THEN
 	_ResettingBody := FALSE;
 	_CurrentActivity := 0;
+	_BreakRequested := FALSE;
 END_IF
 
 IF _ResettingBody AND_THEN NOT advanceBodyReset() THEN
@@ -355,14 +371,15 @@ END_IF
 OnRunning := AdvanceChildRunning(
 	childActivity := _CurrentActivity,
 	startChild := startBody OR_ELSE startResuming,
-	haltReason => haltReason,
-	loopControl => loopControl
+	haltReason => haltReason
 );
 
 IF OnRunning = ACTIVITY_RUNNING_STATE.WORK_COMPLETED THEN
 	_CurrentActivity := 0;
 
-	IF loopControl <> ACTIVITY_COMPLETION_REASON.EXIT_LOOP THEN
+	IF _BreakRequested THEN
+		_BreakRequested := FALSE;
+	ELSE
 		OnRunning := ACTIVITY_RUNNING_STATE.WORK_IN_PROGRESS;
 	END_IF
 END_IF]]></ST>
@@ -444,18 +461,49 @@ IF _Body <> 0 THEN
 END_IF]]></ST>
       </Implementation>
     </Method>
-    <Method Name="advanceBodyReset" Id="{8e4f5202-f250-4d6d-a735-f9f51c7492d8}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(* Keeps the reset target identifiable if resetting raises before it reaches READY. *)
-METHOD PRIVATE advanceBodyReset : BOOL]]></Declaration>
+    <Method Name="HandleBreakLoop" Id="{32d00ba9-b1ac-4a46-be16-6cad32775ddd}">
+      <Declaration><![CDATA[(*!
+<summary>Requests loop completion after the active body finishes its current running step.</summary>
+<description>
+Validates that this loop is in <c>ACTIVE_RUNNING</c> with its configured body selected, then marks the loop
+to complete without re-evaluating Condition. Raises <c>WorkflowConfigurationException</c> otherwise.
+</description>
+*)
+METHOD FINAL HandleBreakLoop]]></Declaration>
       <Implementation>
-        <ST><![CDATA[_ResettingBody := TRUE;
-
-IF ResetChildActivity(childActivity := _Body) = ACTIVITY_RESETTING_STATE.WORK_IN_PROGRESS THEN
-	RETURN;
-END_IF
-
-_ResettingBody := FALSE;
-advanceBodyReset := TRUE;]]></ST>
+        <ST><![CDATA[validateActiveBodyLoopControl();
+_BreakRequested := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="HandleContinueLoop" Id="{bffb6d0f-3dac-49a3-9638-3db3c96fff21}">
+      <Declaration><![CDATA[(*!
+<summary>Validates a continue request from the active body.</summary>
+<description>
+Validates that this loop is in <c>ACTIVE_RUNNING</c> with its configured body selected so the loop proceeds
+to the ordinary iteration boundary on the next Execute. Raises <c>WorkflowConfigurationException</c> otherwise.
+</description>
+*)
+METHOD FINAL HandleContinueLoop]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[validateActiveBodyLoopControl();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="validateActiveBodyLoopControl" Id="{ddb910d6-0e72-47da-8336-b7c375748a31}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Validates that this loop is running with its configured body selected. *)
+METHOD PRIVATE validateActiveBodyLoopControl]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF State <> WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING
+	OR_ELSE _Body = 0
+	OR_ELSE _CurrentActivity <> _Body
+THEN
+	WorkflowExceptions.ThrowWorkflowConfiguration(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "Loop control requires a running loop with its active body"
+	);
+END_IF]]></ST>
       </Implementation>
     </Method>
   </POU>

@@ -137,21 +137,26 @@ _Workflow.SetRootActivity(rootActivity := _Loop);
 
 A parallel branch may contain its own loop, so `Parallel → While → Break`
 works. `While → Parallel → Break` raises a configuration error in both
-parallel join modes. The same rule applies to `Continue`. The first working
-`Execute` checks the selected child at each exclusive composite up to the
-nearest `ILoopActivity`. A branch that has yet to run can be assembled before
-attaching it to its loop.
+parallel join modes. The same rule applies to `Continue`. On the leaf's first
+working `Execute`, the command propagates upward through `ILoopControl`
+(`HandleBreakLoop` / `HandleContinueLoop`) across active exclusive composites
+until the nearest `ILoopActivity` consumes it or `ParallelActivity` rejects it
+as a boundary. A branch that has yet to run can be assembled before attaching
+it to its loop.
 
-A custom leaf derived from `Activity` calls `PublishLoopControl` in
-`OnRunning` with `EXIT_LOOP` or `NEXT_ITERATION` and returns
-`WORK_COMPLETED`. The activity validates the path and delivers the command on
-successful completion.
+A custom leaf derived from `Activity` (or `LoopControlActivity`) resolves
+`ILoopControl` on `ParentActivity` (or calls `ResolveParentLoopControl()`),
+invokes `HandleBreakLoop()` or `HandleContinueLoop()`, and returns
+`WORK_COMPLETED`. Each exclusive composite validates its active state and
+forwards the call upward before marking local loop-control completion, so a
+boundary or missing-loop exception leaves composite state unchanged.
 
 An exclusive composite keeps the running child selected through `CurrentActivity` and
 handles its result before choosing a successor. Descendants of `ExclusiveCompositeActivity`
-use `AdvanceChildRunning` and finish in the same step when it reports a command.
-A custom loop implements `ILoopActivity` and uses the command from its body to
-finish or reach its own iteration boundary.
+use `AdvanceChildRunning` and finish in the same step when `loopControlTriggered` is
+`TRUE`. A custom loop implements `ILoopActivity`, overrides `HandleBreakLoop` and
+`HandleContinueLoop` without calling `SUPER^`, validates that its configured body is
+actively running, and consumes the command at its own iteration boundary.
 
 If the body fails while resetting for the next iteration, the workflow
 stays busy while the affected child runs its failure cleanup. The loop

@@ -203,6 +203,23 @@ CASE scenario OF
 
 	WORKFLOW_LOOP_CONTROL_SCENARIO.FOR_JSON:
 		testForJson(assertions := assertions);
+
+	WORKFLOW_LOOP_CONTROL_SCENARIO.DIRECT_INVALID_HANDLE:
+		testDirectInvalidHandle(assertions := assertions);
+
+	WORKFLOW_LOOP_CONTROL_SCENARIO.FORWARD_FAILURE_WITHOUT_LOOP,
+	WORKFLOW_LOOP_CONTROL_SCENARIO.FORWARD_FAILURE_AT_PARALLEL:
+		testFailedForwardNoSideEffect(
+			transfer := transfer,
+			useParallel := scenario = WORKFLOW_LOOP_CONTROL_SCENARIO.FORWARD_FAILURE_AT_PARALLEL,
+			assertions := assertions
+		);
+
+	WORKFLOW_LOOP_CONTROL_SCENARIO.FOR_BREAK_RESET_RERUN:
+		testForBreakResetRerun(assertions := assertions);
+
+	WORKFLOW_LOOP_CONTROL_SCENARIO.WHILE_BREAK_RESET_RERUN:
+		testWhileBreakResetRerun(assertions := assertions);
 END_CASE]]></ST>
       </Implementation>
     </Method>
@@ -283,24 +300,21 @@ VAR_INPUT
 	assertions : REFERENCE TO TOF_Testing.Assertions;
 END_VAR
 VAR
-	leafName : WSTRING;
 	diagnostic : TOF_Core.ERROR_MESSAGE;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[leafName := transfer.Name;
-diagnostic := transfer.FailError.TopMessage;
+        <ST><![CDATA[diagnostic := transfer.FailError.TopMessage;
 assertions.ThatBool(
 	actual := _Workflow.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED
 		AND_THEN transfer.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED
-		AND_THEN _After.startCount = 0
-		AND_THEN TOF_Core.WideStrings.Contains(stringToSearchIn := diagnostic, stringToFind := leafName),
-	message := "Invalid loop control must fail the workflow and identify its leaf"
+		AND_THEN _After.startCount = 0,
+	message := "Invalid loop control must fail the leaf and workflow before any successor"
 ).IsTrue();
 
 IF boundary <> "" THEN
 	assertions.ThatBool(
 		actual := TOF_Core.WideStrings.Contains(stringToSearchIn := diagnostic, stringToFind := boundary),
-		message := "Invalid loop control must identify the offending composite"
+		message := "Invalid loop control must include the expected boundary diagnostic"
 	).IsTrue();
 END_IF]]></ST>
       </Implementation>
@@ -1042,7 +1056,7 @@ IF inLoop THEN
 	assertions.ThatBool(
 		actual := _CustomLeaf.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED
 			AND_THEN _Condition.EvaluationCount = 1 AND_THEN _Tail.startCount = 0,
-		message := "Custom Break publishes EXIT_LOOP from inside While and skips the body tail"
+		message := "Custom Break signals HandleBreakLoop from inside While and skips the body tail"
 	).IsTrue();
 ELSE
 	checkRootConfigurationException(assertions := assertions);
@@ -1083,9 +1097,9 @@ assertions.ThatBool(
 		AND_THEN _CustomLeaf.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED
 		AND_THEN TOF_Core.WideStrings.Contains(
 			stringToSearchIn := diagnostic,
-			stringToFind := "Loop control requires a running composite"
+			stringToFind := "Loop control requires a running composite with an active child"
 		),
-	message := "Delivery must fail at the receiver after the validated leaf loses its selection"
+	message := "HandleBreakLoop must fail at the composite after selection is cleared"
 ).IsTrue();
 
 runToPassive(workflow := _Workflow);
@@ -1619,6 +1633,459 @@ assertions.ThatBool(
 	actual := _Loaded.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED
 		AND_THEN loopActivity.Counter = TOF_Core.SignedInt32.MIN_VALUE,
 	message := "Loaded For must finish when its next descending value passes the DINT range"
+).IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="checkDirectHandleRejected" Id="{a5afdc41-e1bf-46b6-8f6f-54042e02ccaf}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Verifies that direct HandleBreakLoop or HandleContinueLoop raises WorkflowConfigurationException. *)
+METHOD PRIVATE checkDirectHandleRejected
+VAR_INPUT
+	target : TOF_Workflow.ILoopControl;
+	useContinue : BOOL;
+	expectedSubstring : WSTRING;
+	scenarioLabel : WSTRING;
+	assertions : REFERENCE TO TOF_Testing.Assertions;
+END_VAR
+VAR
+	exceptionCode : __SYSTEM.ExceptionCode;
+	exception : TOF_Core.IException;
+	configurationException : TOF_Workflow.IWorkflowConfigurationException;
+	caught : BOOL;
+	diagnostic : TOF_Core.ERROR_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[__TRY
+	IF useContinue THEN
+		target.HandleContinueLoop();
+	ELSE
+		target.HandleBreakLoop();
+	END_IF
+__CATCH(exceptionCode)
+	exception := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	caught := exception <> 0 AND_THEN __QUERYINTERFACE(exception, configurationException);
+
+	IF caught THEN
+		diagnostic := exception.GetMessage();
+	END_IF
+__ENDTRY
+
+assertions.ThatBool(
+	actual := caught
+		AND_THEN TOF_Core.WideStrings.Contains(
+			stringToSearchIn := diagnostic,
+			stringToFind := expectedSubstring
+		),
+	message := TOF_Core.WideStrings.Concat255(
+		scenarioLabel,
+		" must raise WorkflowConfigurationException with expected diagnostic"
+	)
+).IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="testDirectInvalidHandle" Id="{73cb9070-a80a-401b-88a5-ae3bb64a616f}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Verifies direct invalid Handle calls outside ACTIVE_RUNNING or with CurrentActivity = 0. *)
+METHOD PRIVATE testDirectInvalidHandle
+VAR_INPUT
+	assertions : REFERENCE TO TOF_Testing.Assertions;
+END_VAR
+VAR CONSTANT
+	COMPOSITE_DIAGNOSTIC : WSTRING := "Loop control requires a running composite with an active child";
+	LOOP_DIAGNOSTIC : WSTRING := "Loop control requires a running loop with its active body";
+END_VAR
+VAR
+	selectedChild : TOF_Workflow.IActivity;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_For.Configure(body := _Entry, startValue := 1, endValue := 2, step := 1);
+_Condition.SetTrueEvaluations(count := 2);
+_Loop.Configure(condition := _Condition, body := _Tail);
+_OuterTail.completeRunning := FALSE;
+_Exclusive.SetChild(child := _OuterTail);
+_Root.AddChildActivity(activity := _For);
+_Root.AddChildActivity(activity := _Loop);
+_Root.AddChildActivity(activity := _Exclusive);
+_Workflow.SetRootActivity(rootActivity := _Root);
+
+// Direct calls outside ACTIVE_RUNNING (PASSIVE_READY).
+checkDirectHandleRejected(
+	target := _Exclusive,
+	useContinue := FALSE,
+	expectedSubstring := COMPOSITE_DIAGNOSTIC,
+	scenarioLabel := "Exclusive HandleBreakLoop in READY",
+	assertions := assertions
+);
+checkDirectHandleRejected(
+	target := _Exclusive,
+	useContinue := TRUE,
+	expectedSubstring := COMPOSITE_DIAGNOSTIC,
+	scenarioLabel := "Exclusive HandleContinueLoop in READY",
+	assertions := assertions
+);
+checkDirectHandleRejected(
+	target := _For,
+	useContinue := FALSE,
+	expectedSubstring := LOOP_DIAGNOSTIC,
+	scenarioLabel := "For HandleBreakLoop in READY",
+	assertions := assertions
+);
+checkDirectHandleRejected(
+	target := _For,
+	useContinue := TRUE,
+	expectedSubstring := LOOP_DIAGNOSTIC,
+	scenarioLabel := "For HandleContinueLoop in READY",
+	assertions := assertions
+);
+checkDirectHandleRejected(
+	target := _Loop,
+	useContinue := FALSE,
+	expectedSubstring := LOOP_DIAGNOSTIC,
+	scenarioLabel := "While HandleBreakLoop in READY",
+	assertions := assertions
+);
+checkDirectHandleRejected(
+	target := _Loop,
+	useContinue := TRUE,
+	expectedSubstring := LOOP_DIAGNOSTIC,
+	scenarioLabel := "While HandleContinueLoop in READY",
+	assertions := assertions
+);
+
+assertions.ThatBool(
+	actual := _Exclusive.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY
+		AND_THEN _For.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY
+		AND_THEN _Loop.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY
+		AND_THEN _For.Counter = 1,
+	message := "Invalid Handle calls in PASSIVE_READY must not mutate activity state"
+).IsTrue();
+
+assertions.ThatBool(actual := _Workflow.RequestStart(), message := "Start direct-handle test").IsTrue();
+
+// ForActivity in ACTIVE_RUNNING with CurrentActivity = 0 between iterations.
+_Workflow.Execute();
+selectedChild := _For.CurrentActivity;
+assertions.ThatBool(
+	actual := _For.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING
+		AND_THEN selectedChild = 0 AND_THEN _For.Counter = 1,
+	message := "For must be ACTIVE_RUNNING with CurrentActivity = 0 after first iteration"
+).IsTrue();
+checkDirectHandleRejected(
+	target := _For,
+	useContinue := FALSE,
+	expectedSubstring := LOOP_DIAGNOSTIC,
+	scenarioLabel := "For HandleBreakLoop without active body",
+	assertions := assertions
+);
+checkDirectHandleRejected(
+	target := _For,
+	useContinue := TRUE,
+	expectedSubstring := LOOP_DIAGNOSTIC,
+	scenarioLabel := "For HandleContinueLoop without active body",
+	assertions := assertions
+);
+assertions.ThatBool(
+	actual := _For.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING AND_THEN _For.Counter = 1,
+	message := "Rejected For Handle calls must preserve ACTIVE_RUNNING state"
+).IsTrue();
+
+// Positive control: For must still complete its second iteration (no _BreakRequested mutation).
+_Workflow.Execute();
+_Workflow.Execute();
+assertions.ThatBool(
+	actual := _For.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED
+		AND_THEN _For.Counter = 2 AND_THEN _Entry.startCount = 2,
+	message := "For must execute its second iteration after rejected HandleBreakLoop"
+).IsTrue();
+
+// WhileActivity in ACTIVE_RUNNING with CurrentActivity = 0 between iterations.
+_Workflow.Execute();
+selectedChild := _Loop.CurrentActivity;
+assertions.ThatBool(
+	actual := _Loop.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING
+		AND_THEN selectedChild = 0 AND_THEN _Condition.EvaluationCount = 1,
+	message := "While must be ACTIVE_RUNNING with CurrentActivity = 0 after first iteration"
+).IsTrue();
+checkDirectHandleRejected(
+	target := _Loop,
+	useContinue := FALSE,
+	expectedSubstring := LOOP_DIAGNOSTIC,
+	scenarioLabel := "While HandleBreakLoop without active body",
+	assertions := assertions
+);
+checkDirectHandleRejected(
+	target := _Loop,
+	useContinue := TRUE,
+	expectedSubstring := LOOP_DIAGNOSTIC,
+	scenarioLabel := "While HandleContinueLoop without active body",
+	assertions := assertions
+);
+assertions.ThatBool(
+	actual := _Loop.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING,
+	message := "Rejected While Handle calls must preserve ACTIVE_RUNNING state"
+).IsTrue();
+
+// Positive control: While must still execute its second iteration (no _BreakRequested mutation).
+_Workflow.Execute();
+_Workflow.Execute();
+assertions.ThatBool(
+	actual := _Loop.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED
+		AND_THEN _Tail.startCount = 2 AND_THEN _Condition.EvaluationCount = 3,
+	message := "While must execute its second iteration after rejected HandleBreakLoop"
+).IsTrue();
+
+// ExclusiveCompositeActivity in ACTIVE_RUNNING with CurrentActivity = 0.
+_Workflow.Execute();
+_Exclusive.ClearCurrentSelection();
+selectedChild := _Exclusive.CurrentActivity;
+assertions.ThatBool(
+	actual := _Exclusive.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING AND_THEN selectedChild = 0,
+	message := "Exclusive probe must be ACTIVE_RUNNING with cleared selection"
+).IsTrue();
+checkDirectHandleRejected(
+	target := _Exclusive,
+	useContinue := FALSE,
+	expectedSubstring := COMPOSITE_DIAGNOSTIC,
+	scenarioLabel := "Exclusive HandleBreakLoop without active child",
+	assertions := assertions
+);
+checkDirectHandleRejected(
+	target := _Exclusive,
+	useContinue := TRUE,
+	expectedSubstring := COMPOSITE_DIAGNOSTIC,
+	scenarioLabel := "Exclusive HandleContinueLoop without active child",
+	assertions := assertions
+);
+assertions.ThatBool(
+	actual := _Exclusive.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING,
+	message := "Rejected Exclusive Handle calls must preserve ACTIVE_RUNNING state"
+).IsTrue();
+
+// Clean up active child and workflow before fixture destruction.
+assertions.ThatBool(
+	actual := _OuterTail.RequestCancel(reason := "Clean up active child"),
+	message := "Cancel active child after direct-handle test"
+).IsTrue();
+_OuterTail.Execute();
+assertions.ThatBool(
+	actual := _Workflow.RequestCancel(reason := "Clean up direct-handle test"),
+	message := "Cancel workflow after direct-handle test"
+).IsTrue();
+runToPassive(workflow := _Workflow);
+assertions.ThatBool(
+	actual := _OuterTail.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_CANCELLED
+		AND_THEN _Workflow.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_CANCELLED,
+	message := "Direct-handle test must stop cleanly before teardown"
+).IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="testFailedForwardNoSideEffect" Id="{b649224e-c23b-4522-a314-6d9a7236964d}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Verifies failed upward forwarding leaves _LoopControlTriggered clear when caught. *)
+METHOD PRIVATE testFailedForwardNoSideEffect
+VAR_INPUT
+	transfer : TOF_Workflow.IActivity;
+	useParallel : BOOL;
+	assertions : REFERENCE TO TOF_Testing.Assertions;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Catch.Configure(recoveryActivity := _Entry);
+_TryCatch.Configure(tryActivity := transfer, catchActivity := _Catch);
+_Body.AddChildActivity(activity := _TryCatch);
+_Body.AddChildActivity(activity := _Tail);
+
+IF useParallel THEN
+	_Parallel.Name := "ParallelBoundary";
+	_Parallel.JoinMode := TOF_Workflow.PARALLEL_JOIN_MODE.WAIT_ALL;
+	_Parallel.AddChildActivity(activity := _Body);
+	_Condition.SetTrueEvaluations(count := 1);
+	_Loop.Configure(condition := _Condition, body := _Parallel);
+	installWithAfter(activity := _Loop);
+ELSE
+	installWithAfter(activity := _Body);
+END_IF
+
+assertions.ThatBool(
+	actual := _Workflow.RequestStart(),
+	message := "Start failed-forward side-effect test"
+).IsTrue();
+runToPassive(workflow := _Workflow);
+checkCompleted(assertions := assertions);
+assertions.ThatBool(
+	actual := _Catch.StartCount = 1 AND_THEN _Entry.startCount = 1 AND_THEN _Tail.startCount = 1
+		AND_THEN transfer.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED,
+	message := "Caught forwarding failure must not set _LoopControlTriggered or skip the sequence tail"
+).IsTrue();
+
+IF useParallel THEN
+	assertions.ThatBool(
+		actual := _Condition.EvaluationCount = 2,
+		message := "Caught parallel boundary failure must leave the enclosing loop unaffected"
+	).IsTrue();
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="testForBreakResetRerun" Id="{4d83b185-9fb9-4065-9346-29b2ac78867f}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Verifies ForActivity clears _BreakRequested on Reset and completes a full re-run. *)
+METHOD PRIVATE testForBreakResetRerun
+VAR_INPUT
+	assertions : REFERENCE TO TOF_Testing.Assertions;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[// Phase 1: unconsumed _BreakRequested latched before cancel must be cleared by OnResetting.
+_Entry.completeRunning := FALSE;
+_For.Configure(body := _Entry, startValue := 1, endValue := 3, step := 1);
+installWithAfter(activity := _For);
+
+assertions.ThatBool(actual := _Workflow.RequestStart(), message := "Start For cancel-after-break phase").IsTrue();
+_Workflow.Execute();
+assertions.ThatBool(
+	actual := _For.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING
+		AND_THEN _Entry.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING,
+	message := "For must be running with active body before direct HandleBreakLoop"
+).IsTrue();
+
+_For.HandleBreakLoop();
+assertions.ThatBool(
+	actual := _Workflow.RequestCancel(reason := "Cancel For after HandleBreakLoop before body completes"),
+	message := "Cancel For with latched _BreakRequested"
+).IsTrue();
+runToPassive(workflow := _Workflow);
+assertions.ThatBool(
+	actual := _Workflow.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_CANCELLED,
+	message := "Cancelled For must settle in PASSIVE_CANCELLED"
+).IsTrue();
+
+assertions.ThatBool(actual := _Workflow.RequestReset(), message := "Reset For after cancelled break").IsTrue();
+runToPassive(workflow := _Workflow);
+assertions.ThatBool(
+	actual := _Workflow.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY AND_THEN _For.Counter = 1,
+	message := "Reset For must return to PASSIVE_READY at StartValue"
+).IsTrue();
+
+_Entry.completeRunning := TRUE;
+assertions.ThatBool(actual := _Workflow.RequestStart(), message := "Restart For after Reset").IsTrue();
+runToPassive(workflow := _Workflow);
+assertions.ThatBool(
+	actual := _Workflow.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED
+		AND_THEN _For.Counter = 3 AND_THEN _Entry.startCount = 4 AND_THEN _After.startCount = 1,
+	message := "For must run all 3 iterations after Reset clears latched _BreakRequested"
+).IsTrue();
+
+// Phase 2: normal Break -> Reset -> full re-run without Break.
+assertions.ThatBool(actual := _Workflow.RequestReset(), message := "Reset For before normal Break phase").IsTrue();
+runToPassive(workflow := _Workflow);
+_OuterTail.completeRunning := TRUE;
+_Gate.SetTrueEvaluations(count := 1);
+_If.Configure(condition := _Gate, trueActivity := _Break, falseActivity := _Tail);
+_Body.AddChildActivity(activity := _OuterTail);
+_Body.AddChildActivity(activity := _If);
+_For.Configure(body := _Body, startValue := 1, endValue := 3, step := 1);
+
+assertions.ThatBool(actual := _Workflow.RequestStart(), message := "Start For normal Break run").IsTrue();
+runToPassive(workflow := _Workflow);
+assertions.ThatBool(
+	actual := _Workflow.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED
+		AND_THEN _For.Counter = 1 AND_THEN _OuterTail.startCount = 1
+		AND_THEN _Tail.startCount = 0 AND_THEN _After.startCount = 2,
+	message := "For must exit on iteration 1 when Break runs"
+).IsTrue();
+
+assertions.ThatBool(actual := _Workflow.RequestReset(), message := "Reset For after normal Break").IsTrue();
+runToPassive(workflow := _Workflow);
+_Gate.SetTrueEvaluations(count := 0);
+assertions.ThatBool(actual := _Workflow.RequestStart(), message := "Re-run For without Break").IsTrue();
+runToPassive(workflow := _Workflow);
+assertions.ThatBool(
+	actual := _Workflow.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED
+		AND_THEN _For.Counter = 3 AND_THEN _OuterTail.startCount = 4
+		AND_THEN _Tail.startCount = 3 AND_THEN _After.startCount = 3,
+	message := "For must execute all 3 iterations on re-run after Break and Reset"
+).IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="testWhileBreakResetRerun" Id="{b6155a8b-a83b-4967-a70e-a4602627afff}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Verifies WhileActivity clears _BreakRequested on Reset and completes a full re-run. *)
+METHOD PRIVATE testWhileBreakResetRerun
+VAR_INPUT
+	assertions : REFERENCE TO TOF_Testing.Assertions;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[// Phase 1: unconsumed _BreakRequested latched before cancel must be cleared by OnResetting.
+_Condition.SetTrueEvaluations(count := 3);
+_Entry.completeRunning := FALSE;
+_Loop.Configure(condition := _Condition, body := _Entry);
+installWithAfter(activity := _Loop);
+
+assertions.ThatBool(actual := _Workflow.RequestStart(), message := "Start While cancel-after-break phase").IsTrue();
+_Workflow.Execute();
+assertions.ThatBool(
+	actual := _Loop.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING
+		AND_THEN _Entry.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING,
+	message := "While must be running with active body before direct HandleBreakLoop"
+).IsTrue();
+
+_Loop.HandleBreakLoop();
+assertions.ThatBool(
+	actual := _Workflow.RequestCancel(reason := "Cancel While after HandleBreakLoop before body completes"),
+	message := "Cancel While with latched _BreakRequested"
+).IsTrue();
+runToPassive(workflow := _Workflow);
+assertions.ThatBool(
+	actual := _Workflow.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_CANCELLED,
+	message := "Cancelled While must settle in PASSIVE_CANCELLED"
+).IsTrue();
+
+assertions.ThatBool(actual := _Workflow.RequestReset(), message := "Reset While after cancelled break").IsTrue();
+runToPassive(workflow := _Workflow);
+assertions.ThatBool(
+	actual := _Workflow.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY,
+	message := "Reset While must return to PASSIVE_READY"
+).IsTrue();
+
+_Entry.completeRunning := TRUE;
+_Condition.SetTrueEvaluations(count := 3);
+assertions.ThatBool(actual := _Workflow.RequestStart(), message := "Restart While after Reset").IsTrue();
+runToPassive(workflow := _Workflow);
+assertions.ThatBool(
+	actual := _Workflow.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED
+		AND_THEN _Entry.startCount = 4 AND_THEN _Condition.EvaluationCount = 4 AND_THEN _After.startCount = 1,
+	message := "While must run all 3 iterations after Reset clears latched _BreakRequested"
+).IsTrue();
+
+// Phase 2: normal Break -> Reset -> full re-run without Break.
+assertions.ThatBool(actual := _Workflow.RequestReset(), message := "Reset While before normal Break phase").IsTrue();
+runToPassive(workflow := _Workflow);
+_OuterTail.completeRunning := TRUE;
+_Condition.SetTrueEvaluations(count := 3);
+_Gate.SetTrueEvaluations(count := 1);
+_If.Configure(condition := _Gate, trueActivity := _Break, falseActivity := _Tail);
+_Body.AddChildActivity(activity := _OuterTail);
+_Body.AddChildActivity(activity := _If);
+_Loop.Configure(condition := _Condition, body := _Body);
+
+assertions.ThatBool(actual := _Workflow.RequestStart(), message := "Start While normal Break run").IsTrue();
+runToPassive(workflow := _Workflow);
+assertions.ThatBool(
+	actual := _Workflow.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED
+		AND_THEN _OuterTail.startCount = 1 AND_THEN _Tail.startCount = 0
+		AND_THEN _Condition.EvaluationCount = 1 AND_THEN _After.startCount = 2,
+	message := "While must exit on iteration 1 when Break runs"
+).IsTrue();
+
+assertions.ThatBool(actual := _Workflow.RequestReset(), message := "Reset While after normal Break").IsTrue();
+runToPassive(workflow := _Workflow);
+_Condition.SetTrueEvaluations(count := 3);
+_Gate.SetTrueEvaluations(count := 0);
+assertions.ThatBool(actual := _Workflow.RequestStart(), message := "Re-run While without Break").IsTrue();
+runToPassive(workflow := _Workflow);
+assertions.ThatBool(
+	actual := _Workflow.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED
+		AND_THEN _OuterTail.startCount = 4 AND_THEN _Tail.startCount = 3
+		AND_THEN _Condition.EvaluationCount = 4 AND_THEN _After.startCount = 3,
+	message := "While must execute all 3 iterations on re-run after Break and Reset"
 ).IsTrue();]]></ST>
       </Implementation>
     </Method>

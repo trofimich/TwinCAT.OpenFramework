@@ -98,9 +98,11 @@ boundaries between subsystems; detailed contracts live beside the declarations i
     assembles a static or dynamic graph in ST, and `WorkflowLoader` restores the graph from configuration through
     `ISerializable`. A set root marks readiness in all three cases.
     [Workflow decisions](Decisions/Workflow.md#external-workflow-construction)
-  - `ILoopActivity` defines the nearest cycle boundary (`While`, `For`) for Break and Continue.
-    `IExclusiveCompositeActivity` passes the successful transition from the active child before selecting the next
-    one. Parallel forms a transfer boundary.
+  - `ILoopControl` (`HandleBreakLoop`, `HandleContinueLoop`) carries Break and Continue upward from loop-control
+    leaves through active `ExclusiveCompositeActivity` ancestors to the nearest `ILoopActivity` (`While`, `For`).
+    `ExclusiveCompositeActivity` forwards upward before marking local completion for `AdvanceChildRunning`,
+    `ILoopActivity` consumes the command locally, and `ParallelActivity` rejects it as a transfer boundary.
+    [Decision](Decisions/Workflow.md#workflow-iloopcontrol-upward-channel-2027-01-01)
   - `IReadAdsVariableActivity` / `IWriteAdsVariableActivity` / `IReadWriteAdsVariableActivity` transfer a fixed-size
     scalar, `STRING` or `WSTRING` workflow variable (up to 4096 bytes) over ADS by symbol path or index pair. A
     read-write request sends one variable and receives the reply into another. Fixed-size scalars share the same byte
