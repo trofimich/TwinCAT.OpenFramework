@@ -329,7 +329,7 @@ within the owning task:
   across `Reset` and across a compatible Online Change of an already-upgraded `1.1.0.0` graph.
 * If `OnInitializeVariables` fails and rolls back, descriptors for variables added during that failed
   attempt become invalid, while previously existing entries remain valid.
-* Before calling `DisposeDynamicChildren()`, discard all cached descriptors for the workflow and any
+* Before calling `Clear()` on the workflow, discard all cached descriptors for the workflow and any
   disposed nodes, even if the workflow FB instance itself stays alive. Reacquire descriptors after
   rebuilding the graph.
 
@@ -472,21 +472,47 @@ Rebuild consumers of the workflow library against the updated interfaces.
 
 ## Building a dynamic or mixed workflow
 
-This example creates a sequence containing one delay step. The sequence controls the
-order in which its child steps run, and the `Workflow` owns and frees the memory of both
-dynamically created blocks. You follow the same steps whether you create blocks in code
-or load them from a recipe.
+Start with an empty `TOF_Workflow.Workflow` named `workflow`. Build once in the
+owning PLC task, outside the TwinCAT lifecycle methods. This example creates a sequence
+containing one delay step.
 
-When building the graph in ST from qualified PLC type names, call
-`WorkflowElementFactory.CreateElement`. Pass your `Workflow` and an optional
-`IWorkflowElementFactory` (for your own custom step or condition types). It creates the
-object, registers it in the workflow automatically, and returns an interface you can cast,
-configure, and attach to a parent step (`SequenceActivity`, etc.). The code below shows
-how to do the same thing directly with `__NEW`.
+Use `WorkflowElementFactory.CreateElement` to give the workflow ownership at creation.
+It returns a borrowed interface after registering the node. Pass the built-in qualified PLC type
+name or supply an optional `IWorkflowElementFactory` to create application-specific elements.
 
-Start with an empty `Workflow` dedicated to this build. Run this setup code once from
-the workflow's own PLC task, outside `FB_init`/`FB_exit`/`FB_reinit`. Below, `workflow`
-is your `TOF_Workflow.Workflow` variable, and `sequence` / `delay` are local pointers.
+```iecst
+VAR
+	element : TOF_Workflow.IWorkflowElement;
+	sequence : TOF_Workflow.ISequenceActivity;
+	delay : TOF_Workflow.IDelayActivity;
+END_VAR
+```
+
+```iecst
+element := TOF_Workflow.WorkflowElementFactory.CreateElement(
+	typeName := 'TOF_Workflow.SequenceActivity',
+	workflow := workflow
+);
+__QUERYINTERFACE(element, sequence);
+
+element := TOF_Workflow.WorkflowElementFactory.CreateElement(
+	typeName := 'TOF_Workflow.DelayActivity',
+	workflow := workflow
+);
+__QUERYINTERFACE(element, delay);
+
+delay.Interval := LTIME#1S;
+sequence.AddChildActivity(activity := delay);
+workflow.SetRootActivity(rootActivity := sequence);
+```
+
+Both queries use the interfaces of the named built-in types. The attachment calls use the
+default ownership flags because the workflow already owns both elements.
+
+### Transferring ownership directly
+
+The same graph can be built with manual `__NEW` and explicit transfers. The following
+example shows the successful path with local concrete pointers.
 
 ```iecst
 VAR
@@ -499,40 +525,49 @@ END_VAR
 sequence := __NEW(TOF_Workflow.SequenceActivity(workflow := workflow));
 TOF_Core.DynamicMemoryManager.EnsureAllocated(address := sequence);
 
-workflow.RegisterDynamicElement(element := sequence^);
 delay := __NEW(TOF_Workflow.DelayActivity(workflow := workflow));
 TOF_Core.DynamicMemoryManager.EnsureAllocated(address := delay);
-
-workflow.RegisterDynamicElement(element := delay^);
 delay^.Interval := LTIME#1S;
-sequence^.AddChildActivity(activity := delay^);
-workflow.SetRootActivity(rootActivity := sequence^);
+
+sequence^.AddChildActivity(activity := delay^, transferOwnership := TRUE);
+workflow.SetRootActivity(rootActivity := sequence^, transferOwnership := TRUE);
 ```
 
-Call `RegisterDynamicElement` right after `__NEW` for every new step or condition. An unassociated
-element or one associated with another workflow is rejected with `WorkflowAttachmentException`
-without changing the registry. Any failure before association is confirmed leaves ownership
-unchanged. A fresh element stays with the caller, and an element already registered elsewhere
-stays with its owner. After the same-workflow association is confirmed, an insertion failure
-before ownership transfer triggers a release attempt, so discard that pointer. Terminal allocation
-failure can also surface after registration, when the instance already belongs to the workflow.
-Once registered, configure the block through the pointer, attach it to its parent
-(`AddChildActivity`), and finally set the root (`SetRootActivity`). After that, you can start the
-workflow and run it cyclically.
+Pass `transfer*Ownership := TRUE` when attaching a dynamically allocated node (`SetRootActivity`,
+`AddChildActivity`, `AddChildCondition`, `AddBranch`, or `Configure`). Leave the flag at its default
+`FALSE` for static FB fields, externally managed instances, and dynamic elements already created and
+registered through `WorkflowElementFactory.CreateElement`.
+
+Attachment methods validate all arguments and topology first. Passing `transfer*Ownership := TRUE`
+for `0` or a static instance raises `WorkflowConfigurationException`. Registration also raises that
+exception for a zero instance address or byte size. If validation or registration fails, each node stays
+with its current owner and existing graph links remain valid. One call to `WhileActivity.Configure`,
+`IfElseActivity.Configure`, `TryCatchActivity.Configure` or `WaitAndPickActivity.AddBranch`
+registers all requested transfers together.
+
+Once registration succeeds, the workflow owns those nodes even if inserting into a child list,
+setting a parent link or running `OnInitializeVariables` on first root assignment subsequently fails.
+A manually allocated node belongs to its creator until registration accepts it. The creator
+must dispose of any such nodes it still owns after a failed build.
+
+Custom composite descendants of `Activity` and `Condition` can support the same ownership flags in their own
+attachment methods by calling the `PROTECTED FINAL` helpers `ValidateChildOwnershipTransfer` during argument
+validation and `TransferChildOwnershipIfRequested` after all validations pass and before mutating child fields
+or parent links.
 
 ### An interrupted build
 
-If setup, adding a node, or initializing the root throws an error, any nodes
-registered earlier still belong to the workflow. You can clean up this unfinished
-build with `DisposeDynamicChildren()` and stop using any old pointers to it. Note
-that `DisposeDynamicChildren()` clears the whole workflow — including its root and
-variables — so only call it when abandoning the entire workflow. If the PLC
-runs out of dynamic memory during construction, the global out-of-memory flag is set
-and `RaiseIfAllocationFailed()` at the end of the cycle will stop the task safely.
+Create every dynamic node through `WorkflowElementFactory.CreateElement` when the entire unfinished
+graph needs to be cleaned up with one call to `workflow.Clear()`. Call `Clear()` in the build's
+exception handler and discard borrowed references and cached variable descriptors. The factory attempts
+to release the current allocation if it fails to validate or register it. The workflow releases its
+registered nodes, detaches `RootActivity` and clears owned variables and `FailError`. To repeat an
+installed graph after completion, use `RequestReset()`. If dynamic memory is exhausted during
+construction, the fatal allocation failure remains latched for the owning PLC task boundary.
 
-In a mixed graph, register dynamically created nodes with `RegisterDynamicElement()` and keep
-the static fields alive for as long as the graph uses them. Static interconnected nodes
-require reinitialization after relocation during Online Change.
+In a mixed graph, pass `transfer*Ownership := TRUE` only for dynamically allocated nodes and leave the default
+`FALSE` for static fields, keeping static fields alive for as long as the graph uses them. Static
+interconnected nodes require reinitialization after relocation during Online Change.
 
 For a larger example with a custom activity and named variables, see
 [DemoWorkflowController](../Sources/TwinCAT.OpenFramework.Samples/DynamicWorkflow/Classes/DemoWorkflowController.TcPOU).

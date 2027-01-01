@@ -24,6 +24,7 @@ END_VAR
 VAR
 	_Workflow : WorkflowOnlineChangeWorkflow;
 	_ActivityScopeWorkflow : TOF_Workflow.Workflow;
+	_StaleWorkflow : TOF_Workflow.Workflow;
 	_OwnedSource : DINT := 7;
 END_VAR]]></Declaration>
     <Implementation>
@@ -52,7 +53,9 @@ VAR
 	foundInitial : BOOL;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[_Workflow.ConfigureInitialCounter(initialValue := 10);
+        <ST><![CDATA[_Workflow.Clear();
+_ActivityScopeWorkflow.Clear();
+_Workflow.ConfigureInitialCounter(initialValue := 10);
 
 reinitialized := _Workflow.FB_reinit();
 Assert.ThatBool(
@@ -198,8 +201,8 @@ testActivityScopeAfterReinit();]]></ST>
       <Declaration><![CDATA[(* Releases dynamic workflow children created during the test. *)
 METHOD PROTECTED OnAfterTest]]></Declaration>
       <Implementation>
-        <ST><![CDATA[_Workflow.DisposeDynamicChildren();
-_ActivityScopeWorkflow.DisposeDynamicChildren();]]></ST>
+        <ST><![CDATA[_Workflow.Clear();
+_ActivityScopeWorkflow.Clear();]]></ST>
       </Implementation>
     </Method>
     <Method Name="testActivityScopeAfterReinit" Id="{6cba95c0-1ee7-482d-9105-d36a6efc5a16}" FolderPath="Service methods\">
@@ -207,9 +210,13 @@ _ActivityScopeWorkflow.DisposeDynamicChildren();]]></ST>
 METHOD PRIVATE testActivityScopeAfterReinit
 VAR
 	waitPtr : POINTER TO TOF_Workflow.WaitConditionActivity;
-	waitActivity : TOF_Workflow.IWaitConditionActivity;
+	groupPtr : POINTER TO TOF_Workflow.CompositeCondition;
+	leafPtr : POINTER TO TOF_Workflow.VariableEqualsValueCondition;
 	groupElement : TOF_Workflow.IWorkflowElement;
 	leafElement : TOF_Workflow.IWorkflowElement;
+	exceptionCode : __SYSTEM.ExceptionCode;
+	rolesFound : BOOL;
+	waitActivity : TOF_Workflow.IWaitConditionActivity;
 	groupCondition : TOF_Workflow.ICompositeCondition;
 	leafCondition : TOF_Workflow.IVariableEqualsValueCondition;
 	initialValue : DINT := 10;
@@ -220,6 +227,7 @@ VAR
 	resolvedValue : TOF_Core.GENERIC_VALUE;
 	parentActivity : TOF_Workflow.IActivity;
 	parentCondition : TOF_Workflow.ICondition;
+	waitOwner : TOF_Workflow.IWorkflow;
 	groupOwner : TOF_Workflow.IWorkflow;
 	leafOwner : TOF_Workflow.IWorkflow;
 	ready : BOOL;
@@ -227,41 +235,47 @@ VAR
 	stepCount : DINT;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[waitPtr := __NEW(TOF_Workflow.WaitConditionActivity(workflow := _ActivityScopeWorkflow));
-
-IF waitPtr = 0 THEN
-	TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
-
-	RETURN;
-END_IF
-
-waitActivity := waitPtr^;
-_ActivityScopeWorkflow.RegisterDynamicElement(element := waitActivity);
-
-groupElement := TOF_Workflow.WorkflowElementFactory.CreateElement(
-	typeName := 'TOF_Workflow.CompositeCondition',
-	workflow := _ActivityScopeWorkflow
+        <ST><![CDATA[groupElement := TOF_Workflow.WorkflowElementFactory.CreateElement(
+	typeName := 'TOF_Workflow.CompositeCondition', workflow := _ActivityScopeWorkflow
 );
 leafElement := TOF_Workflow.WorkflowElementFactory.CreateElement(
-	typeName := 'TOF_Workflow.VariableEqualsValueCondition',
-	workflow := _ActivityScopeWorkflow
+	typeName := 'TOF_Workflow.VariableEqualsValueCondition', workflow := _ActivityScopeWorkflow
 );
-ready := __QUERYINTERFACE(groupElement, groupCondition) AND_THEN __QUERYINTERFACE(leafElement, leafCondition);
-Assert.ThatBool(
-	actual := ready,
-	message := "Workflow factory must return the composite and variable condition for the reinit test"
-).IsTrue();
+rolesFound := __QUERYINTERFACE(groupElement, groupCondition) AND_THEN __QUERYPOINTER(groupCondition, groupPtr)
+	AND_THEN __QUERYINTERFACE(leafElement, leafCondition) AND_THEN __QUERYPOINTER(leafCondition, leafPtr);
+Assert.ThatBool(actual := rolesFound, message := "Factory must return both nested condition types").IsTrue();
 
-IF NOT ready THEN
+IF NOT rolesFound THEN
 	RETURN;
 END_IF
 
 groupCondition.LogicalOperator := TOF_Workflow.LOGICAL_OPERATOR.CONJUNCTION;
-leafCondition.Configure(monitoredVariableName := 'ActVar', referenceValue := initialValue);
 groupCondition.AddChildCondition(condition := leafCondition);
-waitActivity.Configure(condition := groupCondition);
-waitPtr^.CreateVariable(name := 'ActVar', initialValue := initialValue);
-_ActivityScopeWorkflow.SetRootActivity(rootActivity := waitActivity);
+leafCondition.Configure(monitoredVariableName := 'ActVar', referenceValue := initialValue);
+
+waitPtr := __NEW(TOF_Workflow.WaitConditionActivity(workflow := _ActivityScopeWorkflow));
+TOF_Core.DynamicMemoryManager.EnsureAllocated(address := waitPtr);
+waitActivity := waitPtr^;
+
+__TRY
+	waitActivity.Configure(condition := groupCondition);
+	// Complete variable initialization before the only direct adoption in this graph.
+	_ActivityScopeWorkflow.SetRootActivity(rootActivity := waitActivity);
+	_ActivityScopeWorkflow.SetRootActivity(rootActivity := waitActivity, transferOwnership := TRUE);
+__CATCH(exceptionCode)
+	// All throwing work precedes successful adoption. Detach the root before caller deletion.
+	_ActivityScopeWorkflow.Clear();
+	__DELETE(waitPtr);
+	TOF_Core.ExceptionManager.RethrowLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	RETURN;
+__ENDTRY
+
+waitActivity.CreateVariable(name := 'ActVar', initialValue := initialValue);
 
 Assert.ThatBool(
 	actual := _ActivityScopeWorkflow.RequestStart(),
@@ -291,9 +305,28 @@ activityInitialBeforeReinit := waitActivity.GetVariableByName(
 	returnInitialValue := TRUE
 );
 activityValue.ChangeValueByAny(value := mutatedValue);
+
+// Positive control: point owned dynamic nodes to a stale workflow address before FB_reinit.
+waitPtr^.RebindWorkflow(workflow := _StaleWorkflow);
+groupPtr^.RebindWorkflow(workflow := _StaleWorkflow);
+leafPtr^.RebindWorkflow(workflow := _StaleWorkflow);
+waitOwner := waitActivity.Workflow;
+groupOwner := groupCondition.Workflow;
+leafOwner := leafCondition.Workflow;
+Assert.ThatBool(
+	actual := waitOwner <> 0
+		AND_THEN waitOwner.SelfAddress = _StaleWorkflow.SelfAddress
+		AND_THEN groupOwner <> 0
+		AND_THEN groupOwner.SelfAddress = _StaleWorkflow.SelfAddress
+		AND_THEN leafOwner <> 0
+		AND_THEN leafOwner.SelfAddress = _StaleWorkflow.SelfAddress,
+	message := "Stale workflow control must differ from _ActivityScopeWorkflow before FB_reinit"
+).IsTrue();
+
 reinitialized := _ActivityScopeWorkflow.FB_reinit();
 parentActivity := groupCondition.ParentActivity;
 parentCondition := leafCondition.ParentCondition;
+waitOwner := waitActivity.Workflow;
 groupOwner := groupCondition.Workflow;
 leafOwner := leafCondition.Workflow;
 Assert.ThatBool(
@@ -304,11 +337,13 @@ Assert.ThatBool(
 	message := "FB_reinit must preserve the immediate activity and condition parents"
 ).IsTrue();
 Assert.ThatBool(
-	actual := groupOwner <> 0
+	actual := waitOwner <> 0
+		AND_THEN waitOwner.SelfAddress = _ActivityScopeWorkflow.SelfAddress
+		AND_THEN groupOwner <> 0
 		AND_THEN groupOwner.SelfAddress = _ActivityScopeWorkflow.SelfAddress
 		AND_THEN leafOwner <> 0
 		AND_THEN leafOwner.SelfAddress = _ActivityScopeWorkflow.SelfAddress,
-	message := "Both dynamic conditions must reference the owning workflow after FB_reinit"
+	message := "FB_reinit must rebind the directly adopted root and both factory-owned conditions"
 ).IsTrue();
 
 ready := leafCondition.TryGetVariable(name := 'ActVar', variable => resolvedValue);

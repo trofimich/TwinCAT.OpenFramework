@@ -1,5 +1,68 @@
 # Workflow: current status and implementation contracts
 
+<a id="workflow-ownership-on-attachment-and-clear-2026-12-31"></a>
+
+## 2026-12-31. Dynamic element ownership transfer on attachment and `Workflow.Clear` (`1.1.0.0`)
+
+With owner approval (2026-12-31), superseding public `IWorkflow.RegisterDynamicElement` and
+`Workflow.DisposeDynamicChildren`, dynamic workflow element ownership is now transferred directly through named
+`BOOL := FALSE` parameters on attachment methods (or upfront via `WorkflowElementFactory.CreateElement`), and
+`Workflow.DisposeDynamicChildren` was renamed to `Workflow.Clear` (preserving GUID
+`{6b69ccba-15f0-48cc-974c-9c24c24bc45d}`):
+
+- **Attachment ownership parameters (`: BOOL := FALSE`)**:
+  - `IWorkflow.SetRootActivity` / `Workflow.SetRootActivity`: `transferOwnership`
+  - `ISequenceActivity.AddChildActivity` / `SequenceActivity.AddChildActivity`: `transferOwnership`
+  - `IParallelActivity.AddChildActivity` / `ParallelActivity.AddChildActivity`: `transferOwnership`
+  - `ICompositeCondition.AddChildCondition` / `CompositeCondition.AddChildCondition`: `transferOwnership`
+  - `INotCondition.Configure` / `NotCondition.Configure`: `transferOwnership`
+  - `IWaitConditionActivity.Configure` / `WaitConditionActivity.Configure`: `transferOwnership`
+  - `ICatchActivity.Configure` / `CatchActivity.Configure`: `transferOwnership` (after `recoveryActivity : IActivity := 0`)
+  - `IForActivity.Configure` / `ForActivity.Configure`: `transferBodyOwnership` (after `step : DINT := 1`)
+  - `IWhileActivity.Configure` / `WhileActivity.Configure`: `transferConditionOwnership`, `transferBodyOwnership`
+  - `ITryCatchActivity.Configure` / `TryCatchActivity.Configure`: `transferTryActivityOwnership`, `transferCatchActivityOwnership`
+  - `IWaitAndPickActivity.AddBranch` / `WaitAndPickActivity.AddBranch`: `transferConditionOwnership`, `transferActivityOwnership`
+  - `IIfElseActivity.Configure` / `IfElseActivity.Configure`: `transferConditionOwnership`, `transferTrueActivityOwnership`, `transferFalseActivityOwnership`
+- **Validation, exception-safety ordering, and lifetime**:
+  - All arguments and topology rules (`PASSIVE_READY`, cycles, single parent, occupied slots, distinctness, and
+    same non-zero `Workflow`) are validated before any ownership transfer or graph mutation. Passing
+    `transfer*Ownership = TRUE` for `0` or a static instance (`NOT element.IsDynamicInstance`) raises
+    `WorkflowConfigurationException` without mutating the graph or releasing the element; `FALSE` leaves ownership
+    unchanged (for static nodes, externally owned instances, or elements already registered by
+    `WorkflowElementFactory.CreateElement`).
+  - In `Workflow.SetRootActivity`, `transferOwnership` validation runs before the `IF _RootActivity = rootActivity`
+    early exit, and `Busy` / `PASSIVE_SUSPENDED` rejection applies whenever changing the root or requesting
+    `transferOwnership = TRUE` (supporting idempotent ownership transfer for an already installed dynamic root when
+    not busy or suspended). Ownership transfers after root validation and before `OnInitializeVariables` on first
+    assignment so a hook failure keeps the root registered for `Workflow.Clear` / `FB_exit` while allowing retry.
+  - Ownership registration runs after argument and topology checks and before mutating child lists, parent links,
+    or child fields. A zero `SelfAddress` or `SelfSize` raises `WorkflowConfigurationException` during
+    registration. A validation or registration failure leaves previous registrations and current owners intact.
+    `WhileActivity.Configure`, `IfElseActivity.Configure`, `TryCatchActivity.Configure` and
+    `WaitAndPickActivity.AddBranch` register all requested transfers together.
+  - Once the registry accepts ownership, its entries survive subsequent graph-mutation or hook failures. Replaced
+    dynamic elements also remain owned until `Clear()` or non-relocating `FB_exit`. The caller is responsible
+    for manual `__NEW` instances until they are registered. `WorkflowElementFactory.CreateElement` registers
+    from creation and attempts release if its validation or registration fails.
+- **Internalized registration and custom composite support**:
+  - `IWorkflow.RegisterDynamicElement` is now `METHOD INTERNAL`. Per Build 4026 compiler rules (which require public
+    visibility on concrete FB methods implementing interface members; see
+    [Tasks decision](Tasks.md#filesystem-and-online-change)), `Workflow.RegisterDynamicElement` is marked
+    `{attribute 'hide'} METHOD FINAL`. The internal method accepts up to three candidates. It stages new addresses
+    as borrowed list entries, removes that tail on failure and commits by replacing the same addresses with
+    owning descriptors. Duplicate registrations are idempotent and diagnostics run after the whole transfer.
+  - `WorkflowElementHelper` provides `ValidateElementOwnershipTransfer` and `TransferElementOwnershipIfRequested`, and
+    base `Activity` and `Condition` expose `PROTECTED FINAL` helpers `ValidateChildOwnershipTransfer` and
+    `TransferChildOwnershipIfRequested` (`Service methods\`) for external custom composite activities and conditions.
+  - `Workflow.Clear()` replaces `Workflow.DisposeDynamicChildren()` on `Workflow` (not on `IWorkflow`), preserving
+    unconditional no-throw `releaseDynamicChildren()` semantics (`_RootActivity := 0`, `_VariablesInitialized := FALSE`,
+    `_VariableStorage.Clear()`, `_FailError.Clear()`, `_DynamicChildren.Clear()`).
+- **Compatibility (breaking change in `1.1.0.0`)**:
+  - External callers of `RegisterDynamicElement` and `DisposeDynamicChildren` must migrate to
+    `transfer*Ownership := TRUE` on attachment methods (or `WorkflowElementFactory.CreateElement`) and
+    `Workflow.Clear()`. Custom implementations of the 12 updated interfaces must adopt the new default parameters
+    and rebuild. JSON v1 recipes and `WorkflowSerialization` / `WorkflowLoader` formats are unchanged.
+
 <a id="workflow-direct-embedded-ownership-2026-12-31"></a>
 
 ## 2026-12-31. Removing `IWorkflow.AttachEmbeddedDependency` and direct ownership of embedded dependencies (`1.1.0.0`)
@@ -20,9 +83,9 @@ Superseding the `AttachEmbeddedDependency` portion of
     `_BindingKind`, and `_ExternalKey`, and call `TOF_Core.Memory.TryReleaseDynamicObject(instance := ...)`.
   - `FB_exit` calls these helpers only when `NOT bInCopyCode`; Online Change relocation (`bInCopyCode = TRUE`)
     preserves ownership of the live dynamic dependency for the copied instance.
-  - `Workflow.RegisterDynamicElement` and `Workflow.DisposeDynamicChildren` are unchanged: disposing registered
-    dynamic elements invokes their `FB_exit`, which attempts to release any owned embedded dependency. Static
-    elements attempt release upon rebinding or in their own `FB_exit(bInCopyCode := FALSE)`.
+  - Disposing registered dynamic elements through `Workflow.Clear` or non-relocating `FB_exit` invokes their
+    `FB_exit`, which attempts to release any owned embedded dependency. Static elements attempt release upon
+    rebinding or in their own `FB_exit(bInCopyCode := FALSE)`.
 - **Binding and exception-safety contract**:
   - `BindEmbeddedTask` and `BindEmbeddedComparer` allow standalone elements (`Workflow = 0`), symmetrically with
     `BindExternal*`, `Configure`, and `SetComparer`. Both `Bind*Task` methods, both `Bind*Comparer` methods,

@@ -102,10 +102,11 @@ Generation was not run.
 - Tasks. In ITask the cycle from Start to Reset, StopReason, Succeeded and IErrorProvider are described; in Task —
   the contract of one OnRunning step, the typed OnStopping result, immediate transition on OnStopping errors/exceptions,
   and error chaining via RecordChildError; in TaskQueue — separate ownership of the queue and child tasks.
-- Workflow. The transfer of ownership during RegisterChild, the difference between DisposeDynamicChildren and cyclic
-  cleanup, the choice of an embedded or external task and the conditions for safe reuse of a resource after
-  TryCatchActivity are highlighted. In InvokeTaskActivity the EXTERNAL_CANCEL result during normal execution and during
-  stop is separated according to OnRunning and OnStopping.
+- Workflow. The attachment APIs describe transfer of dynamic element ownership at registration and retention of
+  that ownership if a later graph operation fails. `Workflow.Clear` releases registered nodes, while
+  `WorkflowElementFactory.CreateElement` establishes ownership at creation. The documentation also covers
+  embedded and external task binding, safe resource reuse after `TryCatchActivity`, and the `EXTERNAL_CANCEL`
+  result in `InvokeTaskActivity.OnRunning` and `OnStopping`.
 - Automation. In IAutomationComponent, Enable, Disable, Stop and Reset are compared. In AutomationRunner.Execute,
   cleanup at the boundary of the current PLC task is described, and in AutomationController — the consequences of a
   state change in the middle of output processing.

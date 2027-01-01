@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="WorkflowDynamicOwnershipTest" Id="{01df6785-3aad-40ca-8a16-4ec22ba0d385}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -7,11 +7,14 @@ SPDX-License-Identifier: MIT
 License: https://opensource.org/license/mit
 *)
 
-(* Checks caller ownership after foreign and missing workflow associations are rejected. *)
+(* Verifies dynamic ownership transfer across workflow attachment APIs, rejections, custom composites and Clear. *)
 
 {attribute 'no_explicit_call' := 'do not call this function block directly'}
 {attribute 'no_assign'}
 FUNCTION_BLOCK WorkflowDynamicOwnershipTest EXTENDS TOF_Testing.SingleCycleTest
+VAR CONSTANT
+	ATTACHMENT_PROBE_COUNT : DINT := 19;
+END_VAR
 VAR_STAT
 	{attribute 'hide'}
 	_ClassName : STRING := __POUNAME();
@@ -19,7 +22,24 @@ END_VAR
 VAR
 	_Owner : TOF_Workflow.Workflow;
 	_Rejector : TOF_Workflow.Workflow;
+	_FailingInitWorkflow : WorkflowContractWorkflow;
 	_ExitCount : DINT;
+	_StaticExitCount : DINT;
+	_SecondaryExitCount : DINT;
+	_TertiaryExitCount : DINT;
+	_AttachmentProbeExits : ARRAY [0..ATTACHMENT_PROBE_COUNT - 1] OF DINT;
+
+	// Persistent static nodes (IsDynamicInstance = FALSE) for mixed static/dynamic and rejection checks.
+	_StaticRoot : WorkflowContractActivity(workflow := _Owner);
+	_StaticUnattached : WorkflowContractActivity(workflow := _Owner);
+	_StaticCondition : WorkflowOwnershipConditionProbe(workflow := _Owner);
+	_StaticWhile : TOF_Workflow.WhileActivity(workflow := _Owner);
+	_StaticWhileCondition : WorkflowOwnershipConditionProbe(workflow := _Owner);
+	_StaticTryCatch : TOF_Workflow.TryCatchActivity(workflow := _Owner);
+	_StaticTryActivity : WorkflowContractActivity(workflow := _Owner);
+	_StaticIfElse : TOF_Workflow.IfElseActivity(workflow := _Owner);
+	_StaticIfCondition : WorkflowOwnershipConditionProbe(workflow := _Owner);
+	_StaticIfFalse : WorkflowContractActivity(workflow := _Owner);
 END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
@@ -63,7 +83,14 @@ PROPERTY SelfSize : ULINT]]></Declaration>
       <Declaration><![CDATA[METHOD PROTECTED ExecuteTest]]></Declaration>
       <Implementation>
         <ST><![CDATA[testRejection(association := _Owner);
-testRejection(association := 0);]]></ST>
+testRejection(association := 0);
+testBorrowedRootAdoptionRejection();
+testBranchOwnershipBatchRejection();
+testAllTwelveAttachmentApis();
+testInvalidOwnershipRejections();
+testIdempotentTransferAndInitFailure();
+testCustomCompositeOwnershipTransfer();
+testClearFullCleanupAndRebuild();]]></ST>
       </Implementation>
     </Method>
     <Method Name="testRejection" Id="{c42ef0e1-1e0a-438f-897c-f78b1e6eb464}" FolderPath="Service methods\">
@@ -92,7 +119,7 @@ END_IF
 created^.exitCount REF= _ExitCount;
 
 __TRY
-	_Rejector.RegisterDynamicElement(element := created^);
+	_Rejector.SetRootActivity(rootActivity := created^, transferOwnership := TRUE);
 __CATCH(exceptionCode)
 	exception := TOF_Core.ExceptionManager.GetLastException(
 		exceptionCode := exceptionCode,
@@ -104,7 +131,7 @@ __CATCH(exceptionCode)
 __ENDTRY
 
 // On unexpected success only the receiver may release the element.
-_Rejector.DisposeDynamicChildren();
+_Rejector.Clear();
 Assert.ThatBool(
 	actual := rejected AND_THEN _ExitCount = 0,
 	message := SEL(
@@ -127,12 +154,1354 @@ Assert.ThatBool(
 IF association = 0 OR_ELSE retainedAssociation <> association THEN
 	__DELETE(created);
 ELSE
-	_Owner.RegisterDynamicElement(element := created^);
+	_Owner.SetRootActivity(rootActivity := created^, transferOwnership := TRUE);
 	Assert.ThatBool(actual := _ExitCount = 0, message := "Owner must retain the accepted activity").IsTrue();
-	_Owner.DisposeDynamicChildren();
+	_Owner.Clear();
 END_IF
 
 Assert.ThatBool(actual := _ExitCount = 1, message := "The final owner must destroy the activity exactly once").IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="OnAfterTest" Id="{b50ea78d-6528-463c-8210-b31f7a2a9918}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(* Clears all test workflows after each run. *)
+METHOD PROTECTED OnAfterTest]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Owner.Clear();
+_Rejector.Clear();
+_FailingInitWorkflow.Clear();
+
+_StaticWhile.Configure(condition := _StaticWhileCondition, body := 0);
+_StaticTryCatch.Configure(tryActivity := _StaticTryActivity, catchActivity := 0);
+_StaticIfElse.Configure(condition := _StaticIfCondition, trueActivity := 0, falseActivity := _StaticIfFalse);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="testAllTwelveAttachmentApis" Id="{e72e1dab-547a-46ae-9429-165cb233560a}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Observes every attachment transfer flag with an independently tracked dynamic probe. *)
+METHOD PRIVATE testAllTwelveAttachmentApis
+VAR CONSTANT
+	ROOT : DINT := 0;
+	SEQUENCE_CHILD : DINT := 1;
+	PARALLEL_CHILD : DINT := 2;
+	WAIT_CONDITION : DINT := 3;
+	COMPOSITE_CONDITION : DINT := 4;
+	NOT_CONDITION : DINT := 5;
+	FOR_BODY : DINT := 6;
+	PICK_CONDITION : DINT := 7;
+	PICK_ACTIVITY : DINT := 8;
+	PICK_BORROWED_CONDITION : DINT := 9;
+	PICK_MIXED_ACTIVITY : DINT := 10;
+	WHILE_BODY : DINT := 11;
+	WHILE_CONDITION : DINT := 12;
+	CATCH_RECOVERY : DINT := 13;
+	TRY_CATCH_ACTIVITY : DINT := 14;
+	TRY_ACTIVITY : DINT := 15;
+	IF_TRUE : DINT := 16;
+	IF_CONDITION : DINT := 17;
+	IF_FALSE : DINT := 18;
+END_VAR
+VAR
+	probes : ARRAY [0..ATTACHMENT_PROBE_COUNT - 1] OF TOF_Core.IObject;
+	probeLabels : ARRAY [0..ATTACHMENT_PROBE_COUNT - 1] OF WSTRING := [
+		"Workflow.SetRootActivity root",
+		"SequenceActivity.AddChildActivity child",
+		"ParallelActivity.AddChildActivity child",
+		"WaitConditionActivity.Configure condition",
+		"CompositeCondition.AddChildCondition condition",
+		"NotCondition.Configure condition",
+		"ForActivity.Configure body",
+		"WaitAndPickActivity.AddBranch owned condition",
+		"WaitAndPickActivity.AddBranch activity",
+		"WaitAndPickActivity.AddBranch borrowed condition",
+		"WaitAndPickActivity.AddBranch activity with borrowed condition",
+		"WhileActivity.Configure body",
+		"WhileActivity.Configure condition",
+		"CatchActivity.Configure recovery activity",
+		"TryCatchActivity.Configure catch activity",
+		"TryCatchActivity.Configure try activity",
+		"IfElseActivity.Configure true activity",
+		"IfElseActivity.Configure condition",
+		"IfElseActivity.Configure false activity"
+	];
+	exitsAfterClear : ARRAY [0..ATTACHMENT_PROBE_COUNT - 1] OF DINT;
+	i : DINT;
+	expectedExits : DINT;
+	allProbesAlive : BOOL := TRUE;
+	cleanupCompleted : BOOL;
+	rolesFound : BOOL := TRUE;
+	exceptionCode : __SYSTEM.ExceptionCode;
+	setupException : TOF_Core.IException;
+	element : TOF_Workflow.IWorkflowElement;
+	sequence : TOF_Workflow.ISequenceActivity;
+	parallel : TOF_Workflow.IParallelActivity;
+	waitActivity : TOF_Workflow.IWaitConditionActivity;
+	composite : TOF_Workflow.ICompositeCondition;
+	notCondition : TOF_Workflow.INotCondition;
+	forActivity : TOF_Workflow.IForActivity;
+	waitAndPick : TOF_Workflow.IWaitAndPickActivity;
+	catchActivity : TOF_Workflow.ICatchActivity;
+	whileActivity : TOF_Workflow.IWhileActivity;
+	tryCatchActivity : TOF_Workflow.ITryCatchActivity;
+	ifElseActivity : TOF_Workflow.IIfElseActivity;
+	activity : POINTER TO WorkflowContractActivity;
+	falseActivity : POINTER TO WorkflowContractActivity;
+	condition : POINTER TO WorkflowOwnershipConditionProbe;
+	catchCandidate : POINTER TO RecoveryCatchTestActivity;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Owner.Clear();
+_StaticExitCount := 0;
+
+FOR i := 0 TO ATTACHMENT_PROBE_COUNT - 1 DO
+	_AttachmentProbeExits[i] := 0;
+END_FOR
+
+_StaticWhileCondition.BindExitCounter(exitCounter := _StaticExitCount);
+_StaticTryActivity.exitCount REF= _StaticExitCount;
+_StaticIfCondition.BindExitCounter(exitCounter := _StaticExitCount);
+_StaticIfFalse.exitCount REF= _StaticExitCount;
+
+__TRY
+	// Static children are borrowed by persistent static parents for this lifetime control.
+	_StaticWhile.Configure(condition := _StaticWhileCondition, body := 0);
+	_StaticTryCatch.Configure(tryActivity := _StaticTryActivity, catchActivity := 0);
+	_StaticIfElse.Configure(condition := _StaticIfCondition, trueActivity := 0, falseActivity := _StaticIfFalse);
+
+	// Factory-owned parents keep the probe lifetime checks independent of parent ownership.
+	element := TOF_Workflow.WorkflowElementFactory.CreateElement(
+		typeName := 'TOF_Workflow.SequenceActivity', workflow := _Owner
+	);
+	rolesFound := __QUERYINTERFACE(element, sequence) AND_THEN rolesFound;
+	element := TOF_Workflow.WorkflowElementFactory.CreateElement(
+		typeName := 'TOF_Workflow.ParallelActivity', workflow := _Owner
+	);
+	rolesFound := __QUERYINTERFACE(element, parallel) AND_THEN rolesFound;
+	element := TOF_Workflow.WorkflowElementFactory.CreateElement(
+		typeName := 'TOF_Workflow.WaitConditionActivity', workflow := _Owner
+	);
+	rolesFound := __QUERYINTERFACE(element, waitActivity) AND_THEN rolesFound;
+	element := TOF_Workflow.WorkflowElementFactory.CreateElement(
+		typeName := 'TOF_Workflow.CompositeCondition', workflow := _Owner
+	);
+	rolesFound := __QUERYINTERFACE(element, composite) AND_THEN rolesFound;
+	element := TOF_Workflow.WorkflowElementFactory.CreateElement(
+		typeName := 'TOF_Workflow.NotCondition', workflow := _Owner
+	);
+	rolesFound := __QUERYINTERFACE(element, notCondition) AND_THEN rolesFound;
+	element := TOF_Workflow.WorkflowElementFactory.CreateElement(
+		typeName := 'TOF_Workflow.ForActivity', workflow := _Owner
+	);
+	rolesFound := __QUERYINTERFACE(element, forActivity) AND_THEN rolesFound;
+	element := TOF_Workflow.WorkflowElementFactory.CreateElement(
+		typeName := 'TOF_Workflow.WaitAndPickActivity', workflow := _Owner
+	);
+	rolesFound := __QUERYINTERFACE(element, waitAndPick) AND_THEN rolesFound;
+	element := TOF_Workflow.WorkflowElementFactory.CreateElement(
+		typeName := 'TOF_Workflow.CatchActivity', workflow := _Owner
+	);
+	rolesFound := __QUERYINTERFACE(element, catchActivity) AND_THEN rolesFound;
+	element := TOF_Workflow.WorkflowElementFactory.CreateElement(
+		typeName := 'TOF_Workflow.WhileActivity', workflow := _Owner
+	);
+	rolesFound := __QUERYINTERFACE(element, whileActivity) AND_THEN rolesFound;
+	element := TOF_Workflow.WorkflowElementFactory.CreateElement(
+		typeName := 'TOF_Workflow.TryCatchActivity', workflow := _Owner
+	);
+	rolesFound := __QUERYINTERFACE(element, tryCatchActivity) AND_THEN rolesFound;
+	element := TOF_Workflow.WorkflowElementFactory.CreateElement(
+		typeName := 'TOF_Workflow.IfElseActivity', workflow := _Owner
+	);
+	rolesFound := __QUERYINTERFACE(element, ifElseActivity) AND_THEN rolesFound;
+
+	IF rolesFound THEN
+		activity := createActivityProbe(
+			workflow := _Owner,
+			trackedProbe := probes[SEQUENCE_CHILD],
+			exitCount := _AttachmentProbeExits[SEQUENCE_CHILD]
+		);
+		sequence.AddChildActivity(activity := activity^, transferOwnership := TRUE);
+
+		activity := createActivityProbe(
+			workflow := _Owner,
+			trackedProbe := probes[PARALLEL_CHILD],
+			exitCount := _AttachmentProbeExits[PARALLEL_CHILD]
+		);
+		parallel.AddChildActivity(activity := activity^, transferOwnership := TRUE);
+
+		condition := createConditionProbe(
+			workflow := _Owner,
+			trackedProbe := probes[WAIT_CONDITION],
+			exitCount := _AttachmentProbeExits[WAIT_CONDITION]
+		);
+		waitActivity.Configure(condition := condition^, transferOwnership := TRUE);
+
+		condition := createConditionProbe(
+			workflow := _Owner,
+			trackedProbe := probes[COMPOSITE_CONDITION],
+			exitCount := _AttachmentProbeExits[COMPOSITE_CONDITION]
+		);
+		composite.AddChildCondition(condition := condition^, transferOwnership := TRUE);
+
+		condition := createConditionProbe(
+			workflow := _Owner,
+			trackedProbe := probes[NOT_CONDITION],
+			exitCount := _AttachmentProbeExits[NOT_CONDITION]
+		);
+		notCondition.Configure(condition := condition^, transferOwnership := TRUE);
+
+		activity := createActivityProbe(
+			workflow := _Owner,
+			trackedProbe := probes[FOR_BODY],
+			exitCount := _AttachmentProbeExits[FOR_BODY]
+		);
+		forActivity.Configure(body := activity^, startValue := 1, endValue := 1, step := 1, transferBodyOwnership := TRUE);
+
+		condition := createConditionProbe(
+			workflow := _Owner,
+			trackedProbe := probes[PICK_CONDITION],
+			exitCount := _AttachmentProbeExits[PICK_CONDITION]
+		);
+		activity := createActivityProbe(
+			workflow := _Owner,
+			trackedProbe := probes[PICK_ACTIVITY],
+			exitCount := _AttachmentProbeExits[PICK_ACTIVITY]
+		);
+		waitAndPick.AddBranch(
+			condition := condition^,
+			activity := activity^,
+			transferConditionOwnership := TRUE,
+			transferActivityOwnership := TRUE
+		);
+		condition := createConditionProbe(
+			workflow := _Owner,
+			trackedProbe := probes[PICK_BORROWED_CONDITION],
+			exitCount := _AttachmentProbeExits[PICK_BORROWED_CONDITION]
+		);
+		activity := createActivityProbe(
+			workflow := _Owner,
+			trackedProbe := probes[PICK_MIXED_ACTIVITY],
+			exitCount := _AttachmentProbeExits[PICK_MIXED_ACTIVITY]
+		);
+		waitAndPick.AddBranch(
+			condition := condition^,
+			activity := activity^,
+			transferConditionOwnership := FALSE,
+			transferActivityOwnership := TRUE
+		);
+
+		activity := createActivityProbe(
+			workflow := _Owner,
+			trackedProbe := probes[WHILE_BODY],
+			exitCount := _AttachmentProbeExits[WHILE_BODY]
+		);
+		condition := createConditionProbe(
+			workflow := _Owner,
+			trackedProbe := probes[WHILE_CONDITION],
+			exitCount := _AttachmentProbeExits[WHILE_CONDITION]
+		);
+		whileActivity.Configure(
+			condition := condition^, body := activity^, transferConditionOwnership := TRUE, transferBodyOwnership := TRUE
+		);
+
+		activity := createActivityProbe(
+			workflow := _Owner,
+			trackedProbe := probes[CATCH_RECOVERY],
+			exitCount := _AttachmentProbeExits[CATCH_RECOVERY]
+		);
+		catchActivity.Configure(recoveryActivity := activity^, transferOwnership := TRUE);
+
+		catchCandidate := __NEW(RecoveryCatchTestActivity(workflow := _Owner));
+		TOF_Core.DynamicMemoryManager.EnsureAllocated(address := catchCandidate);
+		probes[TRY_CATCH_ACTIVITY] := catchCandidate^;
+		catchCandidate^.BindExitCounter(exitCounter := _AttachmentProbeExits[TRY_CATCH_ACTIVITY]);
+		activity := createActivityProbe(
+			workflow := _Owner,
+			trackedProbe := probes[TRY_ACTIVITY],
+			exitCount := _AttachmentProbeExits[TRY_ACTIVITY]
+		);
+		tryCatchActivity.Configure(
+			tryActivity := activity^,
+			catchActivity := catchCandidate^,
+			transferTryActivityOwnership := TRUE,
+			transferCatchActivityOwnership := TRUE
+		);
+
+		condition := createConditionProbe(
+			workflow := _Owner,
+			trackedProbe := probes[IF_CONDITION],
+			exitCount := _AttachmentProbeExits[IF_CONDITION]
+		);
+		activity := createActivityProbe(
+			workflow := _Owner,
+			trackedProbe := probes[IF_TRUE],
+			exitCount := _AttachmentProbeExits[IF_TRUE]
+		);
+		falseActivity := createActivityProbe(
+			workflow := _Owner,
+			trackedProbe := probes[IF_FALSE],
+			exitCount := _AttachmentProbeExits[IF_FALSE]
+		);
+		ifElseActivity.Configure(
+			condition := condition^,
+			trueActivity := activity^,
+			falseActivity := falseActivity^,
+			transferConditionOwnership := TRUE,
+			transferTrueActivityOwnership := TRUE,
+			transferFalseActivityOwnership := TRUE
+		);
+
+		activity := createActivityProbe(
+			workflow := _Owner,
+			trackedProbe := probes[ROOT],
+			exitCount := _AttachmentProbeExits[ROOT]
+		);
+		_Owner.SetRootActivity(rootActivity := activity^, transferOwnership := TRUE);
+	END_IF
+__CATCH(exceptionCode)
+	setupException := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+__ENDTRY
+
+FOR i := 0 TO ATTACHMENT_PROBE_COUNT - 1 DO
+	allProbesAlive := allProbesAlive AND_THEN _AttachmentProbeExits[i] = 0;
+END_FOR
+
+_Owner.Clear();
+exitsAfterClear := _AttachmentProbeExits;
+cleanupCompleted := releaseUnregisteredProbes(probes := probes, exitCounts := _AttachmentProbeExits);
+
+Assert.ThatBool(actual := cleanupCompleted, message := "Caller cleanup must release every unregistered probe").IsTrue();
+
+IF setupException <> 0 THEN
+	TOF_Core.ExceptionManager.Throw(exception := setupException);
+	RETURN;
+END_IF
+
+Assert.ThatBool(actual := rolesFound, message := "Factory must return each parent interface").IsTrue();
+
+IF NOT rolesFound THEN
+	RETURN;
+END_IF
+
+Assert.ThatBool(actual := allProbesAlive, message := "Every attachment probe must survive until Clear").IsTrue();
+Assert.ThatDInt(actual := _StaticExitCount, message := "Static children must survive Clear").IsEqualTo(expected := 0);
+
+FOR i := 0 TO ATTACHMENT_PROBE_COUNT - 1 DO
+	expectedExits := SEL(i = PICK_BORROWED_CONDITION, 1, 0);
+	Assert.ThatDInt(
+		actual := exitsAfterClear[i],
+		message := TOF_Core.WideStrings.Concat255(probeLabels[i], " exit count after Clear")
+	).IsEqualTo(expected := expectedExits);
+END_FOR]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="testInvalidOwnershipRejections" Id="{f5e486e7-bb9a-4ac9-b985-b557ad72eebd}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Verifies rejection of invalid ownership transfers without premature destruction or graph mutation. *)
+METHOD PRIVATE testInvalidOwnershipRejections
+VAR
+	catchAct : POINTER TO RecoveryCatchTestActivity;
+	seq1 : POINTER TO TOF_Workflow.SequenceActivity;
+	seq2 : POINTER TO TOF_Workflow.SequenceActivity;
+	attachedChild : POINTER TO WorkflowContractActivity;
+	outerSeq : POINTER TO TOF_Workflow.SequenceActivity;
+	innerSeq : POINTER TO TOF_Workflow.SequenceActivity;
+	runningRoot : POINTER TO WorkflowContractActivity;
+	candidateRoot : POINTER TO WorkflowContractActivity;
+	activeRoot : TOF_Workflow.IActivity;
+	currentRoot : TOF_Workflow.IActivity;
+	candidateExitsAfterClear : DINT;
+	currentRecovery : TOF_Workflow.IActivity;
+	exceptionCode : __SYSTEM.ExceptionCode;
+	exception : TOF_Core.IException;
+	configException : TOF_Workflow.IWorkflowConfigurationException;
+	attachmentException : TOF_Workflow.IWorkflowAttachmentException;
+	argException : TOF_Core.IArgumentNotSpecifiedException;
+	rejected : BOOL;
+	rejectedBusy : BOOL;
+	rejectedSuspended : BOOL;
+	stepCount : DINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Owner.Clear();
+_ExitCount := 0;
+_SecondaryExitCount := 0;
+
+// 1. transferOwnership := TRUE with 0 on mandatory slot -> IWorkflowConfigurationException.
+rejected := FALSE;
+__TRY
+	_Owner.SetRootActivity(rootActivity := 0, transferOwnership := TRUE);
+__CATCH(exceptionCode)
+	exception := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejected := exception <> 0 AND_THEN __QUERYINTERFACE(exception, configException);
+__ENDTRY
+Assert.ThatBool(
+	actual := rejected,
+	message := "SetRootActivity(0, transferOwnership := TRUE) must throw IWorkflowConfigurationException"
+).IsTrue();
+
+// 2. transferOwnership := TRUE with 0 on optional slot -> IWorkflowConfigurationException.
+catchAct := __NEW(RecoveryCatchTestActivity(workflow := _Owner));
+TOF_Core.DynamicMemoryManager.EnsureAllocated(address := catchAct);
+
+rejected := FALSE;
+__TRY
+	catchAct^.Configure(recoveryActivity := 0, transferOwnership := TRUE);
+__CATCH(exceptionCode)
+	exception := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejected := exception <> 0 AND_THEN __QUERYINTERFACE(exception, configException);
+__ENDTRY
+currentRecovery := catchAct^.RecoveryActivity;
+Assert.ThatBool(
+	actual := rejected AND_THEN currentRecovery = 0,
+	message := "CatchActivity.Configure(0, transferOwnership := TRUE) must throw IWorkflowConfigurationException"
+).IsTrue();
+__DELETE(catchAct);
+
+// 3. Contrast: transferOwnership := FALSE with 0 on mandatory slot -> IArgumentNotSpecifiedException.
+seq1 := __NEW(TOF_Workflow.SequenceActivity(workflow := _Owner));
+TOF_Core.DynamicMemoryManager.EnsureAllocated(address := seq1);
+
+rejected := FALSE;
+__TRY
+	seq1^.AddChildActivity(activity := 0, transferOwnership := FALSE);
+__CATCH(exceptionCode)
+	exception := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejected := exception <> 0 AND_THEN __QUERYINTERFACE(exception, argException);
+__ENDTRY
+Assert.ThatBool(
+	actual := rejected AND_THEN seq1^.ChildCount = 0,
+	message := "AddChildActivity(0, transferOwnership := FALSE) must throw IArgumentNotSpecifiedException"
+).IsTrue();
+
+// 4. transferOwnership := TRUE with static elements (including same static root) -> IWorkflowConfigurationException.
+_Owner.SetRootActivity(rootActivity := _StaticRoot, transferOwnership := FALSE);
+
+rejected := FALSE;
+__TRY
+	_Owner.SetRootActivity(rootActivity := _StaticRoot, transferOwnership := TRUE);
+__CATCH(exceptionCode)
+	exception := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejected := exception <> 0 AND_THEN __QUERYINTERFACE(exception, configException);
+__ENDTRY
+currentRoot := _Owner.RootActivity;
+Assert.ThatBool(
+	actual := rejected AND_THEN currentRoot <> 0 AND_THEN currentRoot.SelfAddress = _StaticRoot.SelfAddress,
+	message := "SetRootActivity on static root with transferOwnership := TRUE must reject and keep current root"
+).IsTrue();
+
+rejected := FALSE;
+__TRY
+	seq1^.AddChildActivity(activity := _StaticUnattached, transferOwnership := TRUE);
+__CATCH(exceptionCode)
+	exception := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejected := exception <> 0 AND_THEN __QUERYINTERFACE(exception, configException);
+__ENDTRY
+Assert.ThatBool(
+	actual := rejected AND_THEN seq1^.ChildCount = 0,
+	message := "AddChildActivity on static element with transferOwnership := TRUE must reject without mutation"
+).IsTrue();
+
+// 5. Already-attached dynamic child -> IWorkflowAttachmentException, not destroyed, target unchanged.
+seq2 := __NEW(TOF_Workflow.SequenceActivity(workflow := _Owner));
+TOF_Core.DynamicMemoryManager.EnsureAllocated(address := seq2);
+
+attachedChild := __NEW(WorkflowContractActivity(workflow := _Owner));
+TOF_Core.DynamicMemoryManager.EnsureAllocated(address := attachedChild);
+attachedChild^.exitCount REF= _ExitCount;
+
+seq1^.AddChildActivity(activity := attachedChild^, transferOwnership := TRUE);
+
+rejected := FALSE;
+__TRY
+	seq2^.AddChildActivity(activity := attachedChild^, transferOwnership := TRUE);
+__CATCH(exceptionCode)
+	exception := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejected := exception <> 0 AND_THEN __QUERYINTERFACE(exception, attachmentException);
+__ENDTRY
+Assert.ThatBool(
+	actual := rejected AND_THEN _ExitCount = 0 AND_THEN seq2^.ChildCount = 0,
+	message := "Already-attached dynamic child must reject with IWorkflowAttachmentException without destruction"
+).IsTrue();
+
+__DELETE(seq2);
+__DELETE(seq1);
+_Owner.Clear();
+Assert.ThatDInt(
+	actual := _ExitCount,
+	message := "Attached dynamic child must be destroyed once when workflow clears"
+).IsEqualTo(expected := 1);
+
+// 6. Cycle rejection -> IWorkflowAttachmentException, not destroyed, graph unchanged.
+outerSeq := __NEW(TOF_Workflow.SequenceActivity(workflow := _Owner));
+TOF_Core.DynamicMemoryManager.EnsureAllocated(address := outerSeq);
+
+innerSeq := __NEW(TOF_Workflow.SequenceActivity(workflow := _Owner));
+TOF_Core.DynamicMemoryManager.EnsureAllocated(address := innerSeq);
+
+outerSeq^.AddChildActivity(activity := innerSeq^, transferOwnership := FALSE);
+
+rejected := FALSE;
+__TRY
+	innerSeq^.AddChildActivity(activity := outerSeq^, transferOwnership := TRUE);
+__CATCH(exceptionCode)
+	exception := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejected := exception <> 0 AND_THEN __QUERYINTERFACE(exception, attachmentException);
+__ENDTRY
+Assert.ThatBool(
+	actual := rejected AND_THEN innerSeq^.ChildCount = 0,
+	message := "Cyclic attachment with transferOwnership := TRUE must reject with IWorkflowAttachmentException"
+).IsTrue();
+
+__DELETE(innerSeq);
+
+IF rejected THEN
+	__DELETE(outerSeq);
+END_IF
+
+_Owner.Clear();
+
+// 7. SetRootActivity with transferOwnership := TRUE while Busy or PASSIVE_SUSPENDED -> rejected without release.
+_ExitCount := 0;
+_SecondaryExitCount := 0;
+
+runningRoot := __NEW(WorkflowContractActivity(workflow := _Owner));
+TOF_Core.DynamicMemoryManager.EnsureAllocated(address := runningRoot);
+runningRoot^.completeRunning := FALSE;
+runningRoot^.exitCount REF= _ExitCount;
+activeRoot := runningRoot^;
+_Owner.SetRootActivity(rootActivity := activeRoot, transferOwnership := TRUE);
+
+candidateRoot := __NEW(WorkflowContractActivity(workflow := _Owner));
+TOF_Core.DynamicMemoryManager.EnsureAllocated(address := candidateRoot);
+candidateRoot^.exitCount REF= _SecondaryExitCount;
+
+Assert.ThatBool(actual := _Owner.RequestStart(), message := "Running root must accept RequestStart").IsTrue();
+
+rejectedBusy := FALSE;
+__TRY
+	_Owner.SetRootActivity(rootActivity := candidateRoot^, transferOwnership := TRUE);
+__CATCH(exceptionCode)
+	exception := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejectedBusy := exception <> 0 AND_THEN __QUERYINTERFACE(exception, configException);
+__ENDTRY
+
+currentRoot := _Owner.RootActivity;
+Assert.ThatBool(
+	actual := rejectedBusy
+		AND_THEN _SecondaryExitCount = 0
+		AND_THEN _ExitCount = 0
+		AND_THEN currentRoot = activeRoot,
+	message := "SetRootActivity while Busy must reject without destroying candidate or changing root"
+).IsTrue();
+
+// Busy rejection must leave both the active root and the candidate live for the suspended case.
+IF rejectedBusy AND_THEN _SecondaryExitCount = 0 AND_THEN _ExitCount = 0 AND_THEN currentRoot = activeRoot THEN
+	Assert.ThatBool(actual := _Owner.RequestSuspend(), message := "Running workflow must accept RequestSuspend").IsTrue();
+	stepCount := 0;
+
+	WHILE _Owner.Busy AND_THEN stepCount < 10 DO
+		stepCount := stepCount + 1;
+		_Owner.Execute();
+	END_WHILE
+
+	Assert.ThatBool(
+		actual := _Owner.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_SUSPENDED,
+		message := "Workflow must reach PASSIVE_SUSPENDED before testing suspended SetRootActivity rejection"
+	).IsTrue();
+
+	rejectedSuspended := FALSE;
+	__TRY
+		_Owner.SetRootActivity(rootActivity := candidateRoot^, transferOwnership := TRUE);
+	__CATCH(exceptionCode)
+		exception := TOF_Core.ExceptionManager.GetLastException(
+			exceptionCode := exceptionCode,
+			catchPointNamespaceName := NamespaceName,
+			catchPointPOUName := __POUNAME(),
+			catchPointPosition := __POSITION()
+		);
+		rejectedSuspended := exception <> 0 AND_THEN __QUERYINTERFACE(exception, configException);
+	__ENDTRY
+
+	currentRoot := _Owner.RootActivity;
+	Assert.ThatBool(
+		actual := rejectedSuspended
+			AND_THEN _SecondaryExitCount = 0
+			AND_THEN _ExitCount = 0
+			AND_THEN currentRoot = activeRoot,
+		message := "SetRootActivity while PASSIVE_SUSPENDED must reject without destroying candidate or changing root"
+	).IsTrue();
+END_IF
+
+_Owner.Clear();
+candidateExitsAfterClear := _SecondaryExitCount;
+
+IF candidateExitsAfterClear = 0 THEN
+	__DELETE(candidateRoot);
+END_IF
+
+Assert.ThatDInt(
+	actual := _ExitCount,
+	message := "Original running root must exit once on Workflow.Clear"
+).IsEqualTo(expected := 1);
+Assert.ThatBool(
+	actual := rejectedBusy AND_THEN rejectedSuspended AND_THEN candidateExitsAfterClear = 0,
+	message := "The candidate must survive both rejections and remain caller-owned after Clear"
+).IsTrue();
+
+Assert.ThatDInt(
+	actual := _SecondaryExitCount,
+	message := "Rejected candidate root must exit once when deleted by caller"
+).IsEqualTo(expected := 1);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="testIdempotentTransferAndInitFailure" Id="{41281731-2d04-4ad4-be8d-9a6f75099b30}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Verifies idempotent repeat transfer, factory pre-registration, and SetRootActivity variable-init rollback. *)
+METHOD PRIVATE testIdempotentTransferAndInitFailure
+VAR
+	factoryElement : TOF_Workflow.IWorkflowElement;
+	factoryActivity : TOF_Workflow.IActivity;
+	dynRoot : POINTER TO WorkflowContractActivity;
+	initFailRoot : POINTER TO WorkflowContractActivity;
+	currentRoot : TOF_Workflow.IActivity;
+	exceptionCode : __SYSTEM.ExceptionCode;
+	exception : TOF_Core.IException;
+	standardException : TOF_Core.IStandardException;
+	initFailed : BOOL;
+	isActivity : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Owner.Clear();
+_FailingInitWorkflow.Clear();
+_ExitCount := 0;
+
+// 1. Pre-registered factory element passed with transferOwnership := TRUE succeeds without duplicate release.
+factoryElement := TOF_Workflow.WorkflowElementFactory.CreateElement(
+	typeName := TOF_Core.Strings.Concat255(TOF_Workflow.WorkflowElementFactory.NamespaceName, '.AssignVariableActivity'),
+	workflow := _Owner,
+	factory := 0
+);
+isActivity := factoryElement <> 0 AND_THEN __QUERYINTERFACE(factoryElement, factoryActivity);
+Assert.ThatBool(
+	actual := isActivity,
+	message := "WorkflowElementFactory must create a dynamic AssignVariableActivity"
+).IsTrue();
+
+IF isActivity THEN
+	_Owner.SetRootActivity(rootActivity := factoryActivity, transferOwnership := TRUE);
+	currentRoot := _Owner.RootActivity;
+	Assert.ThatBool(
+		actual := currentRoot <> 0 AND_THEN currentRoot.SelfAddress = factoryActivity.SelfAddress,
+		message := "Factory-created element must be accepted with transferOwnership := TRUE"
+	).IsTrue();
+END_IF
+
+_Owner.Clear();
+
+// 2. Repeat SetRootActivity with transferOwnership := TRUE when idle, and FALSE as no-op even while Busy.
+dynRoot := __NEW(WorkflowContractActivity(workflow := _Owner));
+TOF_Core.DynamicMemoryManager.EnsureAllocated(address := dynRoot);
+dynRoot^.completeRunning := FALSE;
+dynRoot^.exitCount REF= _ExitCount;
+
+_Owner.SetRootActivity(rootActivity := dynRoot^, transferOwnership := TRUE);
+_Owner.SetRootActivity(rootActivity := dynRoot^, transferOwnership := TRUE);
+_Owner.SetRootActivity(rootActivity := dynRoot^, transferOwnership := FALSE);
+
+Assert.ThatBool(actual := _Owner.RequestStart(), message := "Workflow must start before Busy no-op check").IsTrue();
+_Owner.SetRootActivity(rootActivity := dynRoot^, transferOwnership := FALSE);
+
+Assert.ThatDInt(
+	actual := _ExitCount,
+	message := "Idempotent repeat SetRootActivity must not destroy the root prematurely"
+).IsEqualTo(expected := 0);
+
+_Owner.Clear();
+Assert.ThatDInt(
+	actual := _ExitCount,
+	message := "Idempotent repeat SetRootActivity must destroy the root exactly once on Clear"
+).IsEqualTo(expected := 1);
+
+// 3. First SetRootActivity with OnInitializeVariables failure keeps dynamic root owned and rolls back variables.
+_ExitCount := 0;
+_FailingInitWorkflow.throwInitialization := TRUE;
+
+initFailRoot := __NEW(WorkflowContractActivity(workflow := _FailingInitWorkflow));
+TOF_Core.DynamicMemoryManager.EnsureAllocated(address := initFailRoot);
+initFailRoot^.exitCount REF= _ExitCount;
+
+initFailed := FALSE;
+__TRY
+	_FailingInitWorkflow.SetRootActivity(rootActivity := initFailRoot^, transferOwnership := TRUE);
+__CATCH(exceptionCode)
+	exception := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	initFailed := exception <> 0 AND_THEN __QUERYINTERFACE(exception, standardException);
+__ENDTRY
+
+currentRoot := _FailingInitWorkflow.RootActivity;
+Assert.ThatBool(
+	actual := initFailed
+		AND_THEN currentRoot = 0
+		AND_THEN NOT _FailingInitWorkflow.Configured
+		AND_THEN _FailingInitWorkflow.VariableCount = 0
+		AND_THEN _ExitCount = 0,
+	message := "Failed OnInitializeVariables must roll back variables, keep root unset, and retain dynamic root"
+).IsTrue();
+
+_FailingInitWorkflow.Clear();
+Assert.ThatDInt(
+	actual := _ExitCount,
+	message := "Dynamic root transferred before failed OnInitializeVariables must exit once on Clear"
+).IsEqualTo(expected := 1);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="testCustomCompositeOwnershipTransfer" Id="{d508e416-7141-492b-9847-41dc6036ba57}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Verifies protected ownership transfer helpers on custom composite activity and condition probes. *)
+METHOD PRIVATE testCustomCompositeOwnershipTransfer
+VAR CONSTANT
+	CUSTOM_COMPOSITE : DINT := 0;
+	CUSTOM_CHILD : DINT := 1;
+	OUTER_CONDITION : DINT := 2;
+	INNER_CONDITION : DINT := 3;
+	ACTIVITY_RECEIVER : DINT := 4;
+	CONDITION_RECEIVER : DINT := 5;
+	FOREIGN_ACTIVITY : DINT := 6;
+	FOREIGN_CONDITION : DINT := 7;
+END_VAR
+VAR
+	probes : ARRAY [0..ATTACHMENT_PROBE_COUNT - 1] OF TOF_Core.IObject;
+	exitsAfterClear : ARRAY [0..ATTACHMENT_PROBE_COUNT - 1] OF DINT;
+	i : DINT;
+	setupException : TOF_Core.IException;
+	cleanupCompleted : BOOL;
+
+	element : TOF_Workflow.IWorkflowElement;
+	sequenceAct : TOF_Workflow.ISequenceActivity;
+	waitAct : TOF_Workflow.IWaitConditionActivity;
+	rolesFound : BOOL;
+
+	customComposite : POINTER TO WorkflowExclusiveCompositeProbe;
+	customChild : POINTER TO WorkflowContractActivity;
+	outerCond : POINTER TO WorkflowOwnershipConditionProbe;
+	innerCond : POINTER TO WorkflowOwnershipConditionProbe;
+	probeAct : POINTER TO WorkflowExclusiveCompositeProbe;
+	probeCond : POINTER TO WorkflowOwnershipConditionProbe;
+	foreignAct : POINTER TO WorkflowContractActivity;
+	foreignCond : POINTER TO WorkflowOwnershipConditionProbe;
+	attachedChild : TOF_Workflow.IActivity;
+	attachedInner : TOF_Workflow.ICondition;
+
+	exceptionCode : __SYSTEM.ExceptionCode;
+	exception : TOF_Core.IException;
+	configException : TOF_Workflow.IWorkflowConfigurationException;
+	attachmentException : TOF_Workflow.IWorkflowAttachmentException;
+	rejected : BOOL;
+	rejectedForeignAct : BOOL;
+	rejectedForeignCond : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Owner.Clear();
+_Rejector.Clear();
+
+FOR i := 0 TO ATTACHMENT_PROBE_COUNT - 1 DO
+	_AttachmentProbeExits[i] := 0;
+END_FOR
+
+__TRY
+	element := TOF_Workflow.WorkflowElementFactory.CreateElement(
+		typeName := 'TOF_Workflow.SequenceActivity', workflow := _Owner
+	);
+	rolesFound := __QUERYINTERFACE(element, sequenceAct);
+	element := TOF_Workflow.WorkflowElementFactory.CreateElement(
+		typeName := 'TOF_Workflow.WaitConditionActivity', workflow := _Owner
+	);
+	rolesFound := __QUERYINTERFACE(element, waitAct) AND_THEN rolesFound;
+
+	IF rolesFound THEN
+		// Acceptance of custom activity and condition children.
+		customComposite := __NEW(WorkflowExclusiveCompositeProbe(workflow := _Owner));
+		TOF_Core.DynamicMemoryManager.EnsureAllocated(address := customComposite);
+		probes[CUSTOM_COMPOSITE] := customComposite^;
+		customComposite^.BindExitCounter(exitCounter := _AttachmentProbeExits[CUSTOM_COMPOSITE]);
+		customChild := createActivityProbe(
+			workflow := _Owner, trackedProbe := probes[CUSTOM_CHILD], exitCount := _AttachmentProbeExits[CUSTOM_CHILD]
+		);
+
+		customComposite^.SetChild(child := customChild^, transferOwnership := TRUE);
+		sequenceAct.AddChildActivity(activity := customComposite^, transferOwnership := TRUE);
+
+		outerCond := createConditionProbe(
+			workflow := _Owner, trackedProbe := probes[OUTER_CONDITION], exitCount := _AttachmentProbeExits[OUTER_CONDITION]
+		);
+		innerCond := createConditionProbe(
+			workflow := _Owner, trackedProbe := probes[INNER_CONDITION], exitCount := _AttachmentProbeExits[INNER_CONDITION]
+		);
+
+		outerCond^.ConfigureInner(condition := innerCond^, transferOwnership := TRUE);
+		waitAct.Configure(condition := outerCond^, transferOwnership := TRUE);
+		sequenceAct.AddChildActivity(activity := waitAct);
+		_Owner.SetRootActivity(rootActivity := sequenceAct);
+
+		IF _AttachmentProbeExits[CUSTOM_COMPOSITE] = 0 AND_THEN _AttachmentProbeExits[CUSTOM_CHILD] = 0
+			AND_THEN _AttachmentProbeExits[OUTER_CONDITION] = 0 AND_THEN _AttachmentProbeExits[INNER_CONDITION] = 0
+		THEN
+			attachedChild := customComposite^.Child;
+			attachedInner := outerCond^.InnerCondition;
+			Assert.ThatBool(
+				actual := attachedChild <> 0
+					AND_THEN attachedChild.SelfAddress = customChild^.SelfAddress
+					AND_THEN attachedInner <> 0
+					AND_THEN attachedInner.SelfAddress = innerCond^.SelfAddress
+					AND_THEN outerCond^.Configured
+					AND_THEN outerCond^.Evaluate(),
+				message := "Custom composite probes must attach and evaluate transferred dynamic children"
+			).IsTrue();
+		ELSE
+			Assert.ThatBool(actual := FALSE, message := "Custom composite probes must survive until Clear").IsTrue();
+		END_IF
+
+		// Rejection of null, static and foreign candidates by both custom receivers.
+		probeAct := __NEW(WorkflowExclusiveCompositeProbe(workflow := _Owner));
+		TOF_Core.DynamicMemoryManager.EnsureAllocated(address := probeAct);
+		probes[ACTIVITY_RECEIVER] := probeAct^;
+		probeAct^.BindExitCounter(exitCounter := _AttachmentProbeExits[ACTIVITY_RECEIVER]);
+		probeCond := createConditionProbe(
+			workflow := _Owner,
+			trackedProbe := probes[CONDITION_RECEIVER],
+			exitCount := _AttachmentProbeExits[CONDITION_RECEIVER]
+		);
+
+		rejected := FALSE;
+		__TRY
+			probeAct^.SetChild(child := 0, transferOwnership := TRUE);
+		__CATCH(exceptionCode)
+			exception := TOF_Core.ExceptionManager.GetLastException(
+				exceptionCode := exceptionCode,
+				catchPointNamespaceName := NamespaceName,
+				catchPointPOUName := __POUNAME(),
+				catchPointPosition := __POSITION()
+			);
+			rejected := exception <> 0 AND_THEN __QUERYINTERFACE(exception, configException);
+		__ENDTRY
+		attachedChild := probeAct^.Child;
+		Assert.ThatBool(
+			actual := rejected AND_THEN attachedChild = 0,
+			message := "Custom composite SetChild(0, transferOwnership := TRUE) must throw IWorkflowConfigurationException"
+		).IsTrue();
+
+		rejected := FALSE;
+		__TRY
+			probeAct^.SetChild(child := _StaticUnattached, transferOwnership := TRUE);
+		__CATCH(exceptionCode)
+			exception := TOF_Core.ExceptionManager.GetLastException(
+				exceptionCode := exceptionCode,
+				catchPointNamespaceName := NamespaceName,
+				catchPointPOUName := __POUNAME(),
+				catchPointPosition := __POSITION()
+			);
+			rejected := exception <> 0 AND_THEN __QUERYINTERFACE(exception, configException);
+		__ENDTRY
+		attachedChild := probeAct^.Child;
+		Assert.ThatBool(
+			actual := rejected AND_THEN attachedChild = 0,
+			message := "Custom composite SetChild on static activity with transferOwnership := TRUE must reject"
+		).IsTrue();
+
+		rejected := FALSE;
+		__TRY
+			probeCond^.ConfigureInner(condition := 0, transferOwnership := TRUE);
+		__CATCH(exceptionCode)
+			exception := TOF_Core.ExceptionManager.GetLastException(
+				exceptionCode := exceptionCode,
+				catchPointNamespaceName := NamespaceName,
+				catchPointPOUName := __POUNAME(),
+				catchPointPosition := __POSITION()
+			);
+			rejected := exception <> 0 AND_THEN __QUERYINTERFACE(exception, configException);
+		__ENDTRY
+		attachedInner := probeCond^.InnerCondition;
+		Assert.ThatBool(
+			actual := rejected AND_THEN attachedInner = 0,
+			message := "Custom condition ConfigureInner(0, transferOwnership := TRUE) must throw IWorkflowConfigurationException"
+		).IsTrue();
+
+		rejected := FALSE;
+		__TRY
+			probeCond^.ConfigureInner(condition := _StaticCondition, transferOwnership := TRUE);
+		__CATCH(exceptionCode)
+			exception := TOF_Core.ExceptionManager.GetLastException(
+				exceptionCode := exceptionCode,
+				catchPointNamespaceName := NamespaceName,
+				catchPointPOUName := __POUNAME(),
+				catchPointPosition := __POSITION()
+			);
+			rejected := exception <> 0 AND_THEN __QUERYINTERFACE(exception, configException);
+		__ENDTRY
+		attachedInner := probeCond^.InnerCondition;
+		Assert.ThatBool(
+			actual := rejected AND_THEN attachedInner = 0,
+			message := "Custom condition ConfigureInner on static condition with transferOwnership := TRUE must reject"
+		).IsTrue();
+
+		foreignAct := createActivityProbe(
+			workflow := _Rejector,
+			trackedProbe := probes[FOREIGN_ACTIVITY],
+			exitCount := _AttachmentProbeExits[FOREIGN_ACTIVITY]
+		);
+		foreignCond := createConditionProbe(
+			workflow := _Rejector,
+			trackedProbe := probes[FOREIGN_CONDITION],
+			exitCount := _AttachmentProbeExits[FOREIGN_CONDITION]
+		);
+
+		rejectedForeignAct := FALSE;
+		__TRY
+			probeAct^.SetChild(child := foreignAct^, transferOwnership := TRUE);
+		__CATCH(exceptionCode)
+			exception := TOF_Core.ExceptionManager.GetLastException(
+				exceptionCode := exceptionCode,
+				catchPointNamespaceName := NamespaceName,
+				catchPointPOUName := __POUNAME(),
+				catchPointPosition := __POSITION()
+			);
+			rejectedForeignAct := exception <> 0 AND_THEN __QUERYINTERFACE(exception, attachmentException);
+		__ENDTRY
+		attachedChild := probeAct^.Child;
+		Assert.ThatBool(
+			actual := rejectedForeignAct AND_THEN attachedChild = 0 AND_THEN _AttachmentProbeExits[FOREIGN_ACTIVITY] = 0,
+			message := "Custom composite SetChild must reject foreign dynamic activity without destroying it"
+		).IsTrue();
+
+		rejectedForeignCond := FALSE;
+		__TRY
+			probeCond^.ConfigureInner(condition := foreignCond^, transferOwnership := TRUE);
+		__CATCH(exceptionCode)
+			exception := TOF_Core.ExceptionManager.GetLastException(
+				exceptionCode := exceptionCode,
+				catchPointNamespaceName := NamespaceName,
+				catchPointPOUName := __POUNAME(),
+				catchPointPosition := __POSITION()
+			);
+			rejectedForeignCond := exception <> 0 AND_THEN __QUERYINTERFACE(exception, attachmentException);
+		__ENDTRY
+		attachedInner := probeCond^.InnerCondition;
+		Assert.ThatBool(
+			actual := rejectedForeignCond AND_THEN attachedInner = 0 AND_THEN _AttachmentProbeExits[FOREIGN_CONDITION] = 0,
+			message := "Custom condition ConfigureInner must reject foreign dynamic condition without destroying it"
+		).IsTrue();
+	END_IF
+__CATCH(exceptionCode)
+	setupException := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+__ENDTRY
+
+_Owner.Clear();
+_Rejector.Clear();
+exitsAfterClear := _AttachmentProbeExits;
+cleanupCompleted := releaseUnregisteredProbes(probes := probes, exitCounts := _AttachmentProbeExits);
+Assert.ThatBool(actual := cleanupCompleted, message := "Custom probe cleanup must complete").IsTrue();
+
+IF setupException <> 0 THEN
+	TOF_Core.ExceptionManager.Throw(exception := setupException);
+	RETURN;
+END_IF
+
+Assert.ThatBool(actual := rolesFound, message := "Factory must return sequence and wait activity interfaces").IsTrue();
+
+IF NOT rolesFound THEN
+	RETURN;
+END_IF
+
+Assert.ThatBool(
+	actual := exitsAfterClear[CUSTOM_COMPOSITE] = 1 AND_THEN exitsAfterClear[CUSTOM_CHILD] = 1
+		AND_THEN exitsAfterClear[OUTER_CONDITION] = 1 AND_THEN exitsAfterClear[INNER_CONDITION] = 1,
+	message := "Each transferred custom composite probe and child must exit exactly once on Clear"
+).IsTrue();
+Assert.ThatBool(
+	actual := exitsAfterClear[FOREIGN_ACTIVITY] = 0 AND_THEN _AttachmentProbeExits[FOREIGN_ACTIVITY] = 1
+		AND_THEN exitsAfterClear[FOREIGN_CONDITION] = 0 AND_THEN _AttachmentProbeExits[FOREIGN_CONDITION] = 1,
+	message := "Each rejected foreign probe must survive Clear and exit once on caller cleanup"
+).IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="testClearFullCleanupAndRebuild" Id="{61cea922-d1c1-46be-8790-ee5defb1fdd1}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Verifies Workflow.Clear full cleanup and rebuilding a fresh graph afterward. *)
+METHOD PRIVATE testClearFullCleanupAndRebuild
+VAR
+	firstRoot : POINTER TO WorkflowContractActivity;
+	secondRoot : POINTER TO WorkflowContractActivity;
+	currentRoot : TOF_Workflow.IActivity;
+	stepCount : DINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_FailingInitWorkflow.Clear();
+_ExitCount := 0;
+_StaticExitCount := 0;
+_StaticRoot.exitCount REF= _StaticExitCount;
+_FailingInitWorkflow.throwInitialization := FALSE;
+
+firstRoot := __NEW(WorkflowContractActivity(workflow := _FailingInitWorkflow));
+TOF_Core.DynamicMemoryManager.EnsureAllocated(address := firstRoot);
+firstRoot^.completeRunning := TRUE;
+firstRoot^.exitCount REF= _ExitCount;
+
+_FailingInitWorkflow.SetRootActivity(rootActivity := firstRoot^, transferOwnership := TRUE);
+_FailingInitWorkflow.RememberRequestError(message := "Controlled clear diagnostic");
+
+Assert.ThatBool(
+	actual := _FailingInitWorkflow.Configured
+		AND_THEN _FailingInitWorkflow.VariableCount = 1
+		AND_THEN _FailingInitWorkflow.FailError.HasError
+		AND_THEN _ExitCount = 0,
+	message := "Workflow must hold configured root, variable and diagnostic before Clear"
+).IsTrue();
+
+_FailingInitWorkflow.Clear();
+
+currentRoot := _FailingInitWorkflow.RootActivity;
+Assert.ThatBool(
+	actual := currentRoot = 0
+		AND_THEN NOT _FailingInitWorkflow.Configured
+		AND_THEN _FailingInitWorkflow.VariableCount = 0
+		AND_THEN NOT _FailingInitWorkflow.FailError.HasError
+		AND_THEN _ExitCount = 1
+		AND_THEN _StaticExitCount = 0,
+	message := "Clear must reset root, variables and FailError, release dynamic nodes once, and keep static nodes"
+).IsTrue();
+
+// Rebuild a fresh dynamic graph after Clear and verify execution to completion.
+_ExitCount := 0;
+
+secondRoot := __NEW(WorkflowContractActivity(workflow := _FailingInitWorkflow));
+TOF_Core.DynamicMemoryManager.EnsureAllocated(address := secondRoot);
+secondRoot^.completeRunning := TRUE;
+secondRoot^.exitCount REF= _ExitCount;
+
+_FailingInitWorkflow.SetRootActivity(rootActivity := secondRoot^, transferOwnership := TRUE);
+Assert.ThatBool(
+	actual := _FailingInitWorkflow.Configured
+		AND_THEN _FailingInitWorkflow.VariableCount = 1
+		AND_THEN NOT _FailingInitWorkflow.FailError.HasError,
+	message := "Workflow must allow rebuilding a fresh graph and reinitializing variables after Clear"
+).IsTrue();
+
+Assert.ThatBool(
+	actual := _FailingInitWorkflow.RequestStart(),
+	message := "Rebuilt workflow must accept RequestStart"
+).IsTrue();
+
+stepCount := 0;
+
+WHILE _FailingInitWorkflow.Busy AND_THEN stepCount < 10 DO
+	stepCount := stepCount + 1;
+	_FailingInitWorkflow.Execute();
+END_WHILE
+
+Assert.ThatBool(
+	actual := _FailingInitWorkflow.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED,
+	message := "Rebuilt workflow must run to PASSIVE_COMPLETED"
+).IsTrue();
+
+_FailingInitWorkflow.Clear();
+Assert.ThatBool(
+	actual := _ExitCount = 1 AND_THEN NOT _FailingInitWorkflow.Configured,
+	message := "Clearing the rebuilt workflow must release its dynamic root once"
+).IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="testBorrowedRootAdoptionRejection" Id="{156d45e4-7a0f-4ffd-b150-bfa107fd03e6}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* A rejected adoption must leave an installed borrowed root caller-owned. *)
+METHOD PRIVATE testBorrowedRootAdoptionRejection
+VAR
+	root : POINTER TO WorkflowContractActivity;
+	borrowedRoot : TOF_Workflow.IActivity;
+	currentRoot : TOF_Workflow.IActivity;
+	exceptionCode : __SYSTEM.ExceptionCode;
+	exception : TOF_Core.IException;
+	configurationException : TOF_Workflow.IWorkflowConfigurationException;
+	installed : BOOL;
+	invalidSize : BOOL;
+	adoptionAttempted : BOOL;
+	rejected : BOOL;
+	rootPreserved : BOOL;
+	exitsAfterClear : DINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Owner.Clear();
+_ExitCount := 0;
+root := __NEW(WorkflowContractActivity(workflow := _Owner));
+TOF_Core.DynamicMemoryManager.EnsureAllocated(address := root);
+root^.exitCount REF= _ExitCount;
+borrowedRoot := root^;
+
+__TRY
+	_Owner.SetRootActivity(rootActivity := borrowedRoot);
+	currentRoot := _Owner.RootActivity;
+	installed := currentRoot = borrowedRoot;
+
+	root^.reportZeroSize := TRUE;
+	invalidSize := root^.IsDynamicInstance AND_THEN root^.SelfAddress <> 0 AND_THEN root^.SelfSize = 0;
+	adoptionAttempted := TRUE;
+	_Owner.SetRootActivity(rootActivity := borrowedRoot, transferOwnership := TRUE);
+__CATCH(exceptionCode)
+	exception := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejected := __QUERYINTERFACE(exception, configurationException);
+__ENDTRY
+
+currentRoot := _Owner.RootActivity;
+rootPreserved := currentRoot = borrowedRoot AND_THEN _ExitCount = 0;
+_Owner.Clear();
+exitsAfterClear := _ExitCount;
+
+// Check destruction independently before using the caller's concrete pointer for cleanup.
+IF exitsAfterClear = 0 THEN
+	__DELETE(root);
+END_IF
+
+Assert.ThatBool(
+	actual := installed AND_THEN invalidSize AND_THEN adoptionAttempted AND_THEN rejected,
+	message := "Adoption of an installed dynamic root with a valid address and zero SelfSize must be rejected"
+).IsTrue();
+Assert.ThatBool(
+	actual := rootPreserved AND_THEN exitsAfterClear = 0 AND_THEN _ExitCount = 1,
+	message := "Rejected adoption must preserve the borrowed root until its caller deletes it exactly once"
+).IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="testBranchOwnershipBatchRejection" Id="{be3b528c-e8b0-4639-9d36-71d89f334024}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Rejection of the second AddBranch transfer must leave both candidates caller-owned. *)
+METHOD PRIVATE testBranchOwnershipBatchRejection
+VAR
+	waitAndPick : POINTER TO TOF_Workflow.WaitAndPickActivity;
+	committed : POINTER TO WorkflowContractActivity;
+	firstCandidate : POINTER TO WorkflowOwnershipConditionProbe;
+	secondCandidate : POINTER TO WorkflowContractActivity;
+	previousRoot : TOF_Workflow.IActivity;
+	currentRoot : TOF_Workflow.IActivity;
+	firstParent : TOF_Workflow.IWorkflowElement;
+	secondParent : TOF_Workflow.IWorkflowElement;
+	exceptionCode : __SYSTEM.ExceptionCode;
+	exception : TOF_Core.IException;
+	configurationException : TOF_Workflow.IWorkflowConfigurationException;
+	batchAttempted : BOOL;
+	batchInputsValid : BOOL;
+	rejected : BOOL;
+	topologyPreserved : BOOL;
+	committedExitsAfterClear : DINT;
+	firstExitsAfterClear : DINT;
+	secondExitsAfterClear : DINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Owner.Clear();
+_ExitCount := 0;
+_SecondaryExitCount := 0;
+_TertiaryExitCount := 0;
+
+__TRY
+	waitAndPick := __NEW(TOF_Workflow.WaitAndPickActivity(workflow := _Owner));
+	TOF_Core.DynamicMemoryManager.EnsureAllocated(address := waitAndPick);
+
+	committed := __NEW(WorkflowContractActivity(workflow := _Owner));
+	TOF_Core.DynamicMemoryManager.EnsureAllocated(address := committed);
+	committed^.exitCount REF= _ExitCount;
+	_Owner.SetRootActivity(rootActivity := committed^, transferOwnership := TRUE);
+	previousRoot := _Owner.RootActivity;
+
+	firstCandidate := __NEW(WorkflowOwnershipConditionProbe(workflow := _Owner));
+	TOF_Core.DynamicMemoryManager.EnsureAllocated(address := firstCandidate);
+	firstCandidate^.BindExitCounter(exitCounter := _SecondaryExitCount);
+	secondCandidate := __NEW(WorkflowContractActivity(workflow := _Owner));
+	TOF_Core.DynamicMemoryManager.EnsureAllocated(address := secondCandidate);
+	secondCandidate^.exitCount REF= _TertiaryExitCount;
+	secondCandidate^.reportZeroSize := TRUE;
+
+	batchInputsValid := previousRoot <> 0 AND_THEN waitAndPick^.BranchCount = 0
+		AND_THEN firstCandidate^.IsDynamicInstance AND_THEN firstCandidate^.SelfAddress <> 0
+		AND_THEN firstCandidate^.SelfSize <> 0
+		AND_THEN secondCandidate^.IsDynamicInstance AND_THEN secondCandidate^.SelfAddress <> 0
+		AND_THEN secondCandidate^.SelfSize = 0;
+	batchAttempted := TRUE;
+	waitAndPick^.AddBranch(
+		condition := firstCandidate^,
+		activity := secondCandidate^,
+		transferConditionOwnership := TRUE,
+		transferActivityOwnership := TRUE
+	);
+__CATCH(exceptionCode)
+	exception := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	rejected := __QUERYINTERFACE(exception, configurationException);
+__ENDTRY
+
+IF batchAttempted AND_THEN _ExitCount = 0 AND_THEN _SecondaryExitCount = 0 AND_THEN _TertiaryExitCount = 0 THEN
+	currentRoot := _Owner.RootActivity;
+	firstParent := firstCandidate^.Parent;
+	secondParent := secondCandidate^.Parent;
+	topologyPreserved := currentRoot = previousRoot AND_THEN waitAndPick^.BranchCount = 0
+		AND_THEN firstParent = 0 AND_THEN secondParent = 0;
+END_IF
+
+IF waitAndPick <> 0 THEN
+	__DELETE(waitAndPick);
+END_IF
+
+_Owner.Clear();
+committedExitsAfterClear := _ExitCount;
+firstExitsAfterClear := _SecondaryExitCount;
+secondExitsAfterClear := _TertiaryExitCount;
+
+// Also clean up when setup fails or a regression leaves an object unregistered.
+IF committed <> 0 AND_THEN committedExitsAfterClear = 0 THEN
+	__DELETE(committed);
+END_IF
+
+IF firstCandidate <> 0 AND_THEN firstExitsAfterClear = 0 THEN
+	__DELETE(firstCandidate);
+END_IF
+
+IF secondCandidate <> 0 AND_THEN secondExitsAfterClear = 0 THEN
+	__DELETE(secondCandidate);
+END_IF
+
+Assert.ThatBool(
+	actual := batchAttempted AND_THEN batchInputsValid AND_THEN rejected,
+	message := "AddBranch must reject the batch when only its second transfer reports zero SelfSize"
+).IsTrue();
+Assert.ThatBool(
+	actual := topologyPreserved AND_THEN committedExitsAfterClear = 1,
+	message := "Rejected AddBranch must preserve the graph and release earlier committed ownership only on Clear"
+).IsTrue();
+Assert.ThatBool(
+	actual := firstExitsAfterClear = 0 AND_THEN secondExitsAfterClear = 0
+		AND_THEN _SecondaryExitCount = 1 AND_THEN _TertiaryExitCount = 1,
+	message := "Both rejected AddBranch candidates must survive Clear and exit once when deleted by the caller"
+).IsTrue();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="createActivityProbe" Id="{168ed17e-498d-4325-8c96-651601a0910e}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Allocates an activity and records caller ownership before returning it to a transfer test. *)
+METHOD PRIVATE createActivityProbe : POINTER TO WorkflowContractActivity
+VAR_INPUT
+	workflow : TOF_Workflow.IWorkflow;
+END_VAR
+VAR_IN_OUT
+	trackedProbe : TOF_Core.IObject;
+	exitCount : DINT;
+END_VAR
+VAR
+	probe : POINTER TO WorkflowContractActivity;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[probe := __NEW(WorkflowContractActivity(workflow := workflow));
+TOF_Core.DynamicMemoryManager.EnsureAllocated(address := probe);
+probe^.exitCount REF= exitCount;
+trackedProbe := probe^;
+createActivityProbe := probe;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="createConditionProbe" Id="{adc7ce8f-89aa-4a6e-ac3a-130e12fa3e6f}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Allocates a condition and records caller ownership before returning it to a transfer test. *)
+METHOD PRIVATE createConditionProbe : POINTER TO WorkflowOwnershipConditionProbe
+VAR_INPUT
+	workflow : TOF_Workflow.IWorkflow;
+END_VAR
+VAR_IN_OUT
+	trackedProbe : TOF_Core.IObject;
+	exitCount : DINT;
+END_VAR
+VAR
+	probe : POINTER TO WorkflowOwnershipConditionProbe;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[probe := __NEW(WorkflowOwnershipConditionProbe(workflow := workflow));
+TOF_Core.DynamicMemoryManager.EnsureAllocated(address := probe);
+probe^.BindExitCounter(exitCounter := exitCount);
+trackedProbe := probe^;
+createConditionProbe := probe;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="releaseUnregisteredProbes" Id="{5e715b92-3b21-4ea2-ace6-510fa1f8f48a}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Attempts one caller release per live probe after the receiving workflows have cleared. *)
+METHOD PRIVATE releaseUnregisteredProbes : BOOL
+VAR_IN_OUT
+	probes : ARRAY [*] OF TOF_Core.IObject;
+	exitCounts : ARRAY [*] OF DINT;
+END_VAR
+VAR
+	i : DINT;
+	released : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[releaseUnregisteredProbes := TRUE;
+
+FOR i := LOWER_BOUND(probes, 1) TO UPPER_BOUND(probes, 1) DO
+	IF probes[i] <> 0 AND_THEN exitCounts[i] = 0 THEN
+		released := TOF_Core.Memory.TryReleaseDynamicObject(instance := probes[i]);
+		releaseUnregisteredProbes := releaseUnregisteredProbes AND_THEN released AND_THEN exitCounts[i] = 1;
+	END_IF
+
+	probes[i] := 0;
+END_FOR]]></ST>
       </Implementation>
     </Method>
   </POU>

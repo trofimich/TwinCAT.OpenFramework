@@ -8,14 +8,17 @@ License: https://opensource.org/license/mit
 *)
 
 (*
-Demonstrates construction and cyclic execution of a workflow.
+Demonstrates construction and cyclic execution of a dynamic workflow.
 
-Dynamically created activities and conditions are explicitly registered immediately after allocation checks,
-before configuration.
+WorkflowElementFactory registers every dynamic node with DemoWorkflow before configuration.
 *)
 
 {attribute 'no_explicit_call' := 'do not call this function block directly'}
 FUNCTION_BLOCK DemoWorkflowController EXTENDS TOF_Automation.AutomationController<0>
+IMPLEMENTS TOF_Workflow.IWorkflowElementFactory
+VAR CONSTANT
+	MOVE_ACTIVITY_TYPE : STRING(255) := 'TOF_Samples.MoveToPositionActivity';
+END_VAR
 VAR_OUTPUT
 	DemoWorkflow : DemoWorkflow;	
 END_VAR
@@ -29,48 +32,60 @@ END_VAR]]></Declaration>
     <Folder Name="Overriden methods" Id="{dec9ed42-9850-4632-8368-9c2c6d0a2bdb}" />
     <Folder Name="Service methods" Id="{e8be3d77-500a-41ef-9468-7bd88a110273}" />
     <Method Name="addMoveToPositionActivity" Id="{5aa5ff3a-92c3-4d8d-9a23-b811cd230c9d}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(*
-Appends a wait for the named command followed by a move to the target coordinates.
-DemoWorkflow owns the wait, its condition and the move as soon as the factory registers each element.
-*)
+      <Declaration><![CDATA[(* Appends a wait for the named command followed by a move to the target coordinates. *)
 METHOD PRIVATE addMoveToPositionActivity
 VAR_INPUT
 	parentLoopSequence : TOF_Workflow.ISequenceActivity;
 	commandName : STRING;
 	targetX : INT;
 	targetY : INT;
-	
-	trueValue : BOOL := TOF_Core.Booleans.TRUE_VALUE; 
 END_VAR
 VAR
-	startCommandCondition : POINTER TO TOF_Workflow.VariableEqualsValueCondition;
-	startCommandActivity : POINTER TO TOF_Workflow.WaitConditionActivity; 
-	moveActivity : POINTER TO MoveToPositionActivity;
+	trueValue : BOOL := TOF_Core.Booleans.TRUE_VALUE;
+	conditionElement : TOF_Workflow.IWorkflowElement;
+	waitElement : TOF_Workflow.IWorkflowElement;
+	moveElement : TOF_Workflow.IWorkflowElement;
+	startCommandCondition : TOF_Workflow.IVariableEqualsValueCondition;
+	startCommandActivity : TOF_Workflow.IWaitConditionActivity;
+	moveActivity : IMoveToPositionActivity;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[// condition to test if workflow variable with name = commandName became TRUE
-startCommandCondition := __NEW(TOF_Workflow.VariableEqualsValueCondition(workflow := DemoWorkflow));
-TOF_Core.DynamicMemoryManager.EnsureAllocated(address := startCommandCondition);
+        <ST><![CDATA[conditionElement := TOF_Workflow.WorkflowElementFactory.CreateElement(
+	typeName := 'TOF_Workflow.VariableEqualsValueCondition',
+	workflow := DemoWorkflow
+);
+waitElement := TOF_Workflow.WorkflowElementFactory.CreateElement(
+	typeName := 'TOF_Workflow.WaitConditionActivity',
+	workflow := DemoWorkflow
+);
+moveElement := TOF_Workflow.WorkflowElementFactory.CreateElement(
+	typeName := MOVE_ACTIVITY_TYPE,
+	workflow := DemoWorkflow,
+	factory := THIS^
+);
 
-startCommandCondition^.Configure(monitoredVariableName := commandName, referenceValue := trueValue);
+IF NOT __QUERYINTERFACE(conditionElement, startCommandCondition)
+	OR_ELSE NOT __QUERYINTERFACE(waitElement, startCommandActivity)
+	OR_ELSE NOT __QUERYINTERFACE(moveElement, moveActivity)
+THEN
+	TOF_Core.Exceptions.ThrowClassInitialization(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		errorMessage := "Unexpected element interface while building a move sequence"
+	);
+	RETURN;
+END_IF
 
-// monitor start command activity
-startCommandActivity := __NEW(TOF_Workflow.WaitConditionActivity(workflow := DemoWorkflow));
-TOF_Core.DynamicMemoryManager.EnsureAllocated(address := startCommandActivity);
+startCommandCondition.Configure(monitoredVariableName := commandName, referenceValue := trueValue);
+startCommandActivity.Name := TOF_Core.WideStrings.Concat255("Wait", TO_WSTRING(commandName), "Activity");
+startCommandActivity.Configure(condition := startCommandCondition);
+moveActivity.Name := TOF_Core.WideStrings.Concat255(TO_WSTRING(commandName), "Activity");
+moveActivity.Configure(toXPosition := targetX, toYPosition := targetY);
 
-startCommandActivity^.Name := TOF_Core.WideStrings.Concat255("Wait", TO_WSTRING(commandName), "Activity");
-startCommandActivity^.Configure(condition := startCommandCondition^);
-
-// move to position activity
-moveActivity := __NEW(MoveToPositionActivity(workflow := DemoWorkflow));
-TOF_Core.DynamicMemoryManager.EnsureAllocated(address := moveActivity);
-
-moveActivity^.Name := TOF_Core.WideStrings.Concat255(TO_WSTRING(commandName), "Activity");
-moveActivity^.Configure(toXPosition := targetX, toYPosition := targetY);
-
-// adding activies to parent loop sequence
-parentLoopSequence.AddChildActivity(activity := startCommandActivity^);
-parentLoopSequence.AddChildActivity(activity := moveActivity^);]]></ST>
+parentLoopSequence.AddChildActivity(activity := startCommandActivity);
+parentLoopSequence.AddChildActivity(activity := moveActivity);]]></ST>
       </Implementation>
     </Method>
     <Property Name="Children" Id="{8735154c-178f-4bcc-a2c4-80749379f15d}">
@@ -106,36 +121,90 @@ PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
       </Get>
     </Property>
     <Method Name="OnBeforeChildrenInitializing" Id="{76f3f662-77f5-4af2-be03-b0557314d068}" FolderPath="Overriden methods\">
-      <Declaration><![CDATA[(*
-Constructs workflow activities and transfers their ownership before configuration.
-
-Creates owned elements through the common factory path. Later configuration failures leave
-registered elements owned by the workflow for disposal.
-*)
+      <Declaration><![CDATA[(* Rebuilds the registered graph and clears partial construction if initialization fails. *)
 METHOD PROTECTED OnBeforeChildrenInitializing
 VAR
-	trueCondition : POINTER TO TOF_Workflow.TrueCondition;
-	whileActivity : POINTER TO TOF_Workflow.WhileActivity;	
-	loopSequenceActivity : POINTER TO TOF_Workflow.SequenceActivity; 
+	trueConditionElement : TOF_Workflow.IWorkflowElement;
+	whileElement : TOF_Workflow.IWorkflowElement;
+	sequenceElement : TOF_Workflow.IWorkflowElement;
+	trueCondition : TOF_Workflow.ICondition;
+	whileActivity : TOF_Workflow.IWhileActivity;
+	loopSequenceActivity : TOF_Workflow.ISequenceActivity;
+	exceptionCode : __SYSTEM.ExceptionCode;
+	exception : TOF_Core.IException;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[trueCondition := __NEW(TOF_Workflow.TrueCondition(workflow := DemoWorkflow));
-TOF_Core.DynamicMemoryManager.EnsureAllocated(address := trueCondition);
+        <ST><![CDATA[DemoWorkflow.Clear();
 
-whileActivity := __NEW(TOF_Workflow.WhileActivity(workflow := DemoWorkflow));
-TOF_Core.DynamicMemoryManager.EnsureAllocated(address := whileActivity);
+// Each factory result is already owned by DemoWorkflow, including any node still awaiting attachment.
+__TRY
+	trueConditionElement := TOF_Workflow.WorkflowElementFactory.CreateElement(
+		typeName := 'TOF_Workflow.TrueCondition',
+		workflow := DemoWorkflow
+	);
+	whileElement := TOF_Workflow.WorkflowElementFactory.CreateElement(
+		typeName := 'TOF_Workflow.WhileActivity',
+		workflow := DemoWorkflow
+	);
+	sequenceElement := TOF_Workflow.WorkflowElementFactory.CreateElement(
+		typeName := 'TOF_Workflow.SequenceActivity',
+		workflow := DemoWorkflow
+	);
 
-loopSequenceActivity := __NEW(TOF_Workflow.SequenceActivity(workflow := DemoWorkflow));
-TOF_Core.DynamicMemoryManager.EnsureAllocated(address := loopSequenceActivity);
+	IF NOT __QUERYINTERFACE(trueConditionElement, trueCondition)
+		OR_ELSE NOT __QUERYINTERFACE(whileElement, whileActivity)
+		OR_ELSE NOT __QUERYINTERFACE(sequenceElement, loopSequenceActivity)
+	THEN
+		TOF_Core.Exceptions.ThrowClassInitialization(
+			sourceNamespaceName := NamespaceName,
+			sourceClassName := ClassName,
+			sourcePOUName := __POUNAME(),
+			sourcePosition := __POSITION(),
+			errorMessage := "Unexpected element interface while building the workflow loop"
+		);
+	END_IF
 
-whileActivity^.Configure(condition := trueCondition^, body := loopSequenceActivity^);
+	whileActivity.Configure(condition := trueCondition, body := loopSequenceActivity);
+	addMoveToPositionActivity(
+		parentLoopSequence := loopSequenceActivity,
+		commandName := 'MoveFrom1To2',
+		targetX := 400,
+		targetY := 0
+	);
+	addMoveToPositionActivity(
+		parentLoopSequence := loopSequenceActivity,
+		commandName := 'MoveFrom2To3',
+		targetX := 400,
+		targetY := 300
+	);
+	addMoveToPositionActivity(
+		parentLoopSequence := loopSequenceActivity,
+		commandName := 'MoveFrom3To4',
+		targetX := 0,
+		targetY := 300
+	);
+	addMoveToPositionActivity(
+		parentLoopSequence := loopSequenceActivity,
+		commandName := 'MoveFrom4To1',
+		targetX := 0,
+		targetY := 0
+	);
+	DemoWorkflow.SetRootActivity(rootActivity := whileActivity);
+__CATCH(exceptionCode)
+	exception := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	DemoWorkflow.Clear();
 
-addMoveToPositionActivity(parentLoopSequence := loopSequenceActivity^, commandName := 'MoveFrom1To2', targetX := 400, targetY := 0);
-addMoveToPositionActivity(parentLoopSequence := loopSequenceActivity^, commandName := 'MoveFrom2To3', targetX := 400, targetY := 300);
-addMoveToPositionActivity(parentLoopSequence := loopSequenceActivity^, commandName := 'MoveFrom3To4', targetX := 0, targetY := 300);
-addMoveToPositionActivity(parentLoopSequence := loopSequenceActivity^, commandName := 'MoveFrom4To1', targetX := 0, targetY := 0);
-
-DemoWorkflow.SetRootActivity(rootActivity := whileActivity^);]]></ST>
+	IF exceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_OUT_OF_MEMORY THEN
+		Tc2_System.F_RaiseException(ExceptionCode := exceptionCode);
+	ELSE
+		TOF_Core.ExceptionManager.Throw(exception := exception);
+	END_IF
+__ENDTRY]]></ST>
       </Implementation>
     </Method>
     <Method Name="OnBeforeChildrenReset" Id="{c84e19b2-7a35-4d91-b620-9e4f1a8c2d73}" FolderPath="Overriden methods\">
@@ -202,5 +271,25 @@ PROPERTY SelfSize : ULINT]]></Declaration>
         </Implementation>
       </Get>
     </Property>
+    <Method Name="CreateElement" Id="{d964c0d2-afb0-47cb-9265-536b13a7114c}">
+      <Declaration><![CDATA[(* Allocates the sample-specific move activity for the common workflow factory. *)
+METHOD CreateElement : TOF_Workflow.IWorkflowElement
+VAR_INPUT
+	typeName : STRING(255);
+	workflow : TOF_Workflow.IWorkflow;
+END_VAR
+VAR
+	moveActivity : POINTER TO MoveToPositionActivity;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF typeName <> MOVE_ACTIVITY_TYPE THEN
+	RETURN;
+END_IF
+
+moveActivity := __NEW(MoveToPositionActivity(workflow := workflow));
+TOF_Core.DynamicMemoryManager.EnsureAllocated(address := moveActivity);
+CreateElement := moveActivity^;]]></ST>
+      </Implementation>
+    </Method>
   </POU>
 </TcPlcObject>
