@@ -11,10 +11,13 @@ License: https://opensource.org/license/mit
 <summary>Coordinates execution, variables, naming and ownership of dynamic workflow elements.</summary>
 <description>
 Hosts a workflow execution tree via $RootActivity. Dynamic activities and conditions associated with this
-workflow can transfer their lifetime to it through <c>transfer*Ownership := TRUE</c> on $SetRootActivity and
-composite attachment methods, or upon creation via $WorkflowElementFactory.CreateElement.
-Attachment methods register requested transfers after validation and before modifying the graph. The current owners
-retain their elements if validation or registration fails. Successful registrations survive later graph errors.
+workflow can transfer their lifetime to it through $RegisterDynamicElement, through
+<c>transfer*Ownership := TRUE</c> on $SetRootActivity and composite attachment methods, or upon creation via
+$WorkflowElementFactory.CreateElement.
+Attachment methods validate all arguments (including non-zero <c>SelfAddress</c> and <c>SelfSize</c>) before
+registering requested transfers and modifying the graph. Non-OOM validation failures leave ownership unchanged;
+a fatal allocation failure remains latched for the owning PLC task boundary. Successful registrations survive
+later graph errors.
 Inherits lifecycle control from $IWorkflowLifecycle
 and variable scope management and lookup from $IVariableScope.
 With no root installed, all lifecycle guard properties return FALSE. RequestReset returns FALSE and
@@ -26,6 +29,28 @@ requests or callbacks.
 *)
 
 INTERFACE IWorkflow EXTENDS IWorkflowLifecycle,	IVariableScope]]></Declaration>
+    <Method Name="Clear" Id="{481f42c0-24e6-4cdd-b62c-78da83a2b1d0}">
+      <Declaration><![CDATA[(*!
+<summary>Clears workflow configuration, owned variables, diagnostics and registered dynamic elements.</summary>
+<description>
+<note type="information">
+For a running graph that needs asynchronous cleanup, request cancellation when permitted and keep advancing
+execution until outstanding work has stopped before clearing the workflow. Clearing only detaches state and
+attempts deletion; arrange any remaining external resource cleanup separately.
+</note>
+Resets <c>RootActivity</c> to 0, clears owned variables (allowing <c>OnInitializeVariables</c> to run again on
+the next root installation), clears <c>FailError</c>, and releases owned dynamic elements. Destroying registered
+dynamic nodes invokes their <c>FB_exit</c>, which releases any embedded dependencies they own; static elements
+are not destroyed. Use $RequestReset instead to repeat a completed run of the installed graph. Normal return
+does not certify physical resource release or successful deallocation by each destructor. Dynamic child
+destructors must obey their no-throw lifecycle contract. Do not call concurrently or reenter this workflow.
+Discard cached variable descriptors and old references (including static containers that borrowed deleted
+descendants) before calling <c>Clear</c>, and build a fresh graph before assigning a new root. The
+application-wide fatal allocation latch remains unchanged.
+</description>
+*)
+METHOD Clear]]></Declaration>
+    </Method>
     <Property Name="Configured" Id="{87dcdaa7-ba12-45e5-b5cc-7019f73202ac}">
       <Declaration><![CDATA[(*!
 <summary>Reports whether a root activity is installed.</summary>
@@ -54,25 +79,30 @@ PROPERTY LogLifecycleRequestsAndTransitions : BOOL]]></Declaration>
       </Set>
     </Property>
     <Method Name="RegisterDynamicElement" Id="{daa93ef1-488d-4258-915c-978eb1acbd9e}">
-      <Declaration><![CDATA[(*
-Registers up to three dynamic workflow elements as one ownership transfer.
-
-Call from the owning task, outside lifecycle methods and without reentry. A zero slot or static element is
-ignored. Each dynamic element must already belong to this workflow and have a non-zero SelfAddress and SelfSize.
-Invalid association raises WorkflowAttachmentException. Invalid address or size raises WorkflowConfigurationException.
-A failure before commit leaves ownership unchanged. Duplicate addresses are registered once. New entries transfer
-ownership until Clear or non-relocating FB_exit. Diagnostics run after commit. Any fatal allocation failure remains
+      <Declaration><![CDATA[(*!
+<summary>Registers a dynamic workflow element so this workflow assumes ownership of its lifetime.</summary>
+<description>
+Call from the owning PLC task, outside lifecycle methods (<c>FB_init</c>, <c>FB_exit</c>, <c>FB_reinit</c>)
+and without reentry.
+<ul>
+<li>If <c>element</c> is 0 or <c>NOT element.IsDynamicInstance</c>, performs no operation and raises no exception.</li>
+<li>If <c>element.Workflow</c> is 0 or differs from <c>THIS^.SelfAddress</c>, raises
+<c>WorkflowAttachmentException</c>.</li>
+<li>If <c>element.SelfAddress</c> or <c>element.SelfSize</c> is 0, raises
+<c>WorkflowConfigurationException</c>.</li>
+<li>If <c>element.SelfAddress</c> is already registered, performs no operation (idempotent).</li>
+</ul>
+Otherwise appends an owning entry to the workflow's dynamic child list, transferring lifetime ownership until
+$Workflow.Clear or non-relocating <c>FB_exit(bInCopyCode := FALSE)</c>. Diagnostic logging runs after the
+transfer inside <c>__TRY ... __CATCH</c>; a logging failure does not undo accepted ownership. On any validation
+or append failure (including OOM), the current owner retains the element; fatal allocation failure remains
 latched for the owning PLC task boundary.
-
-element — First candidate, or 0.
-secondElement — Optional second candidate.
-thirdElement — Optional third candidate.
+</description>
+<param name="element">Dynamic workflow element to register, or 0 / static instance for a safe no-op.</param>
 *)
-METHOD INTERNAL RegisterDynamicElement
+METHOD RegisterDynamicElement
 VAR_INPUT
 	element : IWorkflowElement;
-	secondElement : IWorkflowElement := 0;
-	thirdElement : IWorkflowElement := 0;
 END_VAR]]></Declaration>
     </Method>
     <Property Name="RootActivity" Id="{0e5d0a1e-7434-4faa-80fe-c6362efb5ea0}">
@@ -90,7 +120,9 @@ PROPERTY RootActivity : IActivity]]></Declaration>
 <summary>Assigns the root activity of the workflow and initializes workflow variables on first assignment.</summary>
 <description>
 Pass <c>transferOwnership := TRUE</c> only for a non-zero dynamically allocated <c>rootActivity</c>; passing TRUE
-for 0 or a static instance raises <c>WorkflowConfigurationException</c> before any early return or state change.
+for 0, a static instance, or an element with zero <c>SelfAddress</c> or <c>SelfSize</c> raises
+<c>WorkflowConfigurationException</c> during pre-validation before any early return, Busy/Suspended check, root
+validation or state change.
 Reassigning the current root with <c>transferOwnership := FALSE</c> is a no-op. Changing or detaching the root,
 or requesting <c>transferOwnership := TRUE</c> (including idempotent ownership transfer for the installed dynamic
 root), raises <c>WorkflowConfigurationException</c> while the workflow is busy or the current root is suspended.
@@ -98,10 +130,10 @@ Cancel a suspended root and keep driving <c>Execute</c> until it stops before ch
 <c>rootActivity</c> must have no parent activity and already belong to this workflow
 (<c>WorkflowAttachmentException</c>). Install the root after configuring and attaching its descendants.
 When <c>transferOwnership</c> is TRUE, ownership transfers after root validation and before initial variable
-initialization. A zero instance address or byte size raises <c>WorkflowConfigurationException</c>. Validation
-and registration failures leave ownership and the previous root unchanged. If initial variable initialization
-fails, newly appended variables are rolled back and the previous root is preserved. The registered dynamic root
-remains owned by the workflow until $Workflow.Clear or destruction, and a later retry is idempotent.
+initialization. Validation and registration failures leave ownership and the previous root unchanged. If initial
+variable initialization fails, newly appended variables are rolled back and the previous root is preserved. The
+registered dynamic root remains owned by the workflow until $Workflow.Clear or destruction, and a later retry is
+idempotent.
 </description>
 <param name="rootActivity">Root activity to assign, or zero to detach.</param>
 <param name="transferOwnership">TRUE to transfer lifetime ownership of a dynamic rootActivity to this workflow.</param>

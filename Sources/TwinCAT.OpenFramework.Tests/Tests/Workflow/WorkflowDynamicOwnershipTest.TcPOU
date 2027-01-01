@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="WorkflowDynamicOwnershipTest" Id="{01df6785-3aad-40ca-8a16-4ec22ba0d385}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -84,6 +84,7 @@ PROPERTY SelfSize : ULINT]]></Declaration>
       <Implementation>
         <ST><![CDATA[testRejection(association := _Owner);
 testRejection(association := 0);
+testPublicRegisterDynamicElement();
 testBorrowedRootAdoptionRejection();
 testBranchOwnershipBatchRejection();
 testAllTwelveAttachmentApis();
@@ -1261,7 +1262,7 @@ Assert.ThatBool(
       </Implementation>
     </Method>
     <Method Name="testBorrowedRootAdoptionRejection" Id="{156d45e4-7a0f-4ffd-b150-bfa107fd03e6}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(* A rejected adoption must leave an installed borrowed root caller-owned. *)
+      <Declaration><![CDATA[(* Pre-registration rejection for zero SelfSize must leave an installed borrowed root caller-owned. *)
 METHOD PRIVATE testBorrowedRootAdoptionRejection
 VAR
 	root : POINTER TO WorkflowContractActivity;
@@ -1325,7 +1326,7 @@ Assert.ThatBool(
       </Implementation>
     </Method>
     <Method Name="testBranchOwnershipBatchRejection" Id="{be3b528c-e8b0-4639-9d36-71d89f334024}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(* Rejection of the second AddBranch transfer must leave both candidates caller-owned. *)
+      <Declaration><![CDATA[(* Pre-registration rejection of the second AddBranch candidate must leave both caller-owned. *)
 METHOD PRIVATE testBranchOwnershipBatchRejection
 VAR
 	waitAndPick : POINTER TO TOF_Workflow.WaitAndPickActivity;
@@ -1425,7 +1426,7 @@ END_IF
 
 Assert.ThatBool(
 	actual := batchAttempted AND_THEN batchInputsValid AND_THEN rejected,
-	message := "AddBranch must reject the batch when only its second transfer reports zero SelfSize"
+	message := "AddBranch must reject before registering the first candidate when the second reports zero SelfSize"
 ).IsTrue();
 Assert.ThatBool(
 	actual := topologyPreserved AND_THEN committedExitsAfterClear = 1,
@@ -1502,6 +1503,209 @@ FOR i := LOWER_BOUND(probes, 1) TO UPPER_BOUND(probes, 1) DO
 
 	probes[i] := 0;
 END_FOR]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="testPublicRegisterDynamicElement" Id="{239b5652-2a4a-410b-b7f0-583efd0ea834}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Verifies the public IWorkflow.RegisterDynamicElement contract directly. *)
+METHOD PRIVATE testPublicRegisterDynamicElement
+VAR
+	ownerInterface : TOF_Workflow.IWorkflow;
+	unassociated : POINTER TO WorkflowContractActivity;
+	foreignElement : POINTER TO WorkflowContractActivity;
+	zeroSizeElement : POINTER TO WorkflowContractActivity;
+	validElement : POINTER TO WorkflowContractActivity;
+	exceptionCode : __SYSTEM.ExceptionCode;
+	exception : TOF_Core.IException;
+	attachmentException : TOF_Workflow.IWorkflowAttachmentException;
+	configurationException : TOF_Workflow.IWorkflowConfigurationException;
+	nullRejected : BOOL;
+	staticRejected : BOOL;
+	staticExitsAfterClear : DINT;
+	unassociatedRejected : BOOL;
+	unassociatedExitsBeforeClear : DINT;
+	unassociatedExitsAfterClear : DINT;
+	foreignRejected : BOOL;
+	foreignExitsBeforeClear : DINT;
+	foreignExitsAfterClear : DINT;
+	zeroSizeInputsValid : BOOL;
+	zeroSizeRejected : BOOL;
+	zeroSizeExitsBeforeClear : DINT;
+	zeroSizeExitsAfterClear : DINT;
+	validThrew : BOOL;
+	validExitsBeforeClear : DINT;
+	validExitsAfterClear : DINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_Owner.Clear();
+_Rejector.Clear();
+_ExitCount := 0;
+_StaticExitCount := 0;
+_SecondaryExitCount := 0;
+_TertiaryExitCount := 0;
+
+ownerInterface := _Owner;
+
+// 1. Null element -> safe no-op.
+__TRY
+	ownerInterface.RegisterDynamicElement(element := 0);
+__CATCH(exceptionCode)
+	nullRejected := TRUE;
+__ENDTRY
+
+Assert.ThatBool(
+	actual := NOT nullRejected,
+	message := "IWorkflow.RegisterDynamicElement(0) must be a no-op without throwing"
+).IsTrue();
+
+// 2. Static element -> safe no-op; Clear must not invoke FB_exit on it.
+_StaticUnattached.exitCount REF= _StaticExitCount;
+
+__TRY
+	ownerInterface.RegisterDynamicElement(element := _StaticUnattached);
+__CATCH(exceptionCode)
+	staticRejected := TRUE;
+__ENDTRY
+
+_Owner.Clear();
+staticExitsAfterClear := _StaticExitCount;
+Assert.ThatBool(
+	actual := NOT staticRejected AND_THEN staticExitsAfterClear = 0,
+	message := "IWorkflow.RegisterDynamicElement on a static element must be a no-op"
+).IsTrue();
+
+// 3. Dynamic element with Workflow = 0 -> IWorkflowAttachmentException without destruction.
+unassociated := __NEW(WorkflowContractActivity(workflow := 0));
+TOF_Core.DynamicMemoryManager.EnsureAllocated(address := unassociated);
+unassociated^.exitCount REF= _ExitCount;
+
+__TRY
+	ownerInterface.RegisterDynamicElement(element := unassociated^);
+__CATCH(exceptionCode)
+	exception := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	unassociatedRejected := exception <> 0 AND_THEN __QUERYINTERFACE(exception, attachmentException);
+__ENDTRY
+
+unassociatedExitsBeforeClear := _ExitCount;
+_Owner.Clear();
+unassociatedExitsAfterClear := _ExitCount;
+
+IF unassociatedExitsAfterClear = 0 THEN
+	__DELETE(unassociated);
+END_IF
+
+Assert.ThatBool(
+	actual := unassociatedRejected
+		AND_THEN unassociatedExitsBeforeClear = 0
+		AND_THEN unassociatedExitsAfterClear = 0
+		AND_THEN _ExitCount = 1,
+	message := "RegisterDynamicElement must reject Workflow = 0 with IWorkflowAttachmentException"
+).IsTrue();
+
+// 4. Dynamic element belonging to a foreign workflow -> IWorkflowAttachmentException without destruction.
+foreignElement := __NEW(WorkflowContractActivity(workflow := _Rejector));
+TOF_Core.DynamicMemoryManager.EnsureAllocated(address := foreignElement);
+foreignElement^.exitCount REF= _SecondaryExitCount;
+
+__TRY
+	ownerInterface.RegisterDynamicElement(element := foreignElement^);
+__CATCH(exceptionCode)
+	exception := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	foreignRejected := exception <> 0 AND_THEN __QUERYINTERFACE(exception, attachmentException);
+__ENDTRY
+
+foreignExitsBeforeClear := _SecondaryExitCount;
+_Owner.Clear();
+_Rejector.Clear();
+foreignExitsAfterClear := _SecondaryExitCount;
+
+IF foreignExitsAfterClear = 0 THEN
+	__DELETE(foreignElement);
+END_IF
+
+Assert.ThatBool(
+	actual := foreignRejected
+		AND_THEN foreignExitsBeforeClear = 0
+		AND_THEN foreignExitsAfterClear = 0
+		AND_THEN _SecondaryExitCount = 1,
+	message := "RegisterDynamicElement must reject foreign workflow with IWorkflowAttachmentException"
+).IsTrue();
+
+// 5. Dynamic element with SelfSize = 0 -> IWorkflowConfigurationException without destruction.
+// WorkflowContractActivity provides reportZeroSize; SelfAddress = 0 has no probe seam.
+zeroSizeElement := __NEW(WorkflowContractActivity(workflow := _Owner));
+TOF_Core.DynamicMemoryManager.EnsureAllocated(address := zeroSizeElement);
+zeroSizeElement^.exitCount REF= _TertiaryExitCount;
+zeroSizeElement^.reportZeroSize := TRUE;
+zeroSizeInputsValid := zeroSizeElement^.IsDynamicInstance
+	AND_THEN zeroSizeElement^.SelfAddress <> 0
+	AND_THEN zeroSizeElement^.SelfSize = 0;
+
+__TRY
+	ownerInterface.RegisterDynamicElement(element := zeroSizeElement^);
+__CATCH(exceptionCode)
+	exception := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+	zeroSizeRejected := exception <> 0 AND_THEN __QUERYINTERFACE(exception, configurationException);
+__ENDTRY
+
+zeroSizeExitsBeforeClear := _TertiaryExitCount;
+_Owner.Clear();
+zeroSizeExitsAfterClear := _TertiaryExitCount;
+
+IF zeroSizeExitsAfterClear = 0 THEN
+	__DELETE(zeroSizeElement);
+END_IF
+
+Assert.ThatBool(
+	actual := zeroSizeInputsValid
+		AND_THEN zeroSizeRejected
+		AND_THEN zeroSizeExitsBeforeClear = 0
+		AND_THEN zeroSizeExitsAfterClear = 0
+		AND_THEN _TertiaryExitCount = 1,
+	message := "RegisterDynamicElement must reject zero SelfSize with IWorkflowConfigurationException"
+).IsTrue();
+
+// 6. Valid dynamic element -> idempotent repeated registration and single FB_exit on Clear.
+_ExitCount := 0;
+validElement := __NEW(WorkflowContractActivity(workflow := _Owner));
+TOF_Core.DynamicMemoryManager.EnsureAllocated(address := validElement);
+validElement^.exitCount REF= _ExitCount;
+
+__TRY
+	ownerInterface.RegisterDynamicElement(element := validElement^);
+	ownerInterface.RegisterDynamicElement(element := validElement^);
+__CATCH(exceptionCode)
+	validThrew := TRUE;
+__ENDTRY
+
+validExitsBeforeClear := _ExitCount;
+_Owner.Clear();
+validExitsAfterClear := _ExitCount;
+
+IF validExitsAfterClear = 0 THEN
+	__DELETE(validElement);
+END_IF
+
+Assert.ThatBool(
+	actual := NOT validThrew
+		AND_THEN validExitsBeforeClear = 0
+		AND_THEN validExitsAfterClear = 1,
+	message := "Repeated RegisterDynamicElement must be idempotent and destroy once on Clear"
+).IsTrue();]]></ST>
       </Implementation>
     </Method>
   </POU>

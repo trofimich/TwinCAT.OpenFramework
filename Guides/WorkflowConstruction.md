@@ -538,12 +538,14 @@ Pass `transfer*Ownership := TRUE` when attaching a dynamically allocated node (`
 `FALSE` for static FB fields, externally managed instances, and dynamic elements already created and
 registered through `WorkflowElementFactory.CreateElement`.
 
-Attachment methods validate all arguments and topology first. Passing `transfer*Ownership := TRUE`
-for `0` or a static instance raises `WorkflowConfigurationException`. Registration also raises that
-exception for a zero instance address or byte size. If validation or registration fails, each node stays
-with its current owner and existing graph links remain valid. One call to `WhileActivity.Configure`,
-`IfElseActivity.Configure`, `TryCatchActivity.Configure` or `WaitAndPickActivity.AddBranch`
-registers all requested transfers together.
+Attachment methods validate all arguments, topology and ownership preconditions (including non-zero
+`SelfAddress` and `SelfSize`) before the first `IWorkflow.RegisterDynamicElement` call. Passing
+`transfer*Ownership := TRUE` for `0`, a static instance, or an element with zero address or size raises
+`WorkflowConfigurationException`. On any non-OOM validation failure, each node stays with its current owner
+and existing graph links remain valid. Multi-slot methods (`WhileActivity.Configure`, `IfElseActivity.Configure`,
+`TryCatchActivity.Configure`, and `WaitAndPickActivity.AddBranch`) validate all slots first and then register
+requested transfers sequentially via `IWorkflow.RegisterDynamicElement` before mutating links or fields; a
+fatal allocation failure (OOM) remains latched for the owning PLC task boundary.
 
 Once registration succeeds, the workflow owns those nodes even if inserting into a child list,
 setting a parent link or running `OnInitializeVariables` on first root assignment subsequently fails.
@@ -551,9 +553,9 @@ A manually allocated node belongs to its creator until registration accepts it. 
 must dispose of any such nodes it still owns after a failed build.
 
 Custom composite descendants of `Activity` and `Condition` can support the same ownership flags in their own
-attachment methods by calling the `PROTECTED FINAL` helpers `ValidateChildOwnershipTransfer` during argument
-validation and `TransferChildOwnershipIfRequested` after all validations pass and before mutating child fields
-or parent links.
+attachment methods by calling the `PROTECTED FINAL` helper `ValidateChildOwnershipTransfer` during argument
+validation and then calling `Workflow.RegisterDynamicElement(element := ...)` directly under
+`IF transfer*Ownership THEN` after all validations pass and before mutating child fields or parent links.
 
 ### An interrupted build
 

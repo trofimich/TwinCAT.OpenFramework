@@ -1,5 +1,47 @@
 # Workflow: current status and implementation contracts
 
+<a id="workflow-public-single-register-dynamic-element-2027-01-01"></a>
+
+## 2027-01-01. Public single-parameter `IWorkflow.RegisterDynamicElement` and pre-registration validation (`1.1.0.0`)
+
+With owner approval (2027-01-01), superseding the `INTERNAL` three-parameter `RegisterDynamicElement` and
+`*Transfer*OwnershipIfRequested` portion of
+[2026-12-31](#workflow-ownership-on-attachment-and-clear-2026-12-31):
+
+- **Public single-parameter `IWorkflow.RegisterDynamicElement`**:
+  - `IWorkflow.RegisterDynamicElement` (GUID `{daa93ef1-488d-4258-915c-978eb1acbd9e}`) is now public (no
+    `INTERNAL`) with a single parameter `VAR_INPUT element : IWorkflowElement; END_VAR`.
+  - `Workflow.RegisterDynamicElement` (GUID `{d5ebe690-8ae4-4f6f-8bba-5616c293b52c}`) drops `{attribute 'hide'}`
+    and removes `stageDynamicChildIfAbsent` (`{274c8acc-a07a-4739-8c3c-09c3acde1930}`), the 3-slot candidate array,
+    two-phase borrowed staging, `__TRY/__CATCH` tail rollback, and the `SetGeneric` commit loop.
+  - Behavior: `element = 0` or `NOT element.IsDynamicInstance` is a no-op; missing or foreign `Workflow` raises
+    `WorkflowAttachmentException`; zero `SelfAddress` or `SelfSize` raises `WorkflowConfigurationException`;
+    duplicate `SelfAddress` in `_DynamicChildren` is an idempotent no-op; otherwise directly calls
+    `_DynamicChildren.AppendGeneric(..., STORE_ORIGINAL_REFERENCE_AND_OWNS_MEMORY)` followed by diagnostic logging
+    inside `__TRY ... __CATCH` (logging failure does not undo accepted ownership).
+  - Rationale: Terminal OOM is fatal at the PLC task boundary, so two-phase batch rollback for partial OOM
+    registration is unnecessary complexity once all non-OOM checks run up front.
+- **Pre-registration validation of `SelfAddress` and `SelfSize`**:
+  - `WorkflowElementHelper.ValidateElementOwnershipTransfer` now checks `element.SelfAddress = 0 OR_ELSE
+    element.SelfSize = 0` right after `NOT element.IsDynamicInstance` and throws
+    `WorkflowConfigurationException` (with `argumentName`, `sourceClassName`, `sourcePOUName`).
+  - All non-OOM ownership checks therefore execute before the first `RegisterDynamicElement` call in
+    `Workflow.SetRootActivity` and all 11 standard composites (including multi-slot `IfElseActivity`,
+    `WhileActivity`, `TryCatchActivity`, and `WaitAndPickActivity`).
+- **Removed forwarding helpers and retained validator**:
+  - Removed `WorkflowElementHelper.TransferElementOwnershipIfRequested`,
+    `Activity.TransferChildOwnershipIfRequested`, and `Condition.TransferChildOwnershipIfRequested`; callers now
+    call `RegisterDynamicElement(element := ...)` directly under `IF transfer*Ownership THEN`.
+  - Retained `PROTECTED FINAL` `Activity.ValidateChildOwnershipTransfer` and
+    `Condition.ValidateChildOwnershipTransfer` so external custom composites reuse the library's `INTERNAL`
+    `WorkflowElementHelper` topology and ownership checks without duplicating them.
+- **Compatibility (breaking change in `1.1.0.0` relative to `9bd03334`)**:
+  - External `IWorkflow` implementations must expose the public single-parameter `RegisterDynamicElement` and
+    rebuild. External `Activity`/`Condition` descendants that called `TransferChildOwnershipIfRequested` must
+    switch to direct `Workflow.RegisterDynamicElement(element := ...)` under `IF transfer*Ownership THEN`.
+  - Public signatures of the 12 attachment methods, `Workflow.Clear`, `WorkflowElementFactory.CreateElement`, and
+    JSON v1 remain unchanged.
+
 <a id="workflow-ownership-on-attachment-and-clear-2026-12-31"></a>
 
 ## 2026-12-31. Dynamic element ownership transfer on attachment and `Workflow.Clear` (`1.1.0.0`)

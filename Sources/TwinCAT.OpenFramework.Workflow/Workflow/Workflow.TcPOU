@@ -15,9 +15,10 @@ License: https://opensource.org/license/mit
 <li>Use $WorkflowElementFactory.CreateElement to give the workflow ownership at creation and release an
 unfinished graph with one $Clear. To transfer an instance created with <c>__NEW</c>, verify allocation with
 <c>DynamicMemoryManager.EnsureAllocated</c>, configure the node, then pass <c>transfer*Ownership := TRUE</c> when
-attaching it to its parent or assigning it via $SetRootActivity. Ownership changes when registration succeeds,
-before graph mutation, and lasts until $Clear or workflow destruction. If validation or registration fails, the
-current owner retains the instance.</li>
+attaching it to its parent or assigning it via $SetRootActivity, or call $RegisterDynamicElement directly.
+Ownership changes when registration succeeds, before graph mutation, and lasts until $Clear or workflow
+destruction. Non-OOM validation checks (including non-zero <c>SelfAddress</c> and <c>SelfSize</c>) run before
+registration; if validation or registration fails, the current owner retains the instance.</li>
 <li>For static or mixed graphs, the application owner declares static elements as fields with
 <c>workflow := _Workflow</c> and configures and attaches them during explicit setup with the default
 <c>transfer*Ownership := FALSE</c>. The root and all descendants must be associated with this workflow. Assign
@@ -68,65 +69,6 @@ END_VAR]]></Declaration>
     </Implementation>
     <Folder Name="Methods to override" Id="{0a85699b-0877-4f46-87b6-cd53ff5cc628}" />
     <Folder Name="Service methods" Id="{14e98053-9778-4954-b8e0-c53fc3ef1896}" />
-    <Method Name="stageDynamicChildIfAbsent" Id="{274c8acc-a07a-4739-8c3c-09c3acde1930}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(* Stages a borrowed descriptor for the first occurrence of a dynamic element's address. *)
-METHOD PRIVATE stageDynamicChildIfAbsent
-VAR_INPUT
-	element : IWorkflowElement;
-END_VAR
-VAR
-	elementWorkflow : IWorkflow;
-	childAddress : PVOID;
-	childSize : ULINT;
-
-	i : DINT;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[IF element = 0 OR_ELSE NOT element.IsDynamicInstance THEN
-	RETURN;
-END_IF
-
-elementWorkflow := element.Workflow;
-
-IF elementWorkflow = 0 OR_ELSE elementWorkflow.SelfAddress <> THIS^.SelfAddress THEN
-	WorkflowExceptions.ThrowWorkflowAttachment(
-		sourceNamespaceName := NamespaceName,
-		sourceClassName := ClassName,
-		sourcePOUName := __POUNAME(),
-		sourcePosition := __POSITION(),
-		message := "Dynamic element must already belong to this workflow"
-	);
-END_IF
-
-childAddress := element.SelfAddress;
-childSize := element.SelfSize;
-
-IF childAddress = 0 OR_ELSE childSize = 0 THEN
-	WorkflowExceptions.ThrowWorkflowConfiguration(
-		sourceNamespaceName := NamespaceName,
-		sourceClassName := ClassName,
-		sourcePOUName := __POUNAME(),
-		sourcePosition := __POSITION(),
-		message := "Dynamic workflow element must have a non-zero address and size"
-	);
-END_IF
-
-FOR i := 0 TO _DynamicChildren.Length - 1 DO
-	IF _DynamicChildren.GetByIndex(index := i).Address = childAddress THEN
-		RETURN;
-	END_IF
-END_FOR
-
-_DynamicChildren.AppendGeneric(
-	value := TOF_Core.GenericValueFactory.FromParts(
-		genericTypeClass := TOF_Core.GENERIC_TYPE_CLASS.OBJECT,
-		address := childAddress,
-		size := childSize,
-		memoryManagementBehavior := TOF_Core.GENERIC_MEMORY_MANAGEMENT_BEHAVIOR.BORROW_ORIGINAL_REFERENCE
-	)
-);]]></ST>
-      </Implementation>
-    </Method>
     <Property Name="Busy" Id="{bab15e3d-0210-4a1d-9bb4-41a96adad825}">
       <Declaration><![CDATA[(*!
 <summary>Indicates whether the root activity is currently in an active state.</summary>
@@ -202,6 +144,31 @@ PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
         </Implementation>
       </Get>
     </Property>
+    <Method Name="Clear" Id="{6b69ccba-15f0-48cc-974c-9c24c24bc45d}">
+      <Declaration><![CDATA[(*!
+<summary>Clears workflow configuration, owned variables, diagnostics and registered dynamic elements.</summary>
+<description>
+<note type="information">
+For a running graph that needs asynchronous cleanup, request cancellation when permitted and keep advancing
+execution until outstanding work has stopped before clearing the workflow. Clearing only detaches state and
+attempts deletion; arrange any remaining external resource cleanup separately.
+</note>
+Resets <c>RootActivity</c> to 0, clears owned variables (allowing <c>OnInitializeVariables</c> to run again on
+the next root installation), clears <c>FailError</c>, and releases owned dynamic elements. Destroying registered
+dynamic nodes invokes their <c>FB_exit</c>, which releases any embedded dependencies they own; static elements
+are not destroyed. Use $RequestReset instead to repeat a completed run of the installed graph. Normal return
+does not certify physical resource release or successful deallocation by each destructor. Dynamic child
+destructors must obey their no-throw lifecycle contract. Do not call concurrently or reenter this workflow.
+Discard cached variable descriptors and old references (including static containers that borrowed deleted
+descendants) before calling <c>Clear</c>, and build a fresh graph before assigning a new root. The
+application-wide fatal allocation latch remains unchanged.
+</description>
+*)
+METHOD FINAL Clear]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[releaseDynamicChildren();]]></ST>
+      </Implementation>
+    </Method>
     <Property Name="Configured" Id="{8653a904-8e88-4f57-9518-159a39ec8651}">
       <Declaration><![CDATA[(*!
 <summary>Reports whether a root activity is installed.</summary>
@@ -245,46 +212,6 @@ SetRootActivity(
 		node := reader.GetField(node := node, name := WorkflowSerialization.FIELD_ROOT)
 	)
 );]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="Clear" Id="{6b69ccba-15f0-48cc-974c-9c24c24bc45d}">
-      <Declaration><![CDATA[(*!
-<summary>Clears workflow configuration, owned variables, diagnostics and registered dynamic elements.</summary>
-<description>
-<note type="information">
-For a running graph that needs asynchronous cleanup, request cancellation when permitted and keep advancing
-execution until outstanding work has stopped before clearing the workflow. Clearing only detaches state and
-attempts deletion; arrange any remaining external resource cleanup separately.
-</note>
-Resets <c>RootActivity</c> to 0, clears owned variables (allowing <c>OnInitializeVariables</c> to run again on
-the next root installation), clears <c>FailError</c>, and releases owned dynamic elements. Destroying registered
-dynamic nodes invokes their <c>FB_exit</c>, which releases any embedded dependencies they own; static elements
-are not destroyed. Use $RequestReset instead to repeat a completed run of the installed graph. Normal return
-does not certify physical resource release or successful deallocation by each destructor. Dynamic child
-destructors must obey their no-throw lifecycle contract. Do not call concurrently or reenter this workflow.
-Discard cached variable descriptors and old references (including static containers that borrowed deleted
-descendants) before calling <c>Clear</c>, and build a fresh graph before assigning a new root. The
-application-wide fatal allocation latch remains unchanged.
-</description>
-*)
-METHOD FINAL Clear]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[releaseDynamicChildren();]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="releaseDynamicChildren" Id="{5f3f72e6-107b-4f62-a2a0-b68dc247b4ea}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(*
-Detaches workflow state and releases registered dynamic nodes without throwing exceptions.
-
-Shared by Clear and FB_exit so destruction preserves its no-throw lifecycle contract.
-*)
-METHOD PRIVATE releaseDynamicChildren]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[_RootActivity := 0;
-_VariablesInitialized := FALSE;
-_VariableStorage.Clear();
-_FailError.Clear();
-_DynamicChildren.Clear();]]></ST>
       </Implementation>
     </Method>
     <Method Name="Execute" Id="{591aa81e-a79a-4b4b-bf41-97b54125a21a}">
@@ -508,6 +435,36 @@ ELSE
 END_IF]]></ST>
       </Implementation>
     </Method>
+    <Method Name="initializeVariables" Id="{aaa141a9-491d-4b4b-863e-6e6e6bf82609}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Runs OnInitializeVariables once and removes only additions appended during a failed attempt. *)
+METHOD PRIVATE initializeVariables
+VAR_INPUT
+	sourcePOUName : STRING(128);
+END_VAR
+VAR
+	initialVariableCount : DINT;
+	exceptionCode : __SYSTEM.ExceptionCode;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[initialVariableCount := _VariableStorage.Length;
+
+// Registration appends unique bindings; remove only this attempt's additions on failure.
+__TRY
+	OnInitializeVariables();
+__CATCH(exceptionCode)
+	_VariableStorage.RollbackToLength(initialLength := initialVariableCount);
+
+	TOF_Core.ExceptionManager.RethrowLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := sourcePOUName,
+		catchPointPosition := __POSITION()
+	);
+__ENDTRY
+
+_VariablesInitialized := TRUE;]]></ST>
+      </Implementation>
+    </Method>
     <Method Name="logLifecycleRequest" Id="{d74babf7-1218-49e3-8800-0637124bc7ea}" FolderPath="Service methods\">
       <Declaration><![CDATA[(* Logs a lifecycle request or veto with the initiating method's topic. *)
 METHOD PRIVATE logLifecycleRequest
@@ -647,96 +604,125 @@ END_VAR]]></Declaration>
       </Implementation>
     </Method>
     <Method Name="RegisterDynamicElement" Id="{d5ebe690-8ae4-4f6f-8bba-5616c293b52c}">
-      <Declaration><![CDATA[(*
-Registers the ownership package defined by IWorkflow.RegisterDynamicElement.
-
-Hidden because Build 4026 requires public FB visibility for interface method implementations. Use
-attachment methods with transfer*Ownership := TRUE or WorkflowElementFactory.CreateElement from application code.
+      <Declaration><![CDATA[(*!
+<summary>Registers a dynamic workflow element so this workflow assumes ownership of its lifetime.</summary>
+<description>
+Call from the owning PLC task, outside lifecycle methods (<c>FB_init</c>, <c>FB_exit</c>, <c>FB_reinit</c>)
+and without reentry.
+<ul>
+<li>If <c>element</c> is 0 or <c>NOT element.IsDynamicInstance</c>, performs no operation and raises no exception.</li>
+<li>If <c>element.Workflow</c> is 0 or differs from <c>THIS^.SelfAddress</c>, raises
+<c>WorkflowAttachmentException</c>.</li>
+<li>If <c>element.SelfAddress</c> or <c>element.SelfSize</c> is 0, raises
+<c>WorkflowConfigurationException</c>.</li>
+<li>If <c>element.SelfAddress</c> is already present in <c>_DynamicChildren</c>, performs no operation
+(idempotent).</li>
+</ul>
+Otherwise appends an owning descriptor directly to <c>_DynamicChildren</c>, transferring lifetime ownership until
+$Clear or non-relocating <c>FB_exit(bInCopyCode := FALSE)</c>. Diagnostic logging runs after registration inside
+<c>__TRY ... __CATCH</c>; a logging failure does not undo accepted ownership. On any validation or append
+failure (including OOM), the current owner retains the element; fatal allocation failure remains latched for the
+owning PLC task boundary.
+</description>
+<param name="element">Dynamic workflow element to register, or 0 / static instance for a safe no-op.</param>
 *)
-{attribute 'hide'}
 METHOD FINAL RegisterDynamicElement
 VAR_INPUT
 	element : IWorkflowElement;
-	secondElement : IWorkflowElement := 0;
-	thirdElement : IWorkflowElement := 0;
 END_VAR
 VAR
-	candidates : ARRAY [0..2] OF IWorkflowElement;
-	initialChildCount : DINT;
-	childEntry : TOF_Core.GENERIC_VALUE;
+	elementWorkflow : IWorkflow;
 	childAddress : PVOID;
-	exceptionCode : __SYSTEM.ExceptionCode;
+	childSize : ULINT;
 	i : DINT;
 
 	formattedLogMessage : TOF_Core.ERROR_MESSAGE;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[candidates[0] := element;
-candidates[1] := secondElement;
-candidates[2] := thirdElement;
-initialChildCount := _DynamicChildren.Length;
+        <ST><![CDATA[IF element = 0 OR_ELSE NOT element.IsDynamicInstance THEN
+	RETURN;
+END_IF
 
-__TRY
-	FOR i := LOWER_BOUND(candidates, 1) TO UPPER_BOUND(candidates, 1) DO
-		stageDynamicChildIfAbsent(element := candidates[i]);
-	END_FOR
-__CATCH(exceptionCode)
-	// Only the new borrowed entries are removed. Their objects are still owned by the caller.
-	WHILE _DynamicChildren.Length > initialChildCount DO
-		_DynamicChildren.RemoveAt(index := _DynamicChildren.Length - 1);
-	END_WHILE
+elementWorkflow := element.Workflow;
 
-	TOF_Core.ExceptionManager.RethrowLastException(
-		exceptionCode := exceptionCode,
-		catchPointNamespaceName := NamespaceName,
-		catchPointPOUName := __POUNAME(),
-		catchPointPosition := __POSITION()
+IF elementWorkflow = 0 OR_ELSE elementWorkflow.SelfAddress <> THIS^.SelfAddress THEN
+	WorkflowExceptions.ThrowWorkflowAttachment(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "Dynamic element must already belong to this workflow"
 	);
-__ENDTRY
+END_IF
 
-// Each staged slot has a valid descriptor and index. SetGeneric on this list has no validator,
-// and replacing the descriptor at the same address neither allocates nor releases the object.
-FOR i := initialChildCount TO _DynamicChildren.Length - 1 DO
-	childEntry := _DynamicChildren.GetByIndex(index := i);
-	_DynamicChildren.SetGeneric(
-		index := i,
-		value := TOF_Core.GenericValueFactory.FromParts(
-			genericTypeClass := childEntry.TypeClass,
-			address := childEntry.Address,
-			size := childEntry.Size,
-			memoryManagementBehavior :=
-				TOF_Core.GENERIC_MEMORY_MANAGEMENT_BEHAVIOR.STORE_ORIGINAL_REFERENCE_AND_OWNS_MEMORY
-		)
+childAddress := element.SelfAddress;
+childSize := element.SelfSize;
+
+IF childAddress = 0 OR_ELSE childSize = 0 THEN
+	WorkflowExceptions.ThrowWorkflowConfiguration(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "Dynamic workflow element must have a non-zero address and size"
 	);
+END_IF
+
+FOR i := 0 TO _DynamicChildren.Length - 1 DO
+	IF _DynamicChildren.GetByIndex(index := i).Address = childAddress THEN
+		RETURN;
+	END_IF
 END_FOR
 
-FOR i := initialChildCount TO _DynamicChildren.Length - 1 DO
-	__TRY
-		childAddress := _DynamicChildren.GetByIndex(index := i).Address;
-		formattedLogMessage := TOF_Core.WideStrings.Concat255(
-			"Dynamic child with address #",
-			TO_WSTRING(
-				Tc2_Utilities.PVOID_TO_HEXSTR(
-					in := childAddress,
-					iPrecision := SIZEOF(PVOID) * 2,
-					bLoCase := FALSE
-				)
-			),
-			" registered in workflow '",
-			Name,
-			"'"
-		);
+_DynamicChildren.AppendGeneric(
+	value := TOF_Core.GenericValueFactory.FromParts(
+		genericTypeClass := TOF_Core.GENERIC_TYPE_CLASS.OBJECT,
+		address := childAddress,
+		size := childSize,
+		memoryManagementBehavior :=
+			TOF_Core.GENERIC_MEMORY_MANAGEMENT_BEHAVIOR.STORE_ORIGINAL_REFERENCE_AND_OWNS_MEMORY
+	)
+);
 
-		TOF_Core.LogManager.TryLogMessage(
-			message := formattedLogMessage,
-			category := TOF_Core.LOG_CATEGORY.INFORMATION,
-			topic1 := TO_WSTRING(ClassName),
-			topic2 := TO_WSTRING(__POUNAME())
-		);
-	__CATCH
-		// Diagnostic failure does not undo the committed ownership transfer.
-	__ENDTRY
-END_FOR]]></ST>
+__TRY
+	formattedLogMessage := TOF_Core.WideStrings.Concat255(
+		"Dynamic child with address #",
+		TO_WSTRING(
+			Tc2_Utilities.PVOID_TO_HEXSTR(
+				in := childAddress,
+				iPrecision := SIZEOF(PVOID) * 2,
+				bLoCase := FALSE
+			)
+		),
+		" registered in workflow '",
+		Name,
+		"'"
+	);
+
+	TOF_Core.LogManager.TryLogMessage(
+		message := formattedLogMessage,
+		category := TOF_Core.LOG_CATEGORY.INFORMATION,
+		topic1 := TO_WSTRING(ClassName),
+		topic2 := TO_WSTRING(__POUNAME())
+	);
+__CATCH
+	// Diagnostic failure does not undo the committed ownership transfer.
+__ENDTRY]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="releaseDynamicChildren" Id="{5f3f72e6-107b-4f62-a2a0-b68dc247b4ea}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Detaches workflow state and releases registered dynamic nodes without throwing exceptions.
+
+Shared by Clear and FB_exit so destruction preserves its no-throw lifecycle contract.
+*)
+METHOD PRIVATE releaseDynamicChildren]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_RootActivity := 0;
+_VariablesInitialized := FALSE;
+_VariableStorage.Clear();
+_FailError.Clear();
+_DynamicChildren.Clear();]]></ST>
       </Implementation>
     </Method>
     <Method Name="RequestCancel" Id="{e9e3f3d2-fd31-4599-91c9-ed64362dfc36}">
@@ -1076,20 +1062,21 @@ WorkflowSerialization.WriteNestedObject(
 <summary>Assigns the root activity of the workflow and initializes workflow variables on first assignment.</summary>
 <description>
 Pass <c>transferOwnership := TRUE</c> only for a non-zero dynamically allocated <c>rootActivity</c>; passing TRUE
-for 0 or a static instance raises <c>WorkflowConfigurationException</c> before any early return or state change.
+for 0, a static instance, or an element with zero <c>SelfAddress</c> or <c>SelfSize</c> raises
+<c>WorkflowConfigurationException</c> during pre-validation before any early return, Busy/Suspended check, root
+validation or state change.
 Reassigning the current root with <c>transferOwnership := FALSE</c> is a no-op. Changing or detaching the root,
 or requesting <c>transferOwnership := TRUE</c> (including idempotent ownership transfer for the installed dynamic
 root), throws <c>WorkflowConfigurationException</c> when the workflow is busy or the current root is suspended.
 Throws <c>WorkflowAttachmentException</c> when <c>rootActivity</c> already has a parent, has no workflow
 association or belongs to another workflow. Install the root after configuring and attaching its descendants.
 When <c>transferOwnership</c> is TRUE, ownership transfers after root validation and before
-<c>OnInitializeVariables</c> runs on first root assignment. A zero instance address or byte size raises
-<c>WorkflowConfigurationException</c>. Validation and registration failures leave ownership and the previous root
-unchanged. A failed <c>OnInitializeVariables</c> hook removes only variables appended during that attempt,
-preserves earlier variables and the previous root, keeps the registered dynamic root owned by this workflow until
-$Clear or destruction, and allows an idempotent retry. Replaced dynamic roots remain owned until $Clear or
-destruction. Custom hook side effects are not rolled back. The hook must not reenter <c>SetRootActivity</c> or
-clear/dispose this workflow.
+<c>OnInitializeVariables</c> runs on first root assignment. Validation and registration failures leave ownership
+and the previous root unchanged. A failed <c>OnInitializeVariables</c> hook removes only variables appended during
+that attempt, preserves earlier variables and the previous root, keeps the registered dynamic root owned by this
+workflow until $Clear or destruction, and allows an idempotent retry. Replaced dynamic roots remain owned until
+$Clear or destruction. Custom hook side effects are not rolled back. The hook must not reenter
+<c>SetRootActivity</c> or clear/dispose this workflow.
 </description>
 <param name="rootActivity">Root activity to assign, or zero to detach.</param>
 <param name="transferOwnership">TRUE to transfer lifetime ownership of a dynamic rootActivity to this workflow.</param>
@@ -1135,99 +1122,15 @@ IF rootActivity <> 0 THEN
 	validateRootActivityCandidate(rootActivity := rootActivity, sourcePOUName := __POUNAME());
 END_IF
 
-WorkflowElementHelper.TransferElementOwnershipIfRequested(
-	workflow := THIS^,
-	element := rootActivity,
-	transferOwnership := transferOwnership,
-	sourceClassName := ClassName,
-	sourcePOUName := __POUNAME()
-);
+IF transferOwnership THEN
+	RegisterDynamicElement(element := rootActivity);
+END_IF
 
 IF NOT _VariablesInitialized THEN
 	initializeVariables(sourcePOUName := __POUNAME());
 END_IF
 
 _RootActivity := rootActivity;]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="initializeVariables" Id="{aaa141a9-491d-4b4b-863e-6e6e6bf82609}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(* Runs OnInitializeVariables once and removes only additions appended during a failed attempt. *)
-METHOD PRIVATE initializeVariables
-VAR_INPUT
-	sourcePOUName : STRING(128);
-END_VAR
-VAR
-	initialVariableCount : DINT;
-	exceptionCode : __SYSTEM.ExceptionCode;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[initialVariableCount := _VariableStorage.Length;
-
-// Registration appends unique bindings; remove only this attempt's additions on failure.
-__TRY
-	OnInitializeVariables();
-__CATCH(exceptionCode)
-	_VariableStorage.RollbackToLength(initialLength := initialVariableCount);
-
-	TOF_Core.ExceptionManager.RethrowLastException(
-		exceptionCode := exceptionCode,
-		catchPointNamespaceName := NamespaceName,
-		catchPointPOUName := sourcePOUName,
-		catchPointPosition := __POSITION()
-	);
-__ENDTRY
-
-_VariablesInitialized := TRUE;]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="validateRootActivityCandidate" Id="{4f95e6fa-5b71-4014-a305-f7074c1eca6f}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(* Validates that a non-null root activity has no parent and belongs to this workflow. *)
-METHOD PRIVATE validateRootActivityCandidate
-VAR_INPUT
-	rootActivity : IActivity;
-	sourcePOUName : STRING(128);
-END_VAR
-VAR
-	formattedExceptionMessage : TOF_Core.ERROR_MESSAGE;
-	rootParentActivity : IActivity;
-	rootWorkflow : IWorkflow;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[rootParentActivity := rootActivity.ParentActivity;
-
-IF rootParentActivity <> 0 THEN
-	formattedExceptionMessage := TOF_Core.WideStrings.Concat255(
-		"Unable to set root activity for workflow '",
-		Name,
-		"': activity is already attached to a parent activity"
-	);
-
-	WorkflowExceptions.ThrowWorkflowAttachment(
-		sourceNamespaceName := NamespaceName,
-		sourceClassName := ClassName,
-		sourcePOUName := sourcePOUName,
-		sourcePosition := __POSITION(),
-		message := formattedExceptionMessage
-	);
-END_IF
-
-rootWorkflow := rootActivity.Workflow;
-
-IF rootWorkflow = 0 OR_ELSE rootWorkflow.SelfAddress <> SelfAddress THEN
-	formattedExceptionMessage := TOF_Core.WideStrings.Concat255(
-		"Unable to set root activity for workflow '",
-		Name,
-		"': root activity must already belong to this workflow"
-	);
-
-	WorkflowExceptions.ThrowWorkflowAttachment(
-		sourceNamespaceName := NamespaceName,
-		sourceClassName := ClassName,
-		sourcePOUName := sourcePOUName,
-		sourcePosition := __POSITION(),
-		message := formattedExceptionMessage
-	);
-END_IF]]></ST>
       </Implementation>
     </Method>
     <Property Name="StartingAllowed" Id="{95daf790-beb6-482f-b496-9fe693beae09}">
@@ -1321,6 +1224,56 @@ END_VAR]]></Declaration>
 	returnInitialValue := returnInitialValue,
 	variable => variable
 );]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="validateRootActivityCandidate" Id="{4f95e6fa-5b71-4014-a305-f7074c1eca6f}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Validates that a non-null root activity has no parent and belongs to this workflow. *)
+METHOD PRIVATE validateRootActivityCandidate
+VAR_INPUT
+	rootActivity : IActivity;
+	sourcePOUName : STRING(128);
+END_VAR
+VAR
+	formattedExceptionMessage : TOF_Core.ERROR_MESSAGE;
+	rootParentActivity : IActivity;
+	rootWorkflow : IWorkflow;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[rootParentActivity := rootActivity.ParentActivity;
+
+IF rootParentActivity <> 0 THEN
+	formattedExceptionMessage := TOF_Core.WideStrings.Concat255(
+		"Unable to set root activity for workflow '",
+		Name,
+		"': activity is already attached to a parent activity"
+	);
+
+	WorkflowExceptions.ThrowWorkflowAttachment(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := sourcePOUName,
+		sourcePosition := __POSITION(),
+		message := formattedExceptionMessage
+	);
+END_IF
+
+rootWorkflow := rootActivity.Workflow;
+
+IF rootWorkflow = 0 OR_ELSE rootWorkflow.SelfAddress <> SelfAddress THEN
+	formattedExceptionMessage := TOF_Core.WideStrings.Concat255(
+		"Unable to set root activity for workflow '",
+		Name,
+		"': root activity must already belong to this workflow"
+	);
+
+	WorkflowExceptions.ThrowWorkflowAttachment(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := sourcePOUName,
+		sourcePosition := __POSITION(),
+		message := formattedExceptionMessage
+	);
+END_IF]]></ST>
       </Implementation>
     </Method>
   </POU>
