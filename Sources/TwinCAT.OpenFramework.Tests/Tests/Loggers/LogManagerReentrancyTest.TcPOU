@@ -30,6 +30,7 @@ END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
     </Implementation>
+    <Folder Name="Service methods" Id="{61156bfa-8b3b-4bc6-a7ec-ead4289608e8}" />
     <Folder Name="Overriden methods" Id="{667be98a-46b2-49e0-977e-21b1e66d36c1}" />
     <Property Name="ClassName" Id="{48cef0e0-003a-4ab8-857e-54b42a5311b2}">
       <Declaration><![CDATA[// Borrows the concrete class name for the instance lifetime. Callers must not modify it.
@@ -50,6 +51,10 @@ VAR
 	savedFilter : TOF_Core.ILogFilter;
 	outerMessage : TOF_Core.ERROR_MESSAGE := "Outer log manager message";
 	queuedMessage : TOF_Core.ERROR_MESSAGE := "Queued outer message";
+	totalBefore : ULINT;
+	passedBefore : ULINT;
+	warningTotalBefore : ULINT;
+	warningPassedBefore : ULINT;
 	escaped : BOOL;
 END_VAR]]></Declaration>
       <Implementation>
@@ -68,6 +73,8 @@ savedFilter := TOF_Core.LogManager.Filter;
 
 __TRY
 	// 1. Reentrant call inside backend TryLogMessage redirects to built-in AdsLogger without reentering backend.
+	totalBefore := TOF_Core.LogManager.TotalMessageCount;
+	passedBefore := TOF_Core.LogManager.PassedFilterMessageCount;
 	_Probe.ResetProbe();
 	_Probe.ReenterOnTryLog := TRUE;
 	TOF_Core.LogManager.Filter := 0;
@@ -88,8 +95,18 @@ __TRY
 		actual := _Probe.ReentryLogResult,
 		message := "Reentrant TryLogMessage must fall back to built-in AdsLogger for all categories"
 	).IsTrue();
+	Assert.ThatULInt(
+		actual := TOF_Core.LogManager.TotalMessageCount,
+		message := "Reentrant TryLogMessage inside backend must not increment TotalMessageCount"
+	).IsEqualTo(expected := totalBefore + 1);
+	Assert.ThatULInt(
+		actual := TOF_Core.LogManager.PassedFilterMessageCount,
+		message := "Reentrant TryLogMessage inside backend must not increment PassedFilterMessageCount"
+	).IsEqualTo(expected := passedBefore + 1);
 
 	// 2. Reentrant TryLogMessage and ExecuteCurrentTaskLogger inside queued backend Execute stay isolated.
+	totalBefore := TOF_Core.LogManager.TotalMessageCount;
+	passedBefore := TOF_Core.LogManager.PassedFilterMessageCount;
 	_Probe.ResetProbe();
 	_Probe.ReenterOnExecute := TRUE;
 	TOF_Core.LogManager.CurrentTaskLogger := _Queue;
@@ -118,8 +135,20 @@ __TRY
 		actual := _Probe.ReentryLogResult,
 		message := "Reentrant TryLogMessage from Execute must fall back to built-in AdsLogger"
 	).IsTrue();
+	Assert.ThatULInt(
+		actual := TOF_Core.LogManager.TotalMessageCount,
+		message := "Reentrant TryLogMessage inside Execute must not increment TotalMessageCount"
+	).IsEqualTo(expected := totalBefore + 1);
+	Assert.ThatULInt(
+		actual := TOF_Core.LogManager.PassedFilterMessageCount,
+		message := "Reentrant TryLogMessage inside Execute must not increment PassedFilterMessageCount"
+	).IsEqualTo(expected := passedBefore + 1);
 
 	// 3. Reentrant TryLogMessage inside ILogFilter.ShouldLog bypasses filter and CurrentTaskLogger.
+	totalBefore := TOF_Core.LogManager.TotalMessageCount;
+	passedBefore := TOF_Core.LogManager.PassedFilterMessageCount;
+	warningTotalBefore := TOF_Core.LogManager.TotalMessageByCategoryCounts[TOF_Core.LOG_CATEGORY.WARNING];
+	warningPassedBefore := TOF_Core.LogManager.PassedFilterMessageByCategoryCounts[TOF_Core.LOG_CATEGORY.WARNING];
 	_Probe.ResetProbe();
 	_Backend.ResetCapture();
 	_Probe.ReenterOnFilter := TRUE;
@@ -146,8 +175,26 @@ __TRY
 		actual := _Probe.ReentryLogResult,
 		message := "Reentrant logging inside ShouldLog must fall back to built-in AdsLogger"
 	).IsTrue();
+	Assert.ThatULInt(
+		actual := TOF_Core.LogManager.TotalMessageCount,
+		message := "Reentrant logging inside ShouldLog must not increment TotalMessageCount"
+	).IsEqualTo(expected := totalBefore + 1);
+	Assert.ThatULInt(
+		actual := TOF_Core.LogManager.PassedFilterMessageCount,
+		message := "Reentrant logging inside ShouldLog must not increment PassedFilterMessageCount"
+	).IsEqualTo(expected := passedBefore + 1);
+	Assert.ThatULInt(
+		actual := TOF_Core.LogManager.TotalMessageByCategoryCounts[TOF_Core.LOG_CATEGORY.WARNING],
+		message := "Reentrant WARNING inside ShouldLog must not increment category total counter"
+	).IsEqualTo(expected := warningTotalBefore);
+	Assert.ThatULInt(
+		actual := TOF_Core.LogManager.PassedFilterMessageByCategoryCounts[TOF_Core.LOG_CATEGORY.WARNING],
+		message := "Reentrant WARNING inside ShouldLog must not increment category passed counter"
+	).IsEqualTo(expected := warningPassedBefore);
 
 	// 4. Reentrant logging already inside built-in AdsLogger formatting returns FALSE without recursion.
+	totalBefore := TOF_Core.LogManager.TotalMessageCount;
+	passedBefore := TOF_Core.LogManager.PassedFilterMessageCount;
 	_Probe.ResetProbe();
 	_Probe.ReenterOnGetMessage := TRUE;
 	TOF_Core.LogManager.Filter := 0;
@@ -168,11 +215,27 @@ __TRY
 		actual := _Probe.ReentryLogResult,
 		message := "Reentrant logging inside built-in AdsLogger must return FALSE immediately"
 	).IsFalse();
+	Assert.ThatULInt(
+		actual := TOF_Core.LogManager.TotalMessageCount,
+		message := "Rejected recursion inside AdsLogger must not increment TotalMessageCount"
+	).IsEqualTo(expected := totalBefore + 1);
+	Assert.ThatULInt(
+		actual := TOF_Core.LogManager.PassedFilterMessageCount,
+		message := "Rejected recursion inside AdsLogger must not increment PassedFilterMessageCount"
+	).IsEqualTo(expected := passedBefore + 1);
+
+	checkFilterReentrancyWithDefaultLogger();
+	checkTryLogErrorReentrancy();
+	checkTryLogExceptionReentrancy();
+	checkDefaultLoggerRecursionGuard();
+	checkExecuteReentrancyGuards();
+	checkRepeatedFilterReentrancy();
 __CATCH
 	escaped := TRUE;
 __ENDTRY
 
 _Probe.ResetProbe();
+_Backend.ResetCapture();
 TOF_Core.LogManager.Filter := savedFilter;
 TOF_Core.LogManager.CurrentTaskLogger := savedLogger;
 Assert.ThatBool(actual := escaped, message := "LogManager reentrancy checks must return normally").IsFalse();]]></ST>
@@ -208,5 +271,799 @@ PROPERTY SelfSize : ULINT]]></Declaration>
         </Implementation>
       </Get>
     </Property>
+    <Method Name="checkFilterReentrancyWithDefaultLogger" Id="{94127fd4-7961-4e50-911f-146cc3541423}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Checks reentrant TryLogMessage inside ShouldLog when CurrentTaskLogger is 0 (default AdsLogger). *)
+METHOD PRIVATE checkFilterReentrancyWithDefaultLogger
+VAR
+	outerMessage : TOF_Core.ERROR_MESSAGE := "Outer message with default logger";
+	totalBefore : ULINT;
+	passedBefore : ULINT;
+	warningTotalBefore : ULINT;
+	warningPassedBefore : ULINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[totalBefore := TOF_Core.LogManager.TotalMessageCount;
+passedBefore := TOF_Core.LogManager.PassedFilterMessageCount;
+warningTotalBefore := TOF_Core.LogManager.TotalMessageByCategoryCounts[TOF_Core.LOG_CATEGORY.WARNING];
+warningPassedBefore := TOF_Core.LogManager.PassedFilterMessageByCategoryCounts[TOF_Core.LOG_CATEGORY.WARNING];
+
+_Probe.ResetProbe();
+_Probe.ReenterOnFilter := TRUE;
+_Probe.AllowFilterResult := TRUE;
+TOF_Core.LogManager.CurrentTaskLogger := 0;
+TOF_Core.LogManager.Filter := _Probe;
+
+Assert.ThatBool(
+	actual := TOF_Core.LogManager.TryLogMessage(
+		message := outerMessage,
+		category := TOF_Core.LOG_CATEGORY.INFORMATION
+	),
+	message := "Outer TryLogMessage with default logger must succeed after reentrant filter call"
+).IsTrue();
+Assert.ThatUInt(
+	actual := _Probe.FilterCount,
+	message := "Reentrant TryLogMessage inside ShouldLog with AssignedLogger = 0 must bypass filter"
+).IsEqualTo(expected := 1);
+Assert.ThatBool(
+	actual := _Probe.ReentryLogResult,
+	message := "Reentrant TryLogMessage inside ShouldLog with AssignedLogger = 0 must use AdsLogger"
+).IsTrue();
+Assert.ThatULInt(
+	actual := TOF_Core.LogManager.TotalMessageCount,
+	message := "Reentrant TryLogMessage inside ShouldLog must not add to TotalMessageCount"
+).IsEqualTo(expected := totalBefore + 1);
+Assert.ThatULInt(
+	actual := TOF_Core.LogManager.PassedFilterMessageCount,
+	message := "Reentrant TryLogMessage inside ShouldLog must not add to PassedFilterMessageCount"
+).IsEqualTo(expected := passedBefore + 1);
+Assert.ThatULInt(
+	actual := TOF_Core.LogManager.TotalMessageByCategoryCounts[TOF_Core.LOG_CATEGORY.WARNING],
+	message := "Reentrant WARNING inside ShouldLog must not add to WARNING total count"
+).IsEqualTo(expected := warningTotalBefore);
+Assert.ThatULInt(
+	actual := TOF_Core.LogManager.PassedFilterMessageByCategoryCounts[TOF_Core.LOG_CATEGORY.WARNING],
+	message := "Reentrant WARNING inside ShouldLog must not add to WARNING passed count"
+).IsEqualTo(expected := warningPassedBefore);
+
+// Also verify that filter rejection still permits reentrant fallback to AdsLogger without passed increment.
+totalBefore := TOF_Core.LogManager.TotalMessageCount;
+passedBefore := TOF_Core.LogManager.PassedFilterMessageCount;
+warningTotalBefore := TOF_Core.LogManager.TotalMessageByCategoryCounts[TOF_Core.LOG_CATEGORY.WARNING];
+warningPassedBefore := TOF_Core.LogManager.PassedFilterMessageByCategoryCounts[TOF_Core.LOG_CATEGORY.WARNING];
+
+_Probe.ResetProbe();
+_Probe.ReenterOnFilter := TRUE;
+_Probe.AllowFilterResult := FALSE;
+TOF_Core.LogManager.CurrentTaskLogger := 0;
+TOF_Core.LogManager.Filter := _Probe;
+
+Assert.ThatBool(
+	actual := TOF_Core.LogManager.TryLogMessage(
+		message := outerMessage,
+		category := TOF_Core.LOG_CATEGORY.INFORMATION
+	),
+	message := "Outer TryLogMessage must return FALSE when filter rejects"
+).IsFalse();
+Assert.ThatUInt(
+	actual := _Probe.FilterCount,
+	message := "Rejected outer TryLogMessage must invoke filter once"
+).IsEqualTo(expected := 1);
+Assert.ThatBool(
+	actual := _Probe.ReentryLogResult,
+	message := "Reentrant TryLogMessage inside rejected ShouldLog must still fall back to AdsLogger"
+).IsTrue();
+Assert.ThatULInt(
+	actual := TOF_Core.LogManager.TotalMessageCount,
+	message := "Rejected outer TryLogMessage with reentry must increment TotalMessageCount once"
+).IsEqualTo(expected := totalBefore + 1);
+Assert.ThatULInt(
+	actual := TOF_Core.LogManager.PassedFilterMessageCount,
+	message := "Rejected outer TryLogMessage with reentry must not increment PassedFilterMessageCount"
+).IsEqualTo(expected := passedBefore);
+Assert.ThatULInt(
+	actual := TOF_Core.LogManager.TotalMessageByCategoryCounts[TOF_Core.LOG_CATEGORY.WARNING],
+	message := "Reentrant WARNING inside rejected ShouldLog must not increment WARNING total count"
+).IsEqualTo(expected := warningTotalBefore);
+Assert.ThatULInt(
+	actual := TOF_Core.LogManager.PassedFilterMessageByCategoryCounts[TOF_Core.LOG_CATEGORY.WARNING],
+	message := "Reentrant WARNING inside rejected ShouldLog must not increment WARNING passed count"
+).IsEqualTo(expected := warningPassedBefore);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="checkTryLogErrorReentrancy" Id="{adb54968-bf2b-4b26-9f75-4f6a407bfb98}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Checks TryLogError reentrancy during filtering (default logger) and custom backend logging. *)
+METHOD PRIVATE checkTryLogErrorReentrancy
+VAR
+	criticalErrorMessage : TOF_Core.ERROR_MESSAGE := "Critical outer error";
+	standardErrorMessage : TOF_Core.ERROR_MESSAGE := "Standard outer error";
+	criticalError : TOF_Core.ERROR;
+	standardError : TOF_Core.ERROR;
+	totalBefore : ULINT;
+	passedBefore : ULINT;
+	errorTotalBefore : ULINT;
+	errorPassedBefore : ULINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[criticalError.FillSingle(
+	severity := TOF_Core.ERROR_SEVERITY.CRITICAL,
+	sourceNamespaceName := '',
+	sourceClassName := '',
+	sourcePOUName := '',
+	message := criticalErrorMessage,
+	localTimestamp := LDT#2026-12-09-10:00:00,
+	utcTimestamp := LDT#2026-12-09-09:00:00
+);
+standardError.FillSingle(
+	severity := TOF_Core.ERROR_SEVERITY.ERROR,
+	sourceNamespaceName := '',
+	sourceClassName := '',
+	sourcePOUName := '',
+	message := standardErrorMessage,
+	localTimestamp := LDT#2026-12-09-10:00:00,
+	utcTimestamp := LDT#2026-12-09-09:00:00
+);
+
+// Reentrant TryLogError inside ShouldLog with AssignedLogger = 0 bypasses filter and counters.
+totalBefore := TOF_Core.LogManager.TotalMessageCount;
+passedBefore := TOF_Core.LogManager.PassedFilterMessageCount;
+errorTotalBefore := TOF_Core.LogManager.TotalMessageByCategoryCounts[TOF_Core.LOG_CATEGORY.ERROR];
+errorPassedBefore := TOF_Core.LogManager.PassedFilterMessageByCategoryCounts[TOF_Core.LOG_CATEGORY.ERROR];
+
+_Probe.ResetProbe();
+_Probe.ReenterFilterWithTryLogError := TRUE;
+_Probe.AllowFilterResult := TRUE;
+TOF_Core.LogManager.CurrentTaskLogger := 0;
+TOF_Core.LogManager.Filter := _Probe;
+
+Assert.ThatBool(
+	actual := TOF_Core.LogManager.TryLogError(error := criticalError),
+	message := "Outer TryLogError must succeed after reentrant TryLogError inside ShouldLog"
+).IsTrue();
+Assert.ThatUInt(
+	actual := _Probe.FilterCount,
+	message := "Reentrant TryLogError inside ShouldLog must bypass the active filter"
+).IsEqualTo(expected := 1);
+Assert.ThatBool(
+	actual := _Probe.ReentryLogResult,
+	message := "Reentrant TryLogError inside ShouldLog must fall back to built-in AdsLogger"
+).IsTrue();
+Assert.ThatULInt(
+	actual := TOF_Core.LogManager.TotalMessageCount,
+	message := "Reentrant TryLogError inside ShouldLog must not increment TotalMessageCount"
+).IsEqualTo(expected := totalBefore + 1);
+Assert.ThatULInt(
+	actual := TOF_Core.LogManager.PassedFilterMessageCount,
+	message := "Reentrant TryLogError inside ShouldLog must not increment PassedFilterMessageCount"
+).IsEqualTo(expected := passedBefore + 1);
+Assert.ThatULInt(
+	actual := TOF_Core.LogManager.TotalMessageByCategoryCounts[TOF_Core.LOG_CATEGORY.ERROR],
+	message := "Reentrant ERROR inside ShouldLog must not increment ERROR total count"
+).IsEqualTo(expected := errorTotalBefore);
+Assert.ThatULInt(
+	actual := TOF_Core.LogManager.PassedFilterMessageByCategoryCounts[TOF_Core.LOG_CATEGORY.ERROR],
+	message := "Reentrant ERROR inside ShouldLog must not increment ERROR passed count"
+).IsEqualTo(expected := errorPassedBefore);
+
+// Reentrant TryLogError inside custom backend TryLogError bypasses filter, counters, and CurrentTaskLogger.
+totalBefore := TOF_Core.LogManager.TotalMessageCount;
+passedBefore := TOF_Core.LogManager.PassedFilterMessageCount;
+
+_Probe.ResetProbe();
+_Probe.ReenterOnTryLogError := TRUE;
+_Probe.AllowFilterResult := TRUE;
+TOF_Core.LogManager.CurrentTaskLogger := _Probe;
+TOF_Core.LogManager.Filter := _Probe;
+
+Assert.ThatBool(
+	actual := TOF_Core.LogManager.TryLogError(error := standardError),
+	message := "Outer TryLogError must succeed when custom logger triggers reentrant TryLogError"
+).IsTrue();
+Assert.ThatUInt(
+	actual := _Probe.FilterCount,
+	message := "Reentrant TryLogError inside backend must bypass active filter"
+).IsEqualTo(expected := 1);
+Assert.ThatUInt(
+	actual := _Probe.TryLogErrorCount,
+	message := "Reentrant TryLogError inside backend must not reenter CurrentTaskLogger"
+).IsEqualTo(expected := 1);
+Assert.ThatBool(
+	actual := _Probe.ReentryLogResult,
+	message := "Reentrant TryLogError inside backend must fall back to built-in AdsLogger"
+).IsTrue();
+Assert.ThatULInt(
+	actual := TOF_Core.LogManager.TotalMessageCount,
+	message := "Reentrant TryLogError inside backend must not increment TotalMessageCount"
+).IsEqualTo(expected := totalBefore + 1);
+Assert.ThatULInt(
+	actual := TOF_Core.LogManager.PassedFilterMessageCount,
+	message := "Reentrant TryLogError inside backend must not increment PassedFilterMessageCount"
+).IsEqualTo(expected := passedBefore + 1);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="checkTryLogExceptionReentrancy" Id="{d90447ca-6dce-4f5e-9ddf-e72f98dd9d69}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Checks TryLogException reentrancy during filtering (default logger) and custom backend logging. *)
+METHOD PRIVATE checkTryLogExceptionReentrancy
+VAR
+	exceptionCode : __SYSTEM.ExceptionCode;
+	outerException : TOF_Core.IException;
+	totalBefore : ULINT;
+	passedBefore : ULINT;
+	errorTotalBefore : ULINT;
+	errorPassedBefore : ULINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[__TRY
+	TOF_Core.Exceptions.ThrowStandard(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "Outer TryLogException reentrancy probe"
+	);
+__CATCH(exceptionCode)
+	outerException := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := outerException <> 0,
+	message := "TryLogException reentrancy check needs an exception"
+).IsTrue();
+
+IF outerException = 0 THEN
+	RETURN;
+END_IF
+
+// Reentrant TryLogException inside ShouldLog with AssignedLogger = 0 bypasses filter and counters.
+totalBefore := TOF_Core.LogManager.TotalMessageCount;
+passedBefore := TOF_Core.LogManager.PassedFilterMessageCount;
+errorTotalBefore := TOF_Core.LogManager.TotalMessageByCategoryCounts[TOF_Core.LOG_CATEGORY.ERROR];
+errorPassedBefore := TOF_Core.LogManager.PassedFilterMessageByCategoryCounts[TOF_Core.LOG_CATEGORY.ERROR];
+
+_Probe.ResetProbe();
+_Probe.ReenterFilterWithTryLogException := TRUE;
+_Probe.AllowFilterResult := TRUE;
+TOF_Core.LogManager.CurrentTaskLogger := 0;
+TOF_Core.LogManager.Filter := _Probe;
+
+Assert.ThatBool(
+	actual := TOF_Core.LogManager.TryLogException(
+		exception := outerException,
+		severity := TOF_Core.ERROR_SEVERITY.CRITICAL
+	),
+	message := "Outer TryLogException must succeed after reentrant TryLogException inside ShouldLog"
+).IsTrue();
+Assert.ThatUInt(
+	actual := _Probe.FilterCount,
+	message := "Reentrant TryLogException inside ShouldLog must bypass the active filter"
+).IsEqualTo(expected := 1);
+Assert.ThatUInt(
+	actual := _Probe.GetMessageCount,
+	message := "Reentrant TryLogException inside ShouldLog must format via built-in AdsLogger"
+).IsEqualTo(expected := 1);
+Assert.ThatBool(
+	actual := _Probe.ReentryLogResult,
+	message := "Reentrant TryLogException inside ShouldLog must fall back to built-in AdsLogger"
+).IsTrue();
+Assert.ThatULInt(
+	actual := TOF_Core.LogManager.TotalMessageCount,
+	message := "Reentrant TryLogException inside ShouldLog must not increment TotalMessageCount"
+).IsEqualTo(expected := totalBefore + 1);
+Assert.ThatULInt(
+	actual := TOF_Core.LogManager.PassedFilterMessageCount,
+	message := "Reentrant TryLogException inside ShouldLog must not increment PassedFilterMessageCount"
+).IsEqualTo(expected := passedBefore + 1);
+Assert.ThatULInt(
+	actual := TOF_Core.LogManager.TotalMessageByCategoryCounts[TOF_Core.LOG_CATEGORY.ERROR],
+	message := "Reentrant ERROR exception inside ShouldLog must not increment ERROR total count"
+).IsEqualTo(expected := errorTotalBefore);
+Assert.ThatULInt(
+	actual := TOF_Core.LogManager.PassedFilterMessageByCategoryCounts[TOF_Core.LOG_CATEGORY.ERROR],
+	message := "Reentrant ERROR exception inside ShouldLog must not increment ERROR passed count"
+).IsEqualTo(expected := errorPassedBefore);
+
+// Reentrant TryLogException inside custom backend bypasses filter, counters, and CurrentTaskLogger.
+totalBefore := TOF_Core.LogManager.TotalMessageCount;
+passedBefore := TOF_Core.LogManager.PassedFilterMessageCount;
+
+_Probe.ResetProbe();
+_Probe.ReenterOnTryLogException := TRUE;
+_Probe.AllowFilterResult := TRUE;
+TOF_Core.LogManager.CurrentTaskLogger := _Probe;
+TOF_Core.LogManager.Filter := _Probe;
+
+Assert.ThatBool(
+	actual := TOF_Core.LogManager.TryLogException(
+		exception := _Probe,
+		severity := TOF_Core.ERROR_SEVERITY.ERROR
+	),
+	message := "Outer TryLogException must succeed when custom logger triggers reentrant TryLogException"
+).IsTrue();
+Assert.ThatUInt(
+	actual := _Probe.FilterCount,
+	message := "Reentrant TryLogException inside backend must bypass active filter"
+).IsEqualTo(expected := 1);
+Assert.ThatUInt(
+	actual := _Probe.TryLogExceptionCount,
+	message := "Reentrant TryLogException inside backend must not reenter CurrentTaskLogger"
+).IsEqualTo(expected := 1);
+Assert.ThatUInt(
+	actual := _Probe.GetMessageCount,
+	message := "Reentrant TryLogException inside backend must fall back to built-in AdsLogger"
+).IsEqualTo(expected := 1);
+Assert.ThatBool(
+	actual := _Probe.ReentryLogResult,
+	message := "Reentrant TryLogException inside backend must succeed via built-in AdsLogger"
+).IsTrue();
+Assert.ThatULInt(
+	actual := TOF_Core.LogManager.TotalMessageCount,
+	message := "Reentrant TryLogException inside backend must not increment TotalMessageCount"
+).IsEqualTo(expected := totalBefore + 1);
+Assert.ThatULInt(
+	actual := TOF_Core.LogManager.PassedFilterMessageCount,
+	message := "Reentrant TryLogException inside backend must not increment PassedFilterMessageCount"
+).IsEqualTo(expected := passedBefore + 1);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="checkDefaultLoggerRecursionGuard" Id="{51c49ec3-e068-4ed2-abfc-073de2ef7102}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Checks that reentrant TryLogException and TryLogError inside AdsLogger GetMessage return FALSE immediately. *)
+METHOD PRIVATE checkDefaultLoggerRecursionGuard
+VAR
+	totalBefore : ULINT;
+	passedBefore : ULINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[totalBefore := TOF_Core.LogManager.TotalMessageCount;
+passedBefore := TOF_Core.LogManager.PassedFilterMessageCount;
+
+_Probe.ResetProbe();
+_Probe.ReenterGetMessageWithTryLogException := TRUE;
+TOF_Core.LogManager.Filter := 0;
+TOF_Core.LogManager.CurrentTaskLogger := 0;
+
+Assert.ThatBool(
+	actual := TOF_Core.LogManager.TryLogException(
+		exception := _Probe,
+		severity := TOF_Core.ERROR_SEVERITY.ERROR
+	),
+	message := "AdsLogger must finish formatting after rejecting nested TryLogException"
+).IsTrue();
+Assert.ThatUInt(
+	actual := _Probe.GetMessageCount,
+	message := "Nested TryLogException inside GetMessage must not recurse into GetMessage"
+).IsEqualTo(expected := 1);
+Assert.ThatBool(
+	actual := _Probe.ReentryLogResult,
+	message := "Nested TryLogException inside built-in AdsLogger must return FALSE immediately"
+).IsFalse();
+Assert.ThatULInt(
+	actual := TOF_Core.LogManager.TotalMessageCount,
+	message := "Rejected nested TryLogException must not increment TotalMessageCount"
+).IsEqualTo(expected := totalBefore + 1);
+Assert.ThatULInt(
+	actual := TOF_Core.LogManager.PassedFilterMessageCount,
+	message := "Rejected nested TryLogException must not increment PassedFilterMessageCount"
+).IsEqualTo(expected := passedBefore + 1);
+
+totalBefore := TOF_Core.LogManager.TotalMessageCount;
+passedBefore := TOF_Core.LogManager.PassedFilterMessageCount;
+
+_Probe.ResetProbe();
+_Probe.ReenterGetMessageWithTryLogError := TRUE;
+TOF_Core.LogManager.Filter := 0;
+TOF_Core.LogManager.CurrentTaskLogger := 0;
+
+Assert.ThatBool(
+	actual := TOF_Core.LogManager.TryLogException(
+		exception := _Probe,
+		severity := TOF_Core.ERROR_SEVERITY.ERROR
+	),
+	message := "AdsLogger must finish formatting after rejecting nested TryLogError"
+).IsTrue();
+Assert.ThatUInt(
+	actual := _Probe.GetMessageCount,
+	message := "Nested TryLogError inside GetMessage must format exception once"
+).IsEqualTo(expected := 1);
+Assert.ThatBool(
+	actual := _Probe.ReentryLogResult,
+	message := "Nested TryLogError inside built-in AdsLogger must return FALSE immediately"
+).IsFalse();
+Assert.ThatULInt(
+	actual := TOF_Core.LogManager.TotalMessageCount,
+	message := "Rejected nested TryLogError must not increment TotalMessageCount"
+).IsEqualTo(expected := totalBefore + 1);
+Assert.ThatULInt(
+	actual := TOF_Core.LogManager.PassedFilterMessageCount,
+	message := "Rejected nested TryLogError must not increment PassedFilterMessageCount"
+).IsEqualTo(expected := passedBefore + 1);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="checkExecuteReentrancyGuards" Id="{04d2dd70-45c8-4b41-90c4-d73fa4e40440}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Checks ExecuteCurrentTaskLogger guards under InManagerCall, InDefaultLogger, and post-reentry cleanup. *)
+METHOD PRIVATE checkExecuteReentrancyGuards
+VAR
+	outerMessage : TOF_Core.ERROR_MESSAGE := "Execute guard outer message";
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[// Direct custom Execute reentering ExecuteCurrentTaskLogger is blocked by InManagerCall.
+_Probe.ResetProbe();
+_Probe.CallExecuteOnExecute := TRUE;
+TOF_Core.LogManager.Filter := 0;
+TOF_Core.LogManager.CurrentTaskLogger := _Probe;
+
+TOF_Core.LogManager.ExecuteCurrentTaskLogger();
+Assert.ThatUInt(
+	actual := _Probe.ExecuteCount,
+	message := "Direct reentrant ExecuteCurrentTaskLogger must not execute backend twice"
+).IsEqualTo(expected := 1);
+
+// ExecuteCurrentTaskLogger inside ShouldLog is blocked by InManagerCall.
+_Probe.ResetProbe();
+_Probe.CallExecuteOnFilter := TRUE;
+_Probe.AllowFilterResult := TRUE;
+TOF_Core.LogManager.Filter := _Probe;
+TOF_Core.LogManager.CurrentTaskLogger := _Probe;
+
+Assert.ThatBool(
+	actual := TOF_Core.LogManager.TryLogMessage(
+		message := outerMessage,
+		category := TOF_Core.LOG_CATEGORY.INFORMATION
+	),
+	message := "Outer TryLogMessage must succeed when ShouldLog invokes ExecuteCurrentTaskLogger"
+).IsTrue();
+Assert.ThatUInt(
+	actual := _Probe.FilterCount,
+	message := "Filter must be evaluated once when ShouldLog invokes ExecuteCurrentTaskLogger"
+).IsEqualTo(expected := 1);
+Assert.ThatUInt(
+	actual := _Probe.TryLogCount,
+	message := "Outer TryLogMessage must deliver once after blocked ExecuteCurrentTaskLogger"
+).IsEqualTo(expected := 1);
+Assert.ThatUInt(
+	actual := _Probe.ExecuteCount,
+	message := "ExecuteCurrentTaskLogger inside ShouldLog must be blocked by InManagerCall"
+).IsEqualTo(expected := 0);
+
+// ExecuteCurrentTaskLogger inside custom TryLogMessage is blocked by InManagerCall.
+_Probe.ResetProbe();
+_Probe.CallExecuteOnTryLog := TRUE;
+TOF_Core.LogManager.Filter := 0;
+TOF_Core.LogManager.CurrentTaskLogger := _Probe;
+
+Assert.ThatBool(
+	actual := TOF_Core.LogManager.TryLogMessage(
+		message := outerMessage,
+		category := TOF_Core.LOG_CATEGORY.INFORMATION
+	),
+	message := "Outer TryLogMessage must succeed when backend invokes ExecuteCurrentTaskLogger"
+).IsTrue();
+Assert.ThatUInt(
+	actual := _Probe.TryLogCount,
+	message := "Custom TryLogMessage must run once when invoking ExecuteCurrentTaskLogger"
+).IsEqualTo(expected := 1);
+Assert.ThatUInt(
+	actual := _Probe.ExecuteCount,
+	message := "ExecuteCurrentTaskLogger inside backend TryLogMessage must be blocked by InManagerCall"
+).IsEqualTo(expected := 0);
+
+// ExecuteCurrentTaskLogger inside AdsLogger formatting is blocked by InDefaultLogger / InManagerCall.
+_Probe.ResetProbe();
+_Probe.CallExecuteOnGetMessage := TRUE;
+TOF_Core.LogManager.Filter := 0;
+TOF_Core.LogManager.CurrentTaskLogger := 0;
+
+Assert.ThatBool(
+	actual := TOF_Core.LogManager.TryLogException(
+		exception := _Probe,
+		severity := TOF_Core.ERROR_SEVERITY.ERROR
+	),
+	message := "TryLogException must succeed when GetMessage invokes ExecuteCurrentTaskLogger"
+).IsTrue();
+Assert.ThatUInt(
+	actual := _Probe.GetMessageCount,
+	message := "GetMessage must run once when invoking ExecuteCurrentTaskLogger"
+).IsEqualTo(expected := 1);
+Assert.ThatUInt(
+	actual := _Probe.ExecuteCount,
+	message := "ExecuteCurrentTaskLogger inside AdsLogger formatting must be blocked"
+).IsEqualTo(expected := 0);
+
+// Reentrant TryLogException from custom logger into AdsLogger also blocks ExecuteCurrentTaskLogger.
+_Probe.ResetProbe();
+_Probe.ReenterOnTryLogException := TRUE;
+_Probe.CallExecuteOnGetMessage := TRUE;
+TOF_Core.LogManager.Filter := 0;
+TOF_Core.LogManager.CurrentTaskLogger := _Probe;
+
+Assert.ThatBool(
+	actual := TOF_Core.LogManager.TryLogException(
+		exception := _Probe,
+		severity := TOF_Core.ERROR_SEVERITY.ERROR
+	),
+	message := "TryLogException must succeed when fallback AdsLogger formatting blocks ExecuteCurrentTaskLogger"
+).IsTrue();
+Assert.ThatUInt(
+	actual := _Probe.TryLogExceptionCount,
+	message := "Custom TryLogException must run once during fallback ExecuteCurrentTaskLogger guard check"
+).IsEqualTo(expected := 1);
+Assert.ThatUInt(
+	actual := _Probe.GetMessageCount,
+	message := "Fallback AdsLogger must format once while blocking ExecuteCurrentTaskLogger"
+).IsEqualTo(expected := 1);
+Assert.ThatBool(
+	actual := _Probe.ReentryLogResult,
+	message := "Fallback AdsLogger TryLogException must succeed after blocking ExecuteCurrentTaskLogger"
+).IsTrue();
+Assert.ThatUInt(
+	actual := _Probe.ExecuteCount,
+	message := "ExecuteCurrentTaskLogger inside fallback AdsLogger formatting must be blocked"
+).IsEqualTo(expected := 0);
+
+// Exception during CurrentTaskLogger.Execute falls back to DefaultLogger and clears both flags.
+_Probe.ResetProbe();
+_Backend.ResetCapture();
+_Probe.AllowFilterResult := TRUE;
+_Backend.ThrowOnExecute := TRUE;
+TOF_Core.LogManager.Filter := _Probe;
+TOF_Core.LogManager.CurrentTaskLogger := _Backend;
+
+TOF_Core.LogManager.ExecuteCurrentTaskLogger();
+Assert.ThatUInt(
+	actual := _Backend.ExecuteCount,
+	message := "Throwing CurrentTaskLogger.Execute must be attempted once"
+).IsEqualTo(expected := 1);
+
+// Verify reentrancy flags were cleared cleanly and normal filtering, logging, and Execute resume afterwards.
+_Probe.ResetProbe();
+_Backend.ResetCapture();
+_Probe.AllowFilterResult := TRUE;
+TOF_Core.LogManager.Filter := _Probe;
+TOF_Core.LogManager.CurrentTaskLogger := _Backend;
+
+Assert.ThatBool(
+	actual := TOF_Core.LogManager.TryLogMessage(
+		message := outerMessage,
+		category := TOF_Core.LOG_CATEGORY.INFORMATION
+	),
+	message := "Normal TryLogMessage must succeed after reentrancy checks complete"
+).IsTrue();
+TOF_Core.LogManager.ExecuteCurrentTaskLogger();
+Assert.ThatUInt(
+	actual := _Probe.FilterCount,
+	message := "Normal TryLogMessage must invoke Filter after Execute fallback cleanup"
+).IsEqualTo(expected := 1);
+Assert.ThatUInt(
+	actual := _Backend.CapturedCount,
+	message := "Normal TryLogMessage must reach CurrentTaskLogger after reentrancy checks"
+).IsEqualTo(expected := 1);
+Assert.ThatUInt(
+	actual := _Backend.ExecuteCount,
+	message := "Normal ExecuteCurrentTaskLogger must service CurrentTaskLogger after reentrancy checks"
+).IsEqualTo(expected := 1);]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="checkRepeatedFilterReentrancy" Id="{690f8841-760c-4cb9-ae13-c27a853d7582}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Checks that repeated reentrant TryLog calls in ShouldLog preserve InManagerCall and clear InDefaultLogger. *)
+METHOD PRIVATE checkRepeatedFilterReentrancy
+VAR
+	outerMessage : TOF_Core.ERROR_MESSAGE := "Repeated reentry outer message";
+	criticalErrorMessage : TOF_Core.ERROR_MESSAGE := "Repeated reentry outer error";
+	criticalError : TOF_Core.ERROR;
+	exceptionCode : __SYSTEM.ExceptionCode;
+	outerException : TOF_Core.IException;
+	totalBefore : ULINT;
+	passedBefore : ULINT;
+	warningTotalBefore : ULINT;
+	warningPassedBefore : ULINT;
+	errorTotalBefore : ULINT;
+	errorPassedBefore : ULINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[// 1. Two consecutive reentrant TryLogMessage calls inside ShouldLog preserve InManagerCall and clear InDefaultLogger.
+totalBefore := TOF_Core.LogManager.TotalMessageCount;
+passedBefore := TOF_Core.LogManager.PassedFilterMessageCount;
+warningTotalBefore := TOF_Core.LogManager.TotalMessageByCategoryCounts[TOF_Core.LOG_CATEGORY.WARNING];
+warningPassedBefore := TOF_Core.LogManager.PassedFilterMessageByCategoryCounts[TOF_Core.LOG_CATEGORY.WARNING];
+
+_Probe.ResetProbe();
+_Probe.ReenterOnFilter := TRUE;
+_Probe.RepeatReentryOnFilter := TRUE;
+_Probe.CallExecuteOnTryLog := TRUE;
+_Probe.AllowFilterResult := TRUE;
+TOF_Core.LogManager.Filter := _Probe;
+TOF_Core.LogManager.CurrentTaskLogger := _Probe;
+
+Assert.ThatBool(
+	actual := TOF_Core.LogManager.TryLogMessage(
+		message := outerMessage,
+		category := TOF_Core.LOG_CATEGORY.INFORMATION
+	),
+	message := "Outer TryLogMessage must succeed after two reentrant calls in ShouldLog"
+).IsTrue();
+Assert.ThatUInt(
+	actual := _Probe.FilterCount,
+	message := "Repeated reentrant TryLogMessage calls in ShouldLog must keep FilterCount at 1"
+).IsEqualTo(expected := 1);
+Assert.ThatUInt(
+	actual := _Probe.TryLogCount,
+	message := "Repeated reentrant TryLogMessage calls must deliver only the outer call to CurrentTaskLogger"
+).IsEqualTo(expected := 1);
+Assert.ThatUInt(
+	actual := _Probe.ExecuteCount,
+	message := "InManagerCall must remain TRUE into CurrentTaskLogger after reentrant ShouldLog calls"
+).IsEqualTo(expected := 0);
+Assert.ThatBool(
+	actual := _Probe.ReentryLogResult,
+	message := "First reentrant TryLogMessage in ShouldLog must succeed via DefaultLogger"
+).IsTrue();
+Assert.ThatBool(
+	actual := _Probe.SecondReentryLogResult,
+	message := "Second reentrant TryLogMessage in ShouldLog must succeed via DefaultLogger"
+).IsTrue();
+Assert.ThatULInt(
+	actual := TOF_Core.LogManager.TotalMessageCount,
+	message := "Repeated reentrant TryLogMessage calls must not increment TotalMessageCount"
+).IsEqualTo(expected := totalBefore + 1);
+Assert.ThatULInt(
+	actual := TOF_Core.LogManager.PassedFilterMessageCount,
+	message := "Repeated reentrant TryLogMessage calls must not increment PassedFilterMessageCount"
+).IsEqualTo(expected := passedBefore + 1);
+Assert.ThatULInt(
+	actual := TOF_Core.LogManager.TotalMessageByCategoryCounts[TOF_Core.LOG_CATEGORY.WARNING],
+	message := "Repeated reentrant WARNING must not increment WARNING total count"
+).IsEqualTo(expected := warningTotalBefore);
+Assert.ThatULInt(
+	actual := TOF_Core.LogManager.PassedFilterMessageByCategoryCounts[TOF_Core.LOG_CATEGORY.WARNING],
+	message := "Repeated reentrant WARNING must not increment WARNING passed count"
+).IsEqualTo(expected := warningPassedBefore);
+
+// 2. Two consecutive reentrant TryLogError calls inside ShouldLog preserve InManagerCall and clear InDefaultLogger.
+criticalError.FillSingle(
+	severity := TOF_Core.ERROR_SEVERITY.CRITICAL,
+	sourceNamespaceName := '',
+	sourceClassName := '',
+	sourcePOUName := '',
+	message := criticalErrorMessage,
+	localTimestamp := LDT#2026-12-09-10:00:00,
+	utcTimestamp := LDT#2026-12-09-09:00:00
+);
+
+totalBefore := TOF_Core.LogManager.TotalMessageCount;
+passedBefore := TOF_Core.LogManager.PassedFilterMessageCount;
+errorTotalBefore := TOF_Core.LogManager.TotalMessageByCategoryCounts[TOF_Core.LOG_CATEGORY.ERROR];
+errorPassedBefore := TOF_Core.LogManager.PassedFilterMessageByCategoryCounts[TOF_Core.LOG_CATEGORY.ERROR];
+
+_Probe.ResetProbe();
+_Probe.ReenterFilterWithTryLogError := TRUE;
+_Probe.RepeatReentryOnFilter := TRUE;
+_Probe.AllowFilterResult := TRUE;
+TOF_Core.LogManager.Filter := _Probe;
+TOF_Core.LogManager.CurrentTaskLogger := _Probe;
+
+Assert.ThatBool(
+	actual := TOF_Core.LogManager.TryLogError(error := criticalError),
+	message := "Outer TryLogError must succeed after two reentrant TryLogError calls in ShouldLog"
+).IsTrue();
+Assert.ThatUInt(
+	actual := _Probe.FilterCount,
+	message := "Repeated reentrant TryLogError calls in ShouldLog must keep FilterCount at 1"
+).IsEqualTo(expected := 1);
+Assert.ThatUInt(
+	actual := _Probe.TryLogErrorCount,
+	message := "Repeated reentrant TryLogError calls must deliver only the outer call to CurrentTaskLogger"
+).IsEqualTo(expected := 1);
+Assert.ThatBool(
+	actual := _Probe.ReentryLogResult,
+	message := "First reentrant TryLogError in ShouldLog must succeed via DefaultLogger"
+).IsTrue();
+Assert.ThatBool(
+	actual := _Probe.SecondReentryLogResult,
+	message := "Second reentrant TryLogError in ShouldLog must succeed via DefaultLogger"
+).IsTrue();
+Assert.ThatULInt(
+	actual := TOF_Core.LogManager.TotalMessageCount,
+	message := "Repeated reentrant TryLogError calls must not increment TotalMessageCount"
+).IsEqualTo(expected := totalBefore + 1);
+Assert.ThatULInt(
+	actual := TOF_Core.LogManager.PassedFilterMessageCount,
+	message := "Repeated reentrant TryLogError calls must not increment PassedFilterMessageCount"
+).IsEqualTo(expected := passedBefore + 1);
+Assert.ThatULInt(
+	actual := TOF_Core.LogManager.TotalMessageByCategoryCounts[TOF_Core.LOG_CATEGORY.ERROR],
+	message := "Repeated reentrant ERROR must not increment ERROR total count"
+).IsEqualTo(expected := errorTotalBefore);
+Assert.ThatULInt(
+	actual := TOF_Core.LogManager.PassedFilterMessageByCategoryCounts[TOF_Core.LOG_CATEGORY.ERROR],
+	message := "Repeated reentrant ERROR must not increment ERROR passed count"
+).IsEqualTo(expected := errorPassedBefore);
+
+// 3. Two consecutive reentrant TryLogException calls inside ShouldLog preserve InManagerCall.
+__TRY
+	TOF_Core.Exceptions.ThrowStandard(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := "Repeated TryLogException reentrancy probe"
+	);
+__CATCH(exceptionCode)
+	outerException := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := outerException <> 0,
+	message := "Repeated TryLogException reentrancy check needs an exception"
+).IsTrue();
+
+IF outerException = 0 THEN
+	RETURN;
+END_IF
+
+totalBefore := TOF_Core.LogManager.TotalMessageCount;
+passedBefore := TOF_Core.LogManager.PassedFilterMessageCount;
+errorTotalBefore := TOF_Core.LogManager.TotalMessageByCategoryCounts[TOF_Core.LOG_CATEGORY.ERROR];
+errorPassedBefore := TOF_Core.LogManager.PassedFilterMessageByCategoryCounts[TOF_Core.LOG_CATEGORY.ERROR];
+
+_Probe.ResetProbe();
+_Probe.ReenterFilterWithTryLogException := TRUE;
+_Probe.RepeatReentryOnFilter := TRUE;
+_Probe.AllowFilterResult := TRUE;
+TOF_Core.LogManager.Filter := _Probe;
+TOF_Core.LogManager.CurrentTaskLogger := _Probe;
+
+Assert.ThatBool(
+	actual := TOF_Core.LogManager.TryLogException(
+		exception := outerException,
+		severity := TOF_Core.ERROR_SEVERITY.CRITICAL
+	),
+	message := "Outer TryLogException must succeed after two reentrant TryLogException calls in ShouldLog"
+).IsTrue();
+Assert.ThatUInt(
+	actual := _Probe.FilterCount,
+	message := "Repeated reentrant TryLogException calls in ShouldLog must keep FilterCount at 1"
+).IsEqualTo(expected := 1);
+Assert.ThatUInt(
+	actual := _Probe.TryLogExceptionCount,
+	message := "Repeated reentrant TryLogException calls must deliver only the outer call to CurrentTaskLogger"
+).IsEqualTo(expected := 1);
+Assert.ThatUInt(
+	actual := _Probe.GetMessageCount,
+	message := "Both reentrant TryLogException calls in ShouldLog must format via DefaultLogger"
+).IsEqualTo(expected := 2);
+Assert.ThatBool(
+	actual := _Probe.ReentryLogResult,
+	message := "First reentrant TryLogException in ShouldLog must succeed via DefaultLogger"
+).IsTrue();
+Assert.ThatBool(
+	actual := _Probe.SecondReentryLogResult,
+	message := "Second reentrant TryLogException in ShouldLog must succeed via DefaultLogger"
+).IsTrue();
+Assert.ThatULInt(
+	actual := TOF_Core.LogManager.TotalMessageCount,
+	message := "Repeated reentrant TryLogException calls must not increment TotalMessageCount"
+).IsEqualTo(expected := totalBefore + 1);
+Assert.ThatULInt(
+	actual := TOF_Core.LogManager.PassedFilterMessageCount,
+	message := "Repeated reentrant TryLogException calls must not increment PassedFilterMessageCount"
+).IsEqualTo(expected := passedBefore + 1);
+Assert.ThatULInt(
+	actual := TOF_Core.LogManager.TotalMessageByCategoryCounts[TOF_Core.LOG_CATEGORY.ERROR],
+	message := "Repeated reentrant ERROR exception must not increment ERROR total count"
+).IsEqualTo(expected := errorTotalBefore);
+Assert.ThatULInt(
+	actual := TOF_Core.LogManager.PassedFilterMessageByCategoryCounts[TOF_Core.LOG_CATEGORY.ERROR],
+	message := "Repeated reentrant ERROR exception must not increment ERROR passed count"
+).IsEqualTo(expected := errorPassedBefore);]]></ST>
+      </Implementation>
+    </Method>
   </POU>
 </TcPlcObject>

@@ -13,10 +13,10 @@ _Wait.Interval := LTIME#1S;
 _SetCounter.ConfigureFromValue(targetVariableName := 'Counter', value := _CompletedCounter);
 _Sequence.AddChildActivity(activity := _Wait);
 _Sequence.AddChildActivity(activity := _SetCounter);
-_Workflow.SetRootActivity(rootActivity := _Sequence);
+_Workflow.Configure(rootActivity := _Sequence);
 ```
 
-`SetRootActivity` publishes the assembled sequence as the root at the end of `Build`.
+`Configure` publishes the assembled sequence as the root at the end of `Build`.
 The procedure waits one second and then writes `1` to `Counter`, which starts at `0`.
 The node instances occupy static storage. Configuration still allocates memory for the
 sequence's child list, the scope's name and current and initial values, and the
@@ -132,7 +132,7 @@ _Body.AddChildActivity(activity := _CheckStop);
 _Body.AddChildActivity(activity := _CheckRetry);
 _Body.AddChildActivity(activity := _ApplyResult);
 _Loop.Configure(condition := _MoreResults, body := _Body);
-_Workflow.SetRootActivity(rootActivity := _Loop);
+_Workflow.Configure(rootActivity := _Loop);
 ```
 
 A parallel branch may contain its own loop, so `Parallel → While → Break`
@@ -217,8 +217,9 @@ advancing the other branches. A branch that remains suspended also keeps the fai
 Parallel reaches `PASSIVE_FAILED` after the held branches have stopped. This applies to
 `WAIT_ANY` when cancellation fails after a winner completes.
 
+Activities are designed to execute inside an `IWorkflow`, propagating execution failures upward as exceptions.
 To keep diagnostic data across a reset or graph disposal, call `FailError.CopyTo` (or `ERROR.CopyFrom`)
-on your `IWorkflow` or `IActivity` with a caller-owned `TOF_Core.ERROR`.
+on your `IWorkflow` with a caller-owned `TOF_Core.ERROR`.
 Read `ICatchActivity.CaughtError` for the current diagnostic passed to a Catch branch, or call
 `CaughtError.CopyTo` (or `ERROR.CopyFrom`) to keep an independent copy.
 
@@ -327,7 +328,7 @@ condition or stepping an activity outside the normal loop, write changes through
 first. Remember that reset restoration happens when the owner finishes resetting; distinguish that
 restoration from subsequent PLC input updates on later scans.
 
-You may cache `GENERIC_VALUE` descriptors obtained after a successful `SetRootActivity` or `LoadWorkflow`
+You may cache `GENERIC_VALUE` descriptors obtained after a successful `Configure` or `LoadWorkflow`
 within the owning task:
 
 * Both the current and initial value addresses remain stable until the variable entry is removed, including
@@ -508,7 +509,7 @@ __QUERYINTERFACE(element, delay);
 
 delay.Interval := LTIME#1S;
 sequence.AddChildActivity(activity := delay);
-workflow.SetRootActivity(rootActivity := sequence);
+workflow.Configure(rootActivity := sequence);
 ```
 
 Both queries use the interfaces of the named built-in types. The attachment calls use the
@@ -535,11 +536,11 @@ TOF_Core.DynamicMemoryManager.EnsureAllocated(address := delay);
 delay^.Interval := LTIME#1S;
 
 sequence^.AddChildActivity(activity := delay^, transferOwnership := TRUE);
-workflow.SetRootActivity(rootActivity := sequence^, transferOwnership := TRUE);
+workflow.Configure(rootActivity := sequence^, transferOwnership := TRUE);
 ```
 
-Pass `transfer*Ownership := TRUE` when attaching a dynamically allocated node (`SetRootActivity`,
-`AddChildActivity`, `AddChildCondition`, `AddBranch`, or `Configure`). Leave the flag at its default
+Pass `transfer*Ownership := TRUE` when attaching a dynamically allocated node (`Configure`,
+`AddChildActivity`, `AddChildCondition`, or `AddBranch`). Leave the flag at its default
 `FALSE` for static FB fields, externally managed instances, and dynamic elements already created and
 registered through `WorkflowElementFactory.CreateElement`.
 

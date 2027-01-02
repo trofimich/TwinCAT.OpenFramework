@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <TcPlcObject Version="1.1.0.1">
   <POU Name="AggregateException" Id="{8695c106-e7fb-42e2-9023-16f2aac84192}" SpecialFunc="None">
     <Declaration><![CDATA[(*
@@ -8,15 +8,20 @@ License: https://opensource.org/license/mit
 *)
 
 (*!
-<summary>Holds at most 255 flattened entries. Inner exception graphs must be acyclic.</summary>
+<summary>
+Holds at most Parameters.AGGREGATE_EXCEPTION_MAX_INNER_EXCEPTION_COUNT flattened entries. Inner exception
+graphs must be acyclic.
+</summary>
 <description>
-Input graphs must already be acyclic, including graphs from custom implementations. AddInnerException rejects
-paths back to this instance before adding any entries, using a StandardException without an inner cause.
-Stored entries and GetInnerException use read-only views; ownership remains with the task memory manager. Root
-lookup returns a borrowed read-only view of the first entry's root, or this instance when empty. ToError
-copies the entry count summary and the first entry's deepest cause into one ERROR, using the aggregate
-timestamps and caller-supplied severity. Dynamic copies are explicitly registered by Clone after construction;
-plain __NEW does not transfer ownership to the task manager.
+Stores inner exception references in a fixed-capacity embedded array configured by
+Parameters.AGGREGATE_EXCEPTION_MAX_INNER_EXCEPTION_COUNT. Input graphs must already be acyclic, including
+graphs from custom implementations. AddInnerException rejects paths back to this instance before adding any
+entries, using a StandardException without an inner cause, and raises StaticCollectionFullException if adding a
+flattened entry would exceed the configured capacity. Stored entries and GetInnerException use read-only
+views; ownership remains with the task memory manager. Root lookup returns a borrowed read-only view of the
+first entry's root, or this instance when empty. ToError copies the entry count summary and the first entry's
+deepest cause into one ERROR, using the aggregate timestamps and caller-supplied severity. Dynamic copies are
+explicitly registered by Clone after construction; plain __NEW does not transfer ownership to the task manager.
 </description>
 *)
 
@@ -29,17 +34,10 @@ VAR_STAT
 	_ClassName : STRING := __POUNAME();
 END_VAR
 VAR
-	_InnerExceptions : POINTER TO IReadOnlyException;
+	_InnerExceptions : ARRAY [0..MAX(UINT#1, Parameters.AGGREGATE_EXCEPTION_MAX_INNER_EXCEPTION_COUNT) - 1]
+		OF IReadOnlyException;
 	{attribute 'hide'}
 	_InnerExceptionCount : UINT;
-	{attribute 'hide'}
-	_InnerExceptionCapacity : UINT;
-END_VAR
-VAR CONSTANT
-	MAX_INNER_EXCEPTION_COUNT : UINT := 255;
-	// Initial entry capacity allocated when the first inner exception is added.
-	{attribute 'hide'}
-	INITIAL_INNER_EXCEPTION_CAPACITY : UINT := 4;
 END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
@@ -49,16 +47,19 @@ END_VAR]]></Declaration>
       <Declaration><![CDATA[(*!
 <summary>Flattens aggregates; borrows dynamic inners and clones static inners for automatic cleanup.</summary>
 <description>
-Owns only the reference array. Accepts read-only causes; static inputs are cloned and dynamic inputs are
-borrowed without exposing Clear. Allocation failure uses the shared fatal memory latch. The supplied graph
-must already be acyclic, including graphs from custom implementations. The entire input graph is searched
-before adding entries. A path back to this instance raises StandardException without changing this instance.
+Stores references in the instance's fixed-capacity array without heap allocation for the array itself.
+Accepts read-only causes; static inputs are cloned and dynamic inputs are borrowed without exposing Clear.
+Cloning a static cause follows the shared terminal allocation-failure policy. The supplied graph must
+already be acyclic, including graphs from custom implementations. The entire input graph is searched before
+adding entries. A path back to this instance raises StandardException without changing this instance.
 Validation follows IGeneralException and IAggregateException edges; inputs must remain live and stable during
 traversal. Shared causes in separate branches are allowed. Null/empty aggregate inputs add nothing. Exceeding
-255 entries raises latched OUT_OF_MEMORY before preparing the next entry. After graph validation, flattening
-is incremental: prior successful additions are not rolled back on allocation or cloning failure. Marked FINAL
-to preserve the internal array, capacity, and acyclic-graph invariants.
+Parameters.AGGREGATE_EXCEPTION_MAX_INNER_EXCEPTION_COUNT entries raises StaticCollectionFullException
+before preparing the next entry. After graph validation, flattening is incremental: prior successful
+additions are not rolled back on capacity overflow or cloning failure. Marked FINAL to preserve the
+internal array, capacity, and acyclic-graph invariants.
 </description>
+<param name="innerException">Read-only exception or aggregate to flatten into this aggregate; null is ignored.</param>
 *)
 
 METHOD FINAL AddInnerException
@@ -70,7 +71,6 @@ VAR
 	i : DINT;
 	
 	preparedInnerException : IReadOnlyException;
-
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF innerException = 0 THEN
@@ -91,18 +91,22 @@ IF __QUERYINTERFACE(innerException, aggregateException) THEN
 		AddInnerException(innerException := aggregateException.GetInnerException(index := i));
 	END_FOR
 ELSE
-	IF _InnerExceptionCount >= MAX_INNER_EXCEPTION_COUNT THEN
-		DynamicMemoryManager.RaiseAllocationFailure();
+	IF _InnerExceptionCount >= Parameters.AGGREGATE_EXCEPTION_MAX_INNER_EXCEPTION_COUNT THEN
+		Exceptions.ThrowStaticCollectionFull(
+			sourceNamespaceName := CurrentNamespace.Name,
+			sourceClassName := ClassName,
+			sourcePOUName := __POUNAME(),
+			sourcePosition := __POSITION(),
+			collectionName := "AggregateException",
+			capacity := TO_UDINT(Parameters.AGGREGATE_EXCEPTION_MAX_INNER_EXCEPTION_COUNT)
+		);
 	END_IF
 
-	// Prepare the inner before replacing any existing array storage.
 	IF innerException.IsDynamicInstance THEN
 		preparedInnerException := innerException;
 	ELSE
 		__QUERYINTERFACE(innerException.Clone(), preparedInnerException);
 	END_IF
-
-	ensureInnerExceptionCapacity(requiredCapacity := _InnerExceptionCount + 1);
 
 	_InnerExceptions[_InnerExceptionCount] := preparedInnerException;
 	_InnerExceptionCount := _InnerExceptionCount + 1;
@@ -121,36 +125,40 @@ PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
     </Property>
     <Method Name="Clear" Id="{e4a1b8c7-9686-4ca1-8667-c1a80c4453a6}">
       <Declaration><![CDATA[(*!
-<summary>Releases the owned reference array and resets metadata; does not delete borrowed inners.</summary>
+<summary>Clears stored entry references and resets metadata; does not delete borrowed inners.</summary>
 <description>
-Resets the entry count, source and timestamps. Repeated Clear is allowed. Does not delete the exception
-instance or unregister it from task cleanup. Other aggregates and clones borrowing the same causes remain
-valid until their task cleanup. An attached dynamic cause must not be cleared through an alias.
+Clears active array slots and resets the entry count, source, and timestamps. Repeated Clear is allowed. Does
+not delete the exception instance or unregister it from task cleanup. Other aggregates and clones borrowing
+the same causes remain valid until their task cleanup. An attached dynamic cause must not be cleared through
+an alias.
 </description>
 *)
 
-METHOD Clear]]></Declaration>
+METHOD Clear
+VAR
+	i : DINT;
+END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[IF _InnerExceptions <> 0 THEN
-	__DELETE(_InnerExceptions);
-END_IF
+        <ST><![CDATA[FOR i := 0 TO TO_DINT(_InnerExceptionCount) - 1 DO
+	_InnerExceptions[i] := 0;
+END_FOR
 
 _InnerExceptionCount := 0;
-_InnerExceptionCapacity := 0;
 
 SUPER^.Clear();]]></ST>
       </Implementation>
     </Method>
     <Method Name="Clone" Id="{486d4ff9-908c-48b8-a667-acc4326b9c0c}">
       <Declaration><![CDATA[(*!
-<summary>Returns a distinct auto-disposed aggregate with copied metadata and its own reference array.</summary>
+<summary>Returns a distinct auto-disposed aggregate with copied metadata and embedded entry storage.</summary>
 <description>
-Empty aggregates also produce a distinct empty clone. Copies source metadata and timestamps and preserves entry
-order. The task memory manager owns the clone until cleanup. Callers must never delete or adopt it.
+Empty aggregates also produce a distinct empty clone. Allocates the clone instance once without a separate
+inner-array allocation, copies source metadata and timestamps, and preserves entry order. The task memory
+manager owns the clone until cleanup. Callers must never delete or adopt it.
 <note type="information">
-The clone and source aggregate have separate reference arrays and share the prepared dynamic causes. Clearing
-the source aggregate leaves the clone and the shared causes intact. Keep each shared cause unchanged until its
-task cleanup.
+The clone and source aggregate own separate embedded entry arrays and share the prepared dynamic causes.
+Clearing the source aggregate leaves the clone and the shared causes intact. Keep each shared cause unchanged
+until its task cleanup.
 </note>
 Allocation failure uses the shared terminal memory mechanism. Descendants with additional payload must
 override Clone to preserve that payload and their concrete type. Registers the newly constructed instance
@@ -182,9 +190,9 @@ Clone := exceptionClone^;]]></ST>
 Destination must be empty and distinct from source. This helper does not clear existing entries. Source and
 its causes must remain live during copying. Copies metadata and adds source entries using AddInnerException's
 ownership rules; does not transfer ownership or extend cause lifetime. Copying is incremental, without
-rollback on allocation or cloning failure. Marked FINAL to preserve internal buffer reservation and copying
-invariants.
+rollback on capacity overflow or cloning failure. Marked FINAL to preserve entry-copying invariants.
 </description>
+<param name="sourceException">Source aggregate whose metadata and entries are copied.</param>
 *)
 
 METHOD PROTECTED FINAL CopyFields
@@ -194,7 +202,6 @@ END_VAR
 VAR
 	i : DINT;
 	sourceInnerCount : UINT;
-	requiredCapacity : UDINT;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[_SourceFullPOUName := sourceException.SourceFullPOUName;
@@ -203,16 +210,6 @@ _LocalTimestamp := sourceException.LocalTimestamp;
 _UtcTimestamp := sourceException.UtcTimestamp;
 
 sourceInnerCount := sourceException.InnerExceptionCount;
-
-IF sourceInnerCount > 0 THEN
-	requiredCapacity := TO_UDINT(_InnerExceptionCount) + TO_UDINT(sourceInnerCount);
-
-	IF requiredCapacity > MAX_INNER_EXCEPTION_COUNT THEN
-		requiredCapacity := MAX_INNER_EXCEPTION_COUNT;
-	END_IF
-
-	ensureInnerExceptionCapacity(requiredCapacity := TO_UINT(requiredCapacity));
-END_IF
 
 FOR i := 0 TO TO_DINT(sourceInnerCount) - 1 DO
 	AddInnerException(innerException := sourceException.GetInnerException(index := i));
@@ -235,69 +232,11 @@ PROPERTY Empty : BOOL]]></Declaration>
         </Implementation>
       </Get>
     </Property>
-    <Method Name="ensureInnerExceptionCapacity" Id="{5970371c-ae64-4e38-a894-2f31710798e8}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(*
-Ensures the internal exception reference array can hold at least requiredCapacity entries.
-
-Starts at INITIAL_INNER_EXCEPTION_CAPACITY and doubles capacity up to MAX_INNER_EXCEPTION_COUNT.
-Leaves existing storage intact and raises terminal allocation failure on overflow or allocation failure.
-*)
-
-METHOD PRIVATE ensureInnerExceptionCapacity
-VAR_INPUT
-	requiredCapacity : UINT;
-END_VAR
-VAR
-	newCapacity : UINT;
-	newInnerExceptionArray : POINTER TO IReadOnlyException;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[IF requiredCapacity > MAX_INNER_EXCEPTION_COUNT THEN
-	DynamicMemoryManager.RaiseAllocationFailure();
-END_IF
-
-IF requiredCapacity <= _InnerExceptionCapacity THEN
-	RETURN;
-END_IF
-
-IF _InnerExceptionCapacity = 0 THEN
-	newCapacity := INITIAL_INNER_EXCEPTION_CAPACITY;
-ELSE
-	newCapacity := _InnerExceptionCapacity;
-END_IF
-
-WHILE newCapacity < requiredCapacity AND_THEN newCapacity < MAX_INNER_EXCEPTION_COUNT DO
-	IF newCapacity <= MAX_INNER_EXCEPTION_COUNT / 2 THEN
-		newCapacity := newCapacity * 2;
-	ELSE
-		newCapacity := MAX_INNER_EXCEPTION_COUNT;
-	END_IF
-END_WHILE
-
-newInnerExceptionArray := __NEW(POINTER TO IReadOnlyException, newCapacity);
-DynamicMemoryManager.EnsureAllocated(address := newInnerExceptionArray);
-
-IF _InnerExceptionCount > 0 THEN
-	Tc2_System.MEMCPY(
-		destAddr := newInnerExceptionArray,
-		srcAddr := _InnerExceptions,
-		n := TO_UDINT(TO_ULINT(XSIZEOF(POINTER TO IReadOnlyException)) * TO_ULINT(_InnerExceptionCount))
-	);
-END_IF
-
-IF _InnerExceptions <> 0 THEN
-	__DELETE(_InnerExceptions);
-END_IF
-
-_InnerExceptions := newInnerExceptionArray;
-_InnerExceptionCapacity := newCapacity;]]></ST>
-      </Implementation>
-    </Method>
     <Method Name="FB_exit" Id="{56b27e89-e503-4505-9d3d-a810a3015a78}">
       <Declaration><![CDATA[(*!
 <summary>Clears the aggregate during destruction.</summary>
 <description>
-Releases its own entry storage according to Clear. Referenced exception objects remain owned by their lifetime
+Clears its entry references according to Clear. Referenced exception objects remain owned by their lifetime
 manager; cleanup must not raise exceptions.
 </description>
 *)
@@ -419,9 +358,9 @@ END_IF]]></ST>
       <Declaration><![CDATA[(*!
 <summary>Returns the number of immediate exceptions in the aggregate.</summary>
 <description>
-Counts direct entries, not recursively nested causes. The aggregate supports at most 255 entries. Descendants
-cannot replace this view of the stored aggregate entries; entry indexing and count refer to the same internal
-storage.
+Counts direct entries, not recursively nested causes. Maximum capacity is configured by
+Parameters.AGGREGATE_EXCEPTION_MAX_INNER_EXCEPTION_COUNT. Descendants cannot replace this view of the stored
+aggregate entries; entry indexing and count refer to the same internal storage.
 </description>
 *)
 {attribute 'monitoring' := 'call'}
@@ -499,11 +438,13 @@ ExceptionManager.Throw(exception := THIS^);]]></ST>
       <Declaration><![CDATA[(*!
 <summary>Copies aggregate diagnostics and the first branch's root cause into one ERROR.</summary>
 <description>
-The top message summarizes the number of entries. Root message and source come
-from GetRootException, following the first entry to its deepest cause. Uses this aggregate's timestamps and
-the supplied severity. Copies diagnostic values without transferring exception ownership. An empty aggregate
-produces an explicit empty-aggregate description and no root message. An invalid target reference is ignored.
-Computed diagnostic strings are held in local buffers for the duration of the receiving call.
+Completes without raising exceptions or allocating dynamic memory, assuming an acyclic inner-cause graph and
+non-throwing <c>GetMessage</c> / <c>GetRootException</c> implementations on stored entries. The top message
+summarizes the number of entries. Root message and source come from <c>GetRootException</c>, following the
+first entry to its deepest cause. Uses this aggregate's timestamps and the supplied severity. Copies diagnostic
+values without transferring exception ownership. An empty aggregate produces an explicit empty-aggregate
+description and no root message. An invalid target reference is ignored. Computed diagnostic strings are held
+in local buffers for the duration of the receiving call.
 </description>
 <param name="targetError">Destination whose diagnostic fields are replaced.</param>
 <param name="severity">Severity assigned to the resulting ERROR.</param>

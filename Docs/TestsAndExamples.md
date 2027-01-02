@@ -10,7 +10,7 @@ project. Previous library resolutions are preserved. Compilation and execution o
 
 The split of the file regressions was checked against `DirectoryTest` and `FileContentManagerOperationsTest`:
 text creation/reading, the read-only error, write cancellation and reuse already run as separate leaf scenarios.
-The fixtures use separate directories. In Samples, `DemoWorkflowController` (`AddChildActivity`, `SetRootActivity`,
+The fixtures use separate directories. In Samples, `DemoWorkflowController` (`AddChildActivity`, `Configure`,
 `RequestStart`), `IntersectionController.AssignPlugins` and the cyclic `Runner.Execute` were verified.
 Practical steps for `Workflow` and `Intersection` remain in `Guides` and `Samples`.
 

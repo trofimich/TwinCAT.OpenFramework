@@ -1,5 +1,5 @@
 ﻿<?xml version="1.0" encoding="utf-8"?>
-<TcPlcObject Version="1.1.0.1">
+<TcPlcObject Version="1.1.0.1" ProductVersion="3.1.4026.21">
   <POU Name="AggregateExceptionGrowthTest" Id="{8c468cc8-10c6-4ec5-9a45-5a57d9555810}" SpecialFunc="None">
     <Declaration><![CDATA[(*
 SPDX-FileCopyrightText: © 2026 Oleksandr Tiutyk <trofimich@gmail.com>
@@ -8,7 +8,7 @@ License: https://opensource.org/license/mit
 *)
 
 (*
-Checks aggregate buffer growth across multiple capacity thresholds, flattening, cloning, clear and reuse.
+Checks fixed-capacity aggregate storage, flattening, overflow rejection, cloning, clear and reuse.
 
 Uses one task and stays at a stable address while assertions are bound to this instance.
 *)
@@ -29,29 +29,77 @@ END_VAR]]></Declaration>
     </Implementation>
     <Folder Name="Overriden methods" Id="{b61f8017-855a-4719-a976-a65279a04251}" />
     <Folder Name="Service methods" Id="{ba6059d8-3cd4-49dd-978d-adf14fad2c5e}" />
+    <Property Name="ClassName" Id="{c45388ef-3d68-4852-b2e0-c8e054d402ab}">
+      <Declaration><![CDATA[// Borrows the concrete class name. Callers must not modify it.
+{attribute 'monitoring' := 'call'}
+PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
+      <Get Name="Get" Id="{d463e13e-108e-4839-b188-be1b030c2b40}">
+        <Declaration><![CDATA[]]></Declaration>
+        <Implementation>
+          <ST><![CDATA[ClassName REF= _ClassName;]]></ST>
+        </Implementation>
+      </Get>
+    </Property>
+    <Method Name="createStandardCause" Id="{73c772a9-ac85-43e4-985e-5d134d305e04}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Throws and captures a task-managed StandardException cause for aggregate setup. *)
+METHOD PRIVATE createStandardCause : TOF_Core.IStandardException
+VAR_INPUT
+	message : TOF_Core.ERROR_MESSAGE;
+END_VAR
+VAR
+	exceptionCode : __SYSTEM.ExceptionCode;
+	caught : TOF_Core.IException;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[__TRY
+	TOF_Core.Exceptions.ThrowStandard(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		message := message
+	);
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+__ENDTRY
+
+IF NOT __QUERYINTERFACE(caught, createStandardCause) THEN
+	createStandardCause := 0;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
     <Method Name="ExecuteTest" Id="{0b2cb4f6-103e-4f05-9bb8-1c3b33d2b250}" FolderPath="Overriden methods\">
       <Declaration><![CDATA[(*
-Populates an aggregate across 4, 8, 16 and 32 capacity boundaries into 64 slots, verifies order,
-cloning with pre-reserved capacity, repeated Clear and subsequent growth after Clear.
+Populates an aggregate to Parameters.AGGREGATE_EXCEPTION_MAX_INNER_EXCEPTION_COUNT entries using direct and
+flattened additions, checks order, out-of-range lookups, overflow rejection without OOM latch, cloning,
+repeated Clear and reuse after Clear.
 *)
 METHOD PROTECTED ExecuteTest
 VAR CONSTANT
-	DIRECT_ENTRY_COUNT : DINT := 20;
-	FLATTENED_ENTRY_COUNT : DINT := 15;
-	TOTAL_ENTRY_COUNT : DINT := 35;
-	REUSE_ENTRY_COUNT : DINT := 6;
+	MAX_ENTRY_COUNT : UINT := TOF_Core.Parameters.AGGREGATE_EXCEPTION_MAX_INNER_EXCEPTION_COUNT;
+	DIRECT_ENTRY_COUNT : UINT := MAX_ENTRY_COUNT / 2;
+	FLATTENED_ENTRY_COUNT : UINT := MAX_ENTRY_COUNT - DIRECT_ENTRY_COUNT;
 END_VAR
 VAR
 	exceptionCode : __SYSTEM.ExceptionCode;
 	caught : TOF_Core.IException;
 	cause : TOF_Core.IStandardException;
-	expectedCauses : ARRAY [0..TOTAL_ENTRY_COUNT - 1] OF TOF_Core.IReadOnlyException;
+	overflowCause : TOF_Core.IStandardException;
+	fullException : TOF_Core.IStaticCollectionFullException;
+	expectedCauses : ARRAY [0..MAX(UINT#1, TOF_Core.Parameters.AGGREGATE_EXCEPTION_MAX_INNER_EXCEPTION_COUNT) - 1]
+		OF TOF_Core.IReadOnlyException;
 	observedCause : TOF_Core.IReadOnlyException;
 	firstCloneCause : TOF_Core.IReadOnlyException;
 	lastCloneCause : TOF_Core.IReadOnlyException;
 	clonedObject : TOF_Core.IObject;
 	clonedAggregate : TOF_Core.IAggregateException;
 	causeMessage : TOF_Core.ERROR_MESSAGE;
+	reuseCount : UINT;
 	i : DINT;
 END_VAR]]></Declaration>
       <Implementation>
@@ -60,40 +108,37 @@ END_VAR]]></Declaration>
 	RETURN;
 END_IF
 
-FOR i := 0 TO TOTAL_ENTRY_COUNT - 1 DO
+IF MAX_ENTRY_COUNT < 2 THEN
+	RecordFailure(message := "Aggregate capacity test requires capacity of at least 2");
+	RETURN;
+END_IF
+
+FOR i := 0 TO TO_DINT(MAX_ENTRY_COUNT) - 1 DO
 	causeMessage := TOF_Core.WideStrings.Concat255("Cause ", TO_WSTRING(i));
-	caught := 0;
+	cause := createStandardCause(message := causeMessage);
 
-	__TRY
-		TOF_Core.Exceptions.ThrowStandard(
-			sourceNamespaceName := NamespaceName,
-			sourceClassName := ClassName,
-			sourcePOUName := 'RaiseCause',
-			sourcePosition := __POSITION(),
-			message := causeMessage
-		);
-	__CATCH(exceptionCode)
-		caught := TOF_Core.ExceptionManager.GetLastException(
-			exceptionCode := exceptionCode,
-			catchPointNamespaceName := NamespaceName,
-			catchPointPOUName := __POUNAME(),
-			catchPointPosition := __POSITION()
-		);
-	__ENDTRY
-
-	IF NOT __QUERYINTERFACE(caught, cause) THEN
-		RecordFailure(message := "Aggregate growth setup must capture a dynamic StandardException");
+	IF cause = 0 THEN
+		RecordFailure(message := "Aggregate capacity setup must capture a dynamic StandardException");
 		RETURN;
 	END_IF
 
 	expectedCauses[i] := cause;
 
-	IF i < DIRECT_ENTRY_COUNT THEN
+	IF i < TO_DINT(DIRECT_ENTRY_COUNT) THEN
 		_Aggregate.AddInnerException(innerException := cause);
 	ELSE
 		_NestedAggregate.AddInnerException(innerException := cause);
 	END_IF
 END_FOR
+
+Assert.ThatUInt(
+	actual := _Aggregate.InnerExceptionCount,
+	message := "Direct additions must populate the first portion of aggregate capacity"
+).IsEqualTo(expected := DIRECT_ENTRY_COUNT);
+Assert.ThatUInt(
+	actual := _NestedAggregate.InnerExceptionCount,
+	message := "Nested aggregate must stage the remaining entries before flattening"
+).IsEqualTo(expected := FLATTENED_ENTRY_COUNT);
 
 _Aggregate.AddInnerException(innerException := _NestedAggregate);
 _NestedAggregate.Clear();
@@ -103,18 +148,12 @@ Assert.ThatBool(
 	message := "Clearing the nested source aggregate must reset its count"
 ).IsTrue();
 
-Assert.ThatUInt(
-	actual := _Aggregate.InnerExceptionCount,
-	message := "The aggregate must retain all direct and flattened entries across capacity doublings"
-).IsEqualTo(expected := TO_UINT(TOTAL_ENTRY_COUNT));
-
-FOR i := 0 TO TOTAL_ENTRY_COUNT - 1 DO
-	observedCause := _Aggregate.GetInnerException(index := i);
-	Assert.ThatBool(
-		actual := observedCause = expectedCauses[i],
-		message := "Aggregate growth and flattening must preserve entry order across capacity doublings"
-	).IsTrue();
-END_FOR
+verifyEntries(
+	aggregate := _Aggregate,
+	expectedCauses := expectedCauses,
+	expectedCount := MAX_ENTRY_COUNT,
+	contextMessage := "Full-capacity aggregate must preserve all direct and flattened entries in order"
+);
 
 observedCause := _Aggregate.GetInnerException(index := -1);
 Assert.ThatBool(
@@ -122,17 +161,82 @@ Assert.ThatBool(
 	message := "Negative index lookup must return null"
 ).IsTrue();
 
-observedCause := _Aggregate.GetInnerException(index := TOTAL_ENTRY_COUNT);
+observedCause := _Aggregate.GetInnerException(index := TO_DINT(MAX_ENTRY_COUNT));
 Assert.ThatBool(
 	actual := observedCause = 0,
-	message := "Index lookup at or above InnerExceptionCount must not expose spare capacity slots"
+	message := "Index lookup at or above InnerExceptionCount must return null"
 ).IsTrue();
 
 observedCause := _Aggregate.GetRootException();
 Assert.ThatBool(
 	actual := observedCause = expectedCauses[0],
-	message := "Root exception must remain the first entry after buffer growth"
+	message := "Root exception must remain the first entry at full capacity"
 ).IsTrue();
+
+overflowCause := createStandardCause(message := "Overflow cause");
+
+IF overflowCause = 0 THEN
+	RecordFailure(message := "Aggregate overflow check must capture a dynamic StandardException");
+	RETURN;
+END_IF
+
+// Direct overflow beyond configured capacity must raise StaticCollectionFullException without setting OOM latch.
+caught := 0;
+fullException := 0;
+
+__TRY
+	_Aggregate.AddInnerException(innerException := overflowCause);
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+__ENDTRY
+
+Assert.ThatBool(
+	actual := __QUERYINTERFACE(caught, fullException),
+	message := "Adding a leaf directly beyond capacity must raise StaticCollectionFullException"
+).IsTrue();
+Assert.ThatBool(
+	actual := TOF_Core.DynamicMemoryManager.HasAllocationFailed,
+	message := "Direct capacity overflow must not set the terminal allocation-failure latch"
+).IsFalse();
+
+// Nested aggregate overflow must also raise StaticCollectionFullException and keep stored entries intact.
+_NestedAggregate.AddInnerException(innerException := overflowCause);
+caught := 0;
+fullException := 0;
+
+__TRY
+	_Aggregate.AddInnerException(innerException := _NestedAggregate);
+__CATCH(exceptionCode)
+	caught := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+__ENDTRY
+
+_NestedAggregate.Clear();
+
+Assert.ThatBool(
+	actual := __QUERYINTERFACE(caught, fullException),
+	message := "Flattening a nested aggregate beyond capacity must raise StaticCollectionFullException"
+).IsTrue();
+Assert.ThatBool(
+	actual := TOF_Core.DynamicMemoryManager.HasAllocationFailed,
+	message := "Nested capacity overflow must not set the terminal allocation-failure latch"
+).IsFalse();
+
+verifyEntries(
+	aggregate := _Aggregate,
+	expectedCauses := expectedCauses,
+	expectedCount := MAX_ENTRY_COUNT,
+	contextMessage := "Overflow rejections must preserve all stored aggregate entries"
+);
 
 clonedObject := _Aggregate.Clone();
 
@@ -146,23 +250,17 @@ Assert.ThatBool(
 	message := "Aggregate clone must be a distinct dynamic instance"
 ).IsTrue();
 
-Assert.ThatUInt(
-	actual := clonedAggregate.InnerExceptionCount,
-	message := "Aggregate clone must copy all entries through CopyFields pre-reservation"
-).IsEqualTo(expected := TO_UINT(TOTAL_ENTRY_COUNT));
+verifyEntries(
+	aggregate := clonedAggregate,
+	expectedCauses := expectedCauses,
+	expectedCount := MAX_ENTRY_COUNT,
+	contextMessage := "Cloned aggregate must copy all entries in exact order"
+);
 
-FOR i := 0 TO TOTAL_ENTRY_COUNT - 1 DO
-	observedCause := clonedAggregate.GetInnerException(index := i);
-	Assert.ThatBool(
-		actual := observedCause = expectedCauses[i],
-		message := "Cloned aggregate must preserve all entries in exact order"
-	).IsTrue();
-END_FOR
-
-observedCause := clonedAggregate.GetInnerException(index := TOTAL_ENTRY_COUNT);
+observedCause := clonedAggregate.GetInnerException(index := TO_DINT(MAX_ENTRY_COUNT));
 Assert.ThatBool(
 	actual := observedCause = 0,
-	message := "Cloned aggregate must not expose unused pre-reserved capacity slots"
+	message := "Cloned aggregate must not expose slots at or above InnerExceptionCount"
 ).IsTrue();
 
 _Aggregate.Clear();
@@ -170,37 +268,38 @@ _Aggregate.Clear();
 observedCause := _Aggregate.GetInnerException(index := 0);
 Assert.ThatBool(
 	actual := _Aggregate.Empty AND_THEN _Aggregate.InnerExceptionCount = 0 AND_THEN observedCause = 0,
-	message := "Repeated Clear must release storage and leave the source aggregate empty"
+	message := "Repeated Clear must reset storage and leave the source aggregate empty"
 ).IsTrue();
 
 firstCloneCause := clonedAggregate.GetInnerException(index := 0);
-lastCloneCause := clonedAggregate.GetInnerException(index := TOTAL_ENTRY_COUNT - 1);
+lastCloneCause := clonedAggregate.GetInnerException(index := TO_DINT(MAX_ENTRY_COUNT) - 1);
 Assert.ThatBool(
-	actual := clonedAggregate.InnerExceptionCount = TO_UINT(TOTAL_ENTRY_COUNT)
+	actual := clonedAggregate.InnerExceptionCount = MAX_ENTRY_COUNT
 		AND_THEN firstCloneCause = expectedCauses[0]
-		AND_THEN lastCloneCause = expectedCauses[TOTAL_ENTRY_COUNT - 1],
+		AND_THEN lastCloneCause = expectedCauses[TO_DINT(MAX_ENTRY_COUNT) - 1],
 	message := "Clearing the source aggregate must leave the clone's entries intact"
 ).IsTrue();
 
-// Reuse the cleared aggregate across the 4 -> 8 growth boundary to verify _InnerExceptionCapacity reset.
-FOR i := 0 TO REUSE_ENTRY_COUNT - 1 DO
-	_Aggregate.AddInnerException(innerException := expectedCauses[TOTAL_ENTRY_COUNT - 1 - i]);
+reuseCount := MIN(UINT#6, MAX_ENTRY_COUNT);
+
+FOR i := 0 TO TO_DINT(reuseCount) - 1 DO
+	_Aggregate.AddInnerException(innerException := expectedCauses[TO_DINT(MAX_ENTRY_COUNT) - 1 - i]);
 END_FOR
 
 Assert.ThatUInt(
 	actual := _Aggregate.InnerExceptionCount,
-	message := "A cleared aggregate must accept new entries across initial growth"
-).IsEqualTo(expected := TO_UINT(REUSE_ENTRY_COUNT));
+	message := "A cleared aggregate must accept new entries after Clear"
+).IsEqualTo(expected := reuseCount);
 
-FOR i := 0 TO REUSE_ENTRY_COUNT - 1 DO
+FOR i := 0 TO TO_DINT(reuseCount) - 1 DO
 	observedCause := _Aggregate.GetInnerException(index := i);
 	Assert.ThatBool(
-		actual := observedCause = expectedCauses[TOTAL_ENTRY_COUNT - 1 - i],
-		message := "Reusing a cleared aggregate must reallocate storage and preserve the new entry order"
+		actual := observedCause = expectedCauses[TO_DINT(MAX_ENTRY_COUNT) - 1 - i],
+		message := "Reusing a cleared aggregate must preserve the new entry order"
 	).IsTrue();
 END_FOR
 
-observedCause := _Aggregate.GetInnerException(index := REUSE_ENTRY_COUNT);
+observedCause := _Aggregate.GetInnerException(index := TO_DINT(reuseCount));
 Assert.ThatBool(
 	actual := observedCause = 0,
 	message := "Reused aggregate must not expose slots past the new count"
@@ -209,25 +308,6 @@ Assert.ThatBool(
 // Leave the reused aggregate populated so the next run observes whether OnAfterTest cleared it.]]></ST>
       </Implementation>
     </Method>
-    <Method Name="OnAfterTest" Id="{3ee4ca4f-b96c-4e59-83da-e82d03a54d9f}" FolderPath="Overriden methods\">
-      <Declaration><![CDATA[(* Releases caller-owned aggregate reference arrays after the scenario completes or fails. *)
-METHOD PROTECTED OnAfterTest]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[_NestedAggregate.Clear();
-_Aggregate.Clear();]]></ST>
-      </Implementation>
-    </Method>
-    <Property Name="ClassName" Id="{c45388ef-3d68-4852-b2e0-c8e054d402ab}">
-      <Declaration><![CDATA[// Borrows the concrete class name. Callers must not modify it.
-{attribute 'monitoring' := 'call'}
-PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
-      <Get Name="Get" Id="{d463e13e-108e-4839-b188-be1b030c2b40}">
-        <Declaration><![CDATA[]]></Declaration>
-        <Implementation>
-          <ST><![CDATA[ClassName REF= _ClassName;]]></ST>
-        </Implementation>
-      </Get>
-    </Property>
     <Property Name="NamespaceName" Id="{7fd8076a-549b-4266-8d01-f2c0b4ad377e}">
       <Declaration><![CDATA[// Borrows the compiler-initialized namespace name. Callers must not modify it.
 {attribute 'monitoring' := 'call'}
@@ -239,6 +319,14 @@ PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
         </Implementation>
       </Get>
     </Property>
+    <Method Name="OnAfterTest" Id="{3ee4ca4f-b96c-4e59-83da-e82d03a54d9f}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(* Clears caller-owned aggregate entry storage after the scenario completes or fails. *)
+METHOD PROTECTED OnAfterTest]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_NestedAggregate.Clear();
+_Aggregate.Clear();]]></ST>
+      </Implementation>
+    </Method>
     <Property Name="SelfSize" Id="{55886a5c-cf01-4cee-9099-d9ff2a6c77a0}">
       <Declaration><![CDATA[// Reports the concrete instance size in bytes.
 {attribute 'monitoring' := 'call'}
@@ -250,5 +338,41 @@ PROPERTY SelfSize : ULINT]]></Declaration>
         </Implementation>
       </Get>
     </Property>
+    <Method Name="verifyEntries" Id="{73a6bdb1-22ed-407a-a092-2c15fdd51dfd}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Checks that an aggregate exposes expectedCount entries matching expectedCauses in exact order. *)
+METHOD PRIVATE verifyEntries
+VAR_INPUT
+	aggregate : TOF_Core.IAggregateException;
+	expectedCount : UINT;
+	contextMessage : WSTRING(255);
+END_VAR
+VAR_IN_OUT CONSTANT
+	expectedCauses : ARRAY [0..MAX(UINT#1, TOF_Core.Parameters.AGGREGATE_EXCEPTION_MAX_INNER_EXCEPTION_COUNT) - 1]
+		OF TOF_Core.IReadOnlyException;
+END_VAR
+VAR
+	observedCause : TOF_Core.IReadOnlyException;
+	i : DINT;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF aggregate = 0 THEN
+	RecordFailure(message := contextMessage);
+	RETURN;
+END_IF
+
+Assert.ThatUInt(
+	actual := aggregate.InnerExceptionCount,
+	message := contextMessage
+).IsEqualTo(expected := expectedCount);
+
+FOR i := 0 TO TO_DINT(expectedCount) - 1 DO
+	observedCause := aggregate.GetInnerException(index := i);
+	Assert.ThatBool(
+		actual := observedCause = expectedCauses[i],
+		message := contextMessage
+	).IsTrue();
+END_FOR]]></ST>
+      </Implementation>
+    </Method>
   </POU>
 </TcPlcObject>

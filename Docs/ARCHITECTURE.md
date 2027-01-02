@@ -94,10 +94,13 @@ boundaries between subsystems; detailed contracts live beside the declarations i
     per instance, without reentrancy ([Guides/JsonAndEventLoggerOwnership.md](../Guides/JsonAndEventLoggerOwnership.md)).
   - `Workflow` executes scenarios of activities, conditions, and variable scopes of activities and of the Workflow
     (`IVariableScope` — owned elementary scalar/string variables with current and initial values, indexed access,
-    and hierarchical or local lookup). The application owner
+    and hierarchical or local lookup). Activities are designed to execute inside a `Workflow` and propagate
+    failures upward through a single channel (exceptions); durable `TOF_Core.ERROR` snapshots live only at catch
+    boundaries (`IWorkflow.FailError` and `ICatchActivity.CaughtError`). The application owner
     assembles a static or dynamic graph in ST, and `WorkflowLoader` restores the graph from configuration through
     `ISerializable`. A set root marks readiness in all three cases.
-    [Workflow decisions](Decisions/Workflow.md#external-workflow-construction)
+    [Workflow decisions](Decisions/Workflow.md#external-workflow-construction) ·
+    [FailError boundaries](Decisions/Workflow.md#workflow-failerror-catch-boundaries-2027-01-01)
   - `ILoopControl` (`HandleBreakLoop`, `HandleContinueLoop`) carries Break and Continue upward from loop-control
     leaves through active `ExclusiveCompositeActivity` ancestors to the nearest `ILoopActivity` (`While`, `For`).
     `ExclusiveCompositeActivity` forwards upward before marking local completion for `AdvanceChildRunning`,

@@ -71,6 +71,8 @@ VAR
 	_ControlTaskIndex : DINT;
 	{attribute 'hide'}
 	_ControlSlot : DINT;
+	{attribute 'hide'}
+	_InitialFailureMessage : TOF_Core.ERROR_MESSAGE;
 END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
@@ -96,7 +98,6 @@ IF taskIndex < 1 OR_ELSE taskIndex > TOF_Core.System.TASK_COUNT THEN
 		sourcePOUName := __POUNAME(),
 		message := "Borrowed task execution requires a cyclic PLC task"
 	);
-	RETURN;
 END_IF
 
 FOR i := 1 TO ACTIVE_BORROWED_TASK_CAPACITY DO
@@ -107,7 +108,6 @@ FOR i := 1 TO ACTIVE_BORROWED_TASK_CAPACITY DO
 			sourcePOUName := __POUNAME(),
 			message := "Another activity already controls this task"
 		);
-		RETURN;
 	END_IF
 
 	IF registeredTask = 0 AND_THEN freeSlot = 0 THEN
@@ -120,7 +120,6 @@ IF freeSlot = 0 THEN
 		sourcePOUName := __POUNAME(),
 		message := "Active borrowed task registry is full"
 	);
-	RETURN;
 END_IF
 
 IF NOT _Task.CheckStartPermission(refuseReason => refuseReason) THEN
@@ -131,7 +130,6 @@ IF NOT _Task.CheckStartPermission(refuseReason => refuseReason) THEN
 	END_IF
 
 	throwTaskConfigurationError(sourcePOUName := __POUNAME(), message := message);
-	RETURN;
 END_IF
 
 IF _Task.State.Running THEN
@@ -139,7 +137,6 @@ IF _Task.State.Running THEN
 		sourcePOUName := __POUNAME(),
 		message := "Borrowed task is already running"
 	);
-	RETURN;
 END_IF
 
 _ActiveBorrowedTasks[taskIndex, freeSlot] := _Task;
@@ -314,7 +311,6 @@ END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF _Task.State.Ready THEN
 	throwLostTaskResult(sourcePOUName := sourcePOUName);
-	RETURN;
 END_IF
 
 IF NOT _Task.State.Stopped THEN
@@ -327,7 +323,7 @@ IF _Task.HasError OR_ELSE _Task.StopReason.Failed THEN
 	throwTaskFailure(
 		sourcePOUName := sourcePOUName,
 		failureDescription := "failed",
-		includeInitialFailError := FALSE
+		includeInitialFailure := FALSE
 	);
 END_IF
 
@@ -513,7 +509,7 @@ PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
 <description>
 When an owned task is still Running on failure, requests Cancel once and drives Execute until STOPPED.
 A borrowed task is touched only while this activity holds its registry slot. Raises if the task itself
-finishes stopping with an error, preserving any initial FailError diagnostic text.
+finishes stopping with an error, preserving the initial failure message.
 </description>
 <param name="startFailing">TRUE on the initial failure call; FALSE on cyclic Execute calls in ACTIVE_FAILING.</param>
 *)
@@ -573,7 +569,7 @@ IF failedWhileStopping THEN
 	throwTaskFailure(
 		sourcePOUName := __POUNAME(),
 		failureDescription := "failed while stopping",
-		includeInitialFailError := TRUE
+		includeInitialFailure := TRUE
 	);
 END_IF
 
@@ -598,6 +594,7 @@ VAR_INPUT
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF _Task = 0 THEN
+	_InitialFailureMessage := "";
 	OnResetting := ACTIVITY_RESETTING_STATE.WORK_RESET;
 	RETURN;
 END_IF
@@ -610,6 +607,7 @@ IF isBorrowedTask THEN
 	END_IF
 
 	releaseBorrowedTaskControl();
+	_InitialFailureMessage := "";
 	OnResetting := ACTIVITY_RESETTING_STATE.WORK_RESET;
 	RETURN;
 END_IF
@@ -621,9 +619,11 @@ END_IF
 
 IF _Task.State.Stopped THEN
 	IF _Task.Reset() THEN
+		_InitialFailureMessage := "";
 		OnResetting := ACTIVITY_RESETTING_STATE.WORK_RESET;
 	END_IF
 ELSIF _Task.State.Ready THEN
+	_InitialFailureMessage := "";
 	OnResetting := ACTIVITY_RESETTING_STATE.WORK_RESET;
 END_IF]]></ST>
       </Implementation>
@@ -651,8 +651,12 @@ END_VAR]]></Declaration>
 	throwTaskConfigurationError(sourcePOUName := __POUNAME(), message := "Activity is not configured");
 END_IF
 
-IF startRunning AND_THEN isBorrowedTask THEN
-	acquireBorrowedTaskControl();
+IF startRunning THEN
+	_InitialFailureMessage := "";
+
+	IF isBorrowedTask THEN
+		acquireBorrowedTaskControl();
+	END_IF
 END_IF
 
 // Guards resumed or cyclic steps if control was never acquired or has already been released.
@@ -661,7 +665,6 @@ IF NOT hasTaskControl THEN
 		sourcePOUName := __POUNAME(),
 		message := "Activity does not control the configured task"
 	);
-	RETURN;
 END_IF
 
 IF startRunning THEN
@@ -886,17 +889,16 @@ END_VAR]]></Declaration>
       </Implementation>
     </Method>
     <Method Name="throwTaskFailure" Id="{8f4f9a27-10ba-4285-80e7-87abeb12f74b}" FolderPath="Service members\">
-      <Declaration><![CDATA[(* Formats a terminal task failure message, optionally preserving initial FailError context, and raises. *)
+      <Declaration><![CDATA[(* Formats a terminal task failure message, optionally preserving initial failure context, and raises. *)
 METHOD PRIVATE throwTaskFailure
 VAR_INPUT
 	sourcePOUName : STRING(128);
 	failureDescription : WSTRING(255);
-	includeInitialFailError : BOOL;
+	includeInitialFailure : BOOL;
 END_VAR
 VAR
 	taskDiagnostic : TOF_Core.ERROR_MESSAGE;
 	message : TOF_Core.ERROR_MESSAGE;
-	initialMessage : TOF_Core.ERROR_MESSAGE;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[IF _Task.HasError THEN
@@ -912,10 +914,13 @@ TOF_Core.WideStrings.TryAppendFit(targetString := message, sourceString := failu
 TOF_Core.WideStrings.TryAppendFit(targetString := message, sourceString := ": ");
 TOF_Core.WideStrings.TryAppendFit(targetString := message, sourceString := taskDiagnostic);
 
-IF includeInitialFailError AND_THEN FailError.HasError THEN
-	initialMessage := FailError.TopMessage;
-	TOF_Core.WideStrings.TryAppendFit(targetString := message, sourceString := "; initial error: ");
-	TOF_Core.WideStrings.TryAppendFit(targetString := message, sourceString := initialMessage);
+IF includeInitialFailure THEN
+	IF _InitialFailureMessage <> "" THEN
+		TOF_Core.WideStrings.TryAppendFit(targetString := message, sourceString := "; initial error: ");
+		TOF_Core.WideStrings.TryAppendFit(targetString := message, sourceString := _InitialFailureMessage);
+	END_IF
+
+	_InitialFailureMessage := "";
 END_IF
 
 TOF_Core.Exceptions.ThrowStandard(
@@ -925,6 +930,23 @@ TOF_Core.Exceptions.ThrowStandard(
 	sourcePosition := __POSITION(),
 	message := message
 );]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="OnFail" Id="{c22ea7b4-3765-4d73-9078-865731832c86}" FolderPath="Overriden methods\">
+      <Declaration><![CDATA[(*!
+<summary>Captures the initial failure message for combined task-stop diagnostics.</summary>
+<param name="exception">Caught exception that caused the failure.</param>
+*)
+METHOD PROTECTED FINAL OnFail
+VAR_INPUT
+	exception : TOF_Core.IException;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_InitialFailureMessage := "";
+
+IF exception <> 0 THEN
+	_InitialFailureMessage := exception.GetMessage();
+END_IF]]></ST>
       </Implementation>
     </Method>
   </POU>

@@ -1,6 +1,65 @@
 # Exceptions: E1–E9 summary and current contracts
 
-Updated **2026-12-17**. Final state of the `Core/Exceptions` subsystem and the adjacent policies.
+Updated **2027-01-02**. Final state of the `Core/Exceptions` subsystem and the adjacent policies.
+
+<a id="aggregate-fixed-capacity-array-2027-01-02"></a>
+
+## 2027-01-02. Fixed-capacity embedded array and `Parameters` limit in `AggregateException`
+
+With owner approval (2027-01-02), `TOF_Core.AggregateException` replaced its heap-allocated, geometrically growing
+`_InnerExceptions` pointer buffer (`4 -> 8 -> 16 -> 32 -> 64 -> 128 -> 255`) with an embedded fixed-capacity array
+configured via `TOF_Core.Parameters` (superseding the `AggregateException` buffer-growth entry of `2026-11-26` in
+[Core.md](Core.md#dmm-aggregate-growth-2026-11-26)):
+
+- **Embedded array and `Parameters` limit:** Added `Parameters.AGGREGATE_EXCEPTION_MAX_INNER_EXCEPTION_COUNT : UINT := 32`
+  (`ParameterList="True"`), replaced `_InnerExceptions : POINTER TO IReadOnlyException` with
+  `ARRAY [0..MAX(UINT#1, Parameters.AGGREGATE_EXCEPTION_MAX_INNER_EXCEPTION_COUNT) - 1] OF IReadOnlyException` (without
+  `{attribute 'hide'}`), and removed `_InnerExceptionCapacity`, `INITIAL_INNER_EXCEPTION_CAPACITY`,
+  `ensureInnerExceptionCapacity`, and public `AggregateException.MAX_INNER_EXCEPTION_COUNT` without a compatibility alias.
+  Using `MAX(UINT#1, ...)` prevents `UINT` underflow if a consuming project overrides the parameter to `0`.
+- **Recoverable overflow:** `AddInnerException` checks
+  `_InnerExceptionCount >= Parameters.AGGREGATE_EXCEPTION_MAX_INNER_EXCEPTION_COUNT` before cloning or preparing a leaf
+  cause and raises `StaticCollectionFullException` via `Exceptions.ThrowStaticCollectionFull`
+  (`collectionName := "AggregateException"`, `capacity := TO_UDINT(...)`) instead of `RaiseAllocationFailure()`. This
+  avoids tripping the fatal OOM latch on aggregate capacity overflow while preserving already stored entries; when the
+  parameter is `0`, every leaf insertion is rejected before accessing slot `0`.
+- **Lifecycle, `Clone`, and Online Change:** `Clear()` clears active slots `0..TO_DINT(_InnerExceptionCount) - 1`
+  (`_InnerExceptions[i] := 0`), resets `_InnerExceptionCount := 0`, and calls `SUPER^.Clear()` without deleting
+  borrowed dynamic causes. `CopyFields` drops buffer pre-reservation and delegates directly to `AddInnerException`.
+  `Clone()` performs a single dynamic allocation (`SelfSize` includes the embedded array). Bitwise relocation during
+  Online Change (`bInCopyCode = TRUE`) is safe between builds with the same capacity because no heap pointer or internal
+  `ADR`/`REF=` binding is held; migrating from the prior `POINTER TO` layout or changing the parameter alters
+  `SelfSize` and requires a full download/reinitialization.
+- **Compatibility (breaking change):** External code referencing `AggregateException.MAX_INNER_EXCEPTION_COUNT` or
+  catching `RTSEXCPT_OUT_OF_MEMORY` on aggregate overflow must migrate to
+  `Parameters.AGGREGATE_EXCEPTION_MAX_INNER_EXCEPTION_COUNT` and `IStaticCollectionFullException`.
+
+<a id="toerror-nothrow-and-logmanager-snapshot-2027-01-01"></a>
+
+## 2027-01-01. Non-throwing `ToError` contract and unconditional `LogManager.TryLogException` stack snapshot
+
+With owner approval (2027-01-01), the `IReadOnlyException.ToError` contract was clarified as explicitly non-throwing
+and non-allocating across `TOF_Core`, enabling simplified diagnostic capture without redundant `Clone()` or
+`__TRY ... __CATCH` wrappers at downstream catch boundaries:
+
+- **Non-throwing `ToError` contract (`TOF_Core`):**
+  - Updated DocGen on `IReadOnlyException.ToError`, `Exception.ToError`, `SystemException.ToError`,
+    `GeneralException.ToError`, and `AggregateException.ToError` to declare that `ToError` must complete without
+    raising exceptions or allocating dynamic memory (removing the obsolete `"formatting may follow the
+    allocation-failure policy of the concrete formatter"` wording).
+  - Descendants and external custom `IReadOnlyException` implementations invoked through `ToError` must handle empty
+    or invalid states safely in `ToError`, `GetMessage`, `GetSourceDescription`, and `GetRootException` without
+    allocating memory or raising exceptions. Standard acyclic inner-cause graphs are already enforced on `Throw` and
+    `AddInnerException`.
+- **Companion logging and workflow changes:**
+  - `LogManager.TryLogException` now unconditionally copies the calling task's shared `SystemException` into
+    call-local stack storage regardless of `_Filter <> 0`
+    ([Core.md](Core.md#logmanager-unconditional-system-snapshot-2027-01-01)).
+  - `Workflow.handleWorkflowException`, `TryCatchActivity.capturePendingError`, and `ParallelActivity.recordStopFailure`
+    rely on non-throwing `GetLastException` and `ToError` directly without `__TRY ... __CATCH` conversion wrappers
+    ([Workflow.md](Workflow.md#workflow-nothrow-catch-boundaries-2027-01-01)).
+- **Compatibility:** Public signatures are unchanged; external custom `IReadOnlyException` implementations must
+  respect the non-throwing, non-allocating `ToError` / `GetMessage` / `GetRootException` guarantee.
 
 <a id="remove-exception-configure-2026-12-17"></a>
 
@@ -132,8 +191,8 @@ With an invalid index, the native exception is now raised outside the terminal O
 - `FB_init`, `FB_exit` and `FB_reinit` do not perform `Throw` and do not create dynamic exceptions (static templates
   are allowed without shared mutable use from several tasks).
 - `ExceptionManager` has a per-task payload and a per-task `SystemException` wrapper; `DynamicMemoryManager` has a
-  per-task registry and a `MissedCleanupCount` counter (saturates at the `UDINT` maximum; a normal cleanup does not
-  reset it). Outside a cyclic task, operations are rejected by a native guard without a heap exception.
+  per-task auto-dispose registry. Outside a cyclic task, operations are rejected by a native guard without a heap
+  exception.
 - `Shutdown` (`CleanupAllTasks`) is allowed only with cyclic execution stopped.
 - **Terminal OOM**: a global latch under a short critical section (`RaiseAllocationFailure`); after an allocation
   failure it is thrown immediately and again at the task boundary (`RaiseIfAllocationFailed`). The latch is not
@@ -164,11 +223,12 @@ TOF_Core.DynamicMemoryManager.CleanupMemory();
 - `Source` / `SourceMessage` are read-only references; `InnerException`, `GetRootException` and `GetInnerException`
   return `IReadOnlyException`. The graph of nested exceptions is checked for acyclicity before mutation
   (`StandardException`).
-- `AggregateException`: at most 255 entries (the 256th entry causes a terminal allocation failure before preparing or
-  cloning the next element); the internal `_InnerExceptions` buffer grows geometrically
-  (`4 -> 8 -> 16 -> 32 -> 64 -> 128 -> 255` via `_InnerExceptionCapacity : UINT`), `Clear()` resets
-  `_InnerExceptionCapacity := 0`, and `CopyFields` reserves capacity in advance for a non-empty source; `ToError` takes
-  the root of the first cause and the message of the aggregate.
+- `AggregateException`: at most `Parameters.AGGREGATE_EXCEPTION_MAX_INNER_EXCEPTION_COUNT` entries (default **32**),
+  stored in an embedded fixed-capacity array (`MAX(UINT#1, ...) - 1`); exceeding the limit raises recoverable
+  `StaticCollectionFullException` before preparing or cloning the next leaf element (without setting the fatal OOM
+  latch); `Clear()` zeros active interface slots and resets `_InnerExceptionCount := 0`, and `Clone()` allocates the
+  instance once without a separate inner-array allocation; `ToError` takes the root of the first cause and the
+  message of the aggregate without throwing or allocating.
 - For `Exception.ToError` and `SystemException.ToError`, the source and message are formatted once, and the root
   receives copies of the top; in `GeneralException`/`AggregateException` the top and the root may describe different
   objects.
@@ -280,6 +340,10 @@ and compares the whole result including the zero word. The source and UTC are re
 - Regression scenarios were added: `AggregateExceptionGrowthTest` (`ExceptionTest/AggregateBufferGrowth`, the 13th test
   in `ExceptionTestGroup`) and `DynamicMemoryRegistryGrowthTest` (`ObjectLifetimeTest/RegistryGrowthAndReuse`, the 5th
   test in `ObjectLifetimeTestGroup`).
+- *(Superseded for `DynamicMemoryManager` fallback cleanup on 2027-01-02: see
+  [Core.md](Core.md#dmm-remove-cooperative-cleanup-2027-01-02) for the removal of `cooperativeCleanupMemory`,
+  `MissedCleanupCount`, and `LastSystemTaskCycleCount`; see also
+  [#aggregate-fixed-capacity-array-2027-01-02](#aggregate-fixed-capacity-array-2027-01-02) for `AggregateException`.)*
 
 <a id="exceptions-cycle-impact-audit-2026-11-26"></a>
 

@@ -67,6 +67,42 @@ END_VAR]]></Declaration>
       <ST><![CDATA[]]></ST>
     </Implementation>
     <Folder Name="Service methods" Id="{ead780a2-bf4c-47dc-a6d8-bac15c5bc6e0}" />
+    <Method Name="AllocateBytes" Id="{0f7880b0-fa40-4547-bc80-21a90992ecd0}">
+      <Declaration><![CDATA[(*!
+<summary>Allocates a dynamic byte buffer of the requested size.</summary>
+<description>
+Rejects a zero byteCount with ArgumentOutOfRangeException before attempting allocation; an invalid size does
+not set the fatal allocation flag. For a positive size, allocates with __NEW(BYTE, byteCount), verifies the
+pointer via EnsureAllocated, and returns the non-null buffer in the caller's exclusive ownership. The caller
+is responsible for releasing the returned buffer with __DELETE or Memory.TryReleaseDynamicMemory.
+</description>
+*)
+//! <param name="byteCount">Number of bytes to allocate; must be greater than zero.</param>
+METHOD AllocateBytes : POINTER TO BYTE
+VAR_INPUT
+	byteCount : UDINT;
+END_VAR
+VAR
+	allocatedMemory : POINTER TO BYTE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF byteCount = 0 THEN
+	Exceptions.ThrowArgumentOutOfRange(
+		sourceNamespaceName := NamespaceName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME(),
+		sourcePosition := __POSITION(),
+		argumentName := 'byteCount',
+		argumentValue := byteCount
+	);
+END_IF
+
+allocatedMemory := __NEW(BYTE, byteCount);
+EnsureAllocated(address := allocatedMemory);
+
+AllocateBytes := allocatedMemory;]]></ST>
+      </Implementation>
+    </Method>
     <Property Name="ClassName" Id="{c33db740-6bfc-43f8-9d4d-602279175d35}">
       <Declaration><![CDATA[{attribute 'monitoring' := 'call'}
 PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
@@ -77,7 +113,7 @@ PROPERTY ClassName : REFERENCE TO STRING]]></Declaration>
         </Implementation>
       </Get>
     </Property>
-    <Method Name="CleanupAllTasks" Id="{277e6ac8-bfb1-417b-b46f-b03cd85c424a}" FolderPath="Service methods\">
+    <Method Name="CleanupAllTasksMemory" Id="{277e6ac8-bfb1-417b-b46f-b03cd85c424a}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
 Releases all task registries during application teardown.
 
@@ -85,7 +121,7 @@ Internal shutdown operation only: all cyclic tasks must be stopped. Clears borro
 deleting objects and releasing buffers. Never call concurrently with task execution.
 *)
 
-METHOD INTERNAL CleanupAllTasks
+METHOD INTERNAL CleanupAllTasksMemory
 VAR
 	taskIndex : DINT;
 END_VAR]]></Declaration>
@@ -100,26 +136,16 @@ END_FOR]]></ST>
 <summary>Deletes only the current task's registered objects and clears its exception payload.</summary>
 <description>
 Call in a cyclic PLC task after all consumers. Borrowed references become invalid. FB_exit must not throw,
-register auto-disposed objects or reenter cleanup. releaseBuffer also releases this task's registry buffer;
-diagnostic counts remain unchanged.
+register auto-disposed objects or reenter cleanup. releaseBuffer also releases this task's registry buffer.
 </description>
 *)
 
 METHOD CleanupMemory
 VAR_INPUT
 	releaseBuffer : BOOL := FALSE;
-END_VAR
-VAR
-	taskIndex : DINT;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[taskIndex := GetCurrentTaskIndex();
-
-IF taskIndex = 0 THEN
-	RETURN;
-END_IF
-
-cleanupTaskMemory(taskIndex := taskIndex, releaseBuffer := releaseBuffer);]]></ST>
+        <ST><![CDATA[cleanupTaskMemory(taskIndex := GetCurrentTaskIndex(), releaseBuffer := releaseBuffer);]]></ST>
       </Implementation>
     </Method>
     <Method Name="cleanupTaskMemory" Id="{10b48b5a-672d-4f3d-b7bd-26f0a00691d1}" FolderPath="Service methods\">
@@ -155,35 +181,24 @@ IF releaseBuffer AND_THEN _TaskAutoDisposeRegistries[taskIndex].Objects <> 0 THE
 END_IF]]></ST>
       </Implementation>
     </Method>
-    <Method Name="cooperativeCleanupMemory" Id="{5754b7a5-6f2f-49c9-a633-b4906595d6ba}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(*
-Releases the current task's remaining objects when its system cycle changes.
-
-Counts a missed cleanup only when objects from the previous cycle remain. The counter saturates at the UDINT
-maximum. No logging or diagnostic exception is emitted.
+    <Method Name="EnsureAllocated" Id="{9b17e1ca-88f3-471f-80b5-3c5203fd494a}">
+      <Declaration><![CDATA[(*!
+<summary>Verifies that a dynamic allocation returned a non-null address.</summary>
+<description>
+Pass the result of a dynamic allocation immediately after __NEW and before dereferencing, casting to an
+interface, or copying data. When address is zero, calls RaiseAllocationFailure() to latch and raise terminal
+out-of-memory. When address is non-zero, returns immediately without reading the fatal allocation flag. Does
+not inspect the origin of address and does not take ownership.
+</description>
 *)
-
-METHOD PRIVATE cooperativeCleanupMemory
+//! <param name="address">Result address of a dynamic allocation to verify.</param>
+METHOD EnsureAllocated
 VAR_INPUT
-	taskIndex : DINT;
-END_VAR
-VAR
-	currentCycleCount : UDINT;
+	address : PVOID;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[currentCycleCount := TwinCAT_SystemInfoVarList._TaskInfo[taskIndex].CycleCount;
-
-IF currentCycleCount <> _TaskAutoDisposeRegistries[taskIndex].LastSystemTaskCycleCount THEN
-	IF _TaskAutoDisposeRegistries[taskIndex].ObjectCount > 0 THEN
-		IF _TaskAutoDisposeRegistries[taskIndex].MissedCleanupCount < UnsignedInt32.MAX_VALUE THEN
-			_TaskAutoDisposeRegistries[taskIndex].MissedCleanupCount :=
-				_TaskAutoDisposeRegistries[taskIndex].MissedCleanupCount + 1;
-		END_IF
-
-		cleanupTaskMemory(taskIndex := taskIndex, releaseBuffer := FALSE);
-	END_IF
-
-	_TaskAutoDisposeRegistries[taskIndex].LastSystemTaskCycleCount := currentCycleCount;
+        <ST><![CDATA[IF address = 0 THEN
+	RaiseAllocationFailure();
 END_IF]]></ST>
       </Implementation>
     </Method>
@@ -192,23 +207,18 @@ END_IF]]></ST>
 Returns the current cyclic PLC task index for manager state access.
 
 Uses System.GetCurrentTaskIndex and applies the managers' cyclic-context requirement. Only indices covered by
-the generated system task table are accepted. Unsupported non-cyclic calls raise a native access violation
-without allocating an exception. Returns zero if the runtime returns from that raise.
+the generated system task table (1..System.TASK_COUNT) are accepted. Out-of-range indices raise
+RTSEXCPT_ACCESS_VIOLATION via F_RaiseException without allocating an exception and initiate stack unwinding
+without returning normally.
 *)
 
-METHOD INTERNAL GetCurrentTaskIndex : DINT
-VAR
-	taskIndex : DINT;
-END_VAR]]></Declaration>
+METHOD INTERNAL GetCurrentTaskIndex : DINT]]></Declaration>
       <Implementation>
-        <ST><![CDATA[taskIndex := System.GetCurrentTaskIndex();
+        <ST><![CDATA[GetCurrentTaskIndex := System.GetCurrentTaskIndex();
 
-IF taskIndex < 1 OR_ELSE taskIndex > System.TASK_COUNT THEN
+IF GetCurrentTaskIndex < 1 OR_ELSE GetCurrentTaskIndex > System.TASK_COUNT THEN
 	Tc2_System.F_RaiseException(ExceptionCode := __SYSTEM.ExceptionCode.RTSEXCPT_ACCESS_VIOLATION);
-	RETURN;
-END_IF
-
-GetCurrentTaskIndex := taskIndex;]]></ST>
+END_IF]]></ST>
       </Implementation>
     </Method>
     <Property Name="HasAllocationFailed" Id="{ef802875-a620-4058-a9ca-e63073e0a1fe}">
@@ -231,32 +241,6 @@ PROPERTY HasAllocationFailed : BOOL]]></Declaration>
 ELSE
 	HasAllocationFailed := TRUE;
 END_IF]]></ST>
-        </Implementation>
-      </Get>
-    </Property>
-    <Property Name="MissedCleanupCount" Id="{ea1704a2-f2f7-4189-803a-66fa66d283bf}">
-      <Declaration><![CDATA[(*!
-<summary>Returns the number of fallback cleanups for the current cyclic PLC task.</summary>
-<description>
-Increments when registration finds objects left from a previous cycle. Saturates at the UDINT maximum and
-resets only with application reinitialization. Read this property from the owning task; no arbitrary
-cross-task read is provided.
-</description>
-*)
-
-PROPERTY MissedCleanupCount : UDINT]]></Declaration>
-      <Get Name="Get" Id="{95222b0c-42a7-46df-8435-7b129d9d73d2}">
-        <Declaration><![CDATA[VAR
-	taskIndex : DINT;
-END_VAR]]></Declaration>
-        <Implementation>
-          <ST><![CDATA[taskIndex := GetCurrentTaskIndex();
-
-IF taskIndex = 0 THEN
-	RETURN;
-END_IF
-
-MissedCleanupCount := _TaskAutoDisposeRegistries[taskIndex].MissedCleanupCount;]]></ST>
         </Implementation>
       </Get>
     </Property>
@@ -353,8 +337,6 @@ END_VAR]]></Declaration>
 	taskIndex := System.GetCurrentTaskIndex();
 
 	IF taskIndex >= 1 AND_THEN taskIndex <= System.TASK_COUNT THEN
-		cooperativeCleanupMemory(taskIndex := taskIndex);
-
 		// Prevent multiple registrations of the same object.
 		IF _TaskAutoDisposeRegistries[taskIndex].ObjectCount > 0 THEN
 			FOR i := 0 TO TO_LINT(_TaskAutoDisposeRegistries[taskIndex].ObjectCount) - 1 DO
@@ -411,68 +393,10 @@ __CATCH
 	Memory.TryReleaseDynamicObject(instance := autoDisposedObject);
 
 	RaiseAllocationFailure();
-	RETURN;
 __ENDTRY
 
 Memory.TryReleaseDynamicObject(instance := autoDisposedObject);
 Tc2_System.F_RaiseException(ExceptionCode := __SYSTEM.ExceptionCode.RTSEXCPT_ACCESS_VIOLATION);]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="EnsureAllocated" Id="{9b17e1ca-88f3-471f-80b5-3c5203fd494a}">
-      <Declaration><![CDATA[(*!
-<summary>Verifies that a dynamic allocation returned a non-null address.</summary>
-<description>
-Pass the result of a dynamic allocation immediately after __NEW and before dereferencing, casting to an
-interface, or copying data. When address is zero, calls RaiseAllocationFailure() to latch and raise terminal
-out-of-memory. When address is non-zero, returns immediately without reading the fatal allocation flag. Does
-not inspect the origin of address and does not take ownership.
-</description>
-*)
-//! <param name="address">Result address of a dynamic allocation to verify.</param>
-METHOD EnsureAllocated
-VAR_INPUT
-	address : PVOID;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[IF address = 0 THEN
-	RaiseAllocationFailure();
-END_IF]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="AllocateBytes" Id="{0f7880b0-fa40-4547-bc80-21a90992ecd0}">
-      <Declaration><![CDATA[(*!
-<summary>Allocates a dynamic byte buffer of the requested size.</summary>
-<description>
-Rejects a zero byteCount with ArgumentOutOfRangeException before attempting allocation; an invalid size does
-not set the fatal allocation flag. For a positive size, allocates with __NEW(BYTE, byteCount), verifies the
-pointer via EnsureAllocated, and returns the non-null buffer in the caller's exclusive ownership. The caller
-is responsible for releasing the returned buffer with __DELETE or Memory.TryReleaseDynamicMemory.
-</description>
-*)
-//! <param name="byteCount">Number of bytes to allocate; must be greater than zero.</param>
-METHOD AllocateBytes : POINTER TO BYTE
-VAR_INPUT
-	byteCount : UDINT;
-END_VAR
-VAR
-	allocatedMemory : POINTER TO BYTE;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[IF byteCount = 0 THEN
-	Exceptions.ThrowArgumentOutOfRange(
-		sourceNamespaceName := NamespaceName,
-		sourceClassName := ClassName,
-		sourcePOUName := __POUNAME(),
-		sourcePosition := __POSITION(),
-		argumentName := 'byteCount',
-		argumentValue := byteCount
-	);
-END_IF
-
-allocatedMemory := __NEW(BYTE, byteCount);
-EnsureAllocated(address := allocatedMemory);
-
-AllocateBytes := allocatedMemory;]]></ST>
       </Implementation>
     </Method>
   </POU>

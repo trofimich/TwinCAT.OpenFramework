@@ -27,6 +27,7 @@ VAR
 	_Queue : TOF_Loggers.QueuedLogger;
 	_QueueConfigured : BOOL;
 	_NativeFilter : LogFilter;
+	_ExceptionProbe : LogManagerReentrancyProbe;
 END_VAR]]></Declaration>
     <Implementation>
       <ST><![CDATA[]]></ST>
@@ -243,6 +244,7 @@ __TRY
 		expected := 5
 	);
 	checkNativeSnapshot();
+	checkUnfilteredCustomLoggerNativeSnapshot();
 __CATCH
 	escaped := TRUE;
 __ENDTRY
@@ -250,6 +252,7 @@ __ENDTRY
 _Backend.ThrowOnExecute := FALSE;
 _Backend.DeliveryBehavior := LOGGER_DELIVERY_BEHAVIOR.ACCEPT;
 _NativeFilter.SetSecondaryExceptionProbe(enabled := FALSE);
+_ExceptionProbe.ResetProbe();
 TOF_Core.LogManager.CurrentTaskLogger := savedLogger;
 TOF_Core.LogManager.Filter := savedFilter;
 TOF_Core.LogManager.MessageNumberFormat := savedFormat;
@@ -317,7 +320,8 @@ END_IF]]></ST>
       <Declaration><![CDATA[(* Clears capture observations and injected faults before each run. *)
 METHOD PROTECTED OnBeforeTest]]></Declaration>
       <Implementation>
-        <ST><![CDATA[_Backend.ResetCapture();]]></ST>
+        <ST><![CDATA[_Backend.ResetCapture();
+_ExceptionProbe.ResetProbe();]]></ST>
       </Implementation>
     </Method>
     <Property Name="ClassName" Id="{28ff2752-474e-4a0a-a195-b48afef45102}">
@@ -353,5 +357,82 @@ PROPERTY SelfSize : ULINT]]></Declaration>
         </Implementation>
       </Get>
     </Property>
+    <Method Name="checkUnfilteredCustomLoggerNativeSnapshot" Id="{f9e0af56-7cd3-42ac-a64f-bbe96e618826}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Verifies LogManager.TryLogException with Filter = 0 passes an independent stack snapshot to a custom logger.
+
+Requires the enclosing scenario to restore CurrentTaskLogger and Filter. Positive control confirms the
+custom logger overwrote the shared task wrapper via GetLastException before reading the logged exception.
+*)
+METHOD PRIVATE checkUnfilteredCustomLoggerNativeSnapshot
+VAR
+	nativeException : TOF_Core.IException;
+	sharedWrapper : TOF_Core.ISystemException;
+	expectedMessage : TOF_Core.ERROR_MESSAGE;
+	expectedClassName : STRING;
+	loggedMessage : TOF_Core.ERROR_MESSAGE;
+	accepted : BOOL;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_ExceptionProbe.ResetProbe();
+nativeException := TOF_Core.ExceptionManager.GetLastException(
+	exceptionCode := __SYSTEM.ExceptionCode.RTSEXCPT_ARRAYBOUNDS,
+	catchPointNamespaceName := 'LogRoutingTest',
+	catchPointPOUName := 'UnfilteredNativeCatch',
+	catchPointPosition := 'P2'
+);
+
+IF NOT __QUERYINTERFACE(nativeException, sharedWrapper) THEN
+	RecordFailure(message := "The unfiltered snapshot scenario needs the shared native wrapper");
+	RETURN;
+END_IF
+
+expectedMessage := nativeException.GetMessage();
+expectedClassName := nativeException.ClassName;
+
+TOF_Core.LogManager.Filter := 0;
+TOF_Core.LogManager.CurrentTaskLogger := _ExceptionProbe;
+_ExceptionProbe.OverwriteNativeExceptionOnTryLogException := TRUE;
+accepted := TOF_Core.LogManager.TryLogException(
+	exception := nativeException,
+	severity := TOF_Core.ERROR_SEVERITY.ERROR
+);
+
+Assert.ThatBool(
+	actual := accepted,
+	message := "Unfiltered TryLogException must succeed with custom logger"
+).IsTrue();
+Assert.ThatUInt(
+	actual := _ExceptionProbe.TryLogExceptionCount,
+	message := "Custom logger must receive one TryLogException call"
+).IsEqualTo(expected := 1);
+Assert.ThatBool(
+	actual := sharedWrapper.ExceptionCode = __SYSTEM.ExceptionCode.RTSEXCPT_ACCESS_VIOLATION
+		AND_THEN _ExceptionProbe.OverwrittenSystemCode = __SYSTEM.ExceptionCode.RTSEXCPT_ACCESS_VIOLATION,
+	message := "Nested GetLastException inside TryLogException must overwrite shared task wrapper"
+).IsTrue();
+Assert.ThatBool(
+	actual := NOT _ExceptionProbe.LoggedExceptionIsDynamic
+		AND_THEN _ExceptionProbe.LoggedExceptionAddress <> nativeException.SelfAddress,
+	message := "Custom logger must receive an independent stack snapshot without heap allocation"
+).IsTrue();
+Assert.ThatBool(
+	actual := _ExceptionProbe.HasLoggedSystemCode
+		AND_THEN _ExceptionProbe.LoggedSystemCode = __SYSTEM.ExceptionCode.RTSEXCPT_ARRAYBOUNDS,
+	message := "Logged snapshot must preserve original native exception code"
+).IsTrue();
+Assert.ThatBool(
+	actual := _ExceptionProbe.LoggedExceptionClassName = expectedClassName,
+	message := "Logged snapshot must preserve SystemException class name"
+).IsTrue();
+
+loggedMessage := _ExceptionProbe.LoggedExceptionMessage;
+Assert.ThatBool(
+	actual := loggedMessage = expectedMessage
+		AND_THEN Tc2_Standard.WFIND(STR1 := loggedMessage, STR2 := "UnfilteredNativeCatch at P2") > 0,
+	message := "Logged snapshot must preserve original message and catch point"
+).IsTrue();]]></ST>
+      </Implementation>
+    </Method>
   </POU>
 </TcPlcObject>

@@ -168,6 +168,7 @@ VAR
 	_RequestRoot : WorkflowRequestProbe(workflow := _RequestWorkflow);
 	_RequestValue : TOF_Core.GENERIC_VALUE;
 	_BoundaryActivity : WorkflowContractActivity(workflow := _BoundaryWorkflow);
+	_BoundaryLogger : LogManagerReentrancyProbe;
 
 	_ConfigWorkflow : TOF_Workflow.Workflow;
 	_ConfigActivity : TOF_Workflow.InvokeTaskActivity(workflow := _ConfigWorkflow);
@@ -572,7 +573,7 @@ VAR
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[_ReviewExclusive.AddChildActivity(activity := _TryRawProbe);
-_TryCatchRawWorkflow.SetRootActivity(rootActivity := _ReviewExclusive);
+_TryCatchRawWorkflow.Configure(rootActivity := _ReviewExclusive);
 _TryRawProbe.ThrowOnRequestCancel := TRUE;
 _TryCatchRawWorkflow.RequestStart();
 _TryCatchRawWorkflow.Execute();
@@ -740,7 +741,9 @@ accepted := sendRootRequest(command := command);
 assertions.ThatBool(
 	actual := accepted AND_THEN _RequestRoot.RequestCount = 1 AND_THEN _RequestWorkflow.RequestHookCount = 1
 		AND_THEN _RequestWorkflow.State = command AND_THEN _RequestWorkflow.Busy
-		AND_THEN _RequestRoot.ExecuteCount = 0 AND_THEN _RequestValue.AsDInt() = 41,
+		AND_THEN _RequestRoot.ExecuteCount = 0 AND_THEN _RequestValue.AsDInt() = 41
+		AND_THEN (command <> TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING
+			OR_ELSE NOT _RequestWorkflow.FailError.HasError),
 	message := TOF_Core.WideStrings.Concat255(commandName, " must expose the new phase before executing it")
 ).IsTrue();
 
@@ -795,7 +798,7 @@ END_VAR]]></Declaration>
 _WaitScopeActivity.CreateVariable(name := 'Target', initialValue := initialTarget);
 _WaitScopeCondition.Configure(monitoredVariableName := 'Target', referenceValue := referenceValue);
 _WaitScopeActivity.Configure(condition := _WaitScopeCondition);
-_WaitScopeWorkflow.SetRootActivity(rootActivity := _WaitScopeActivity);
+_WaitScopeWorkflow.Configure(rootActivity := _WaitScopeActivity);
 
 _ConfigWriter.WriteDocument(source := _WaitScopeWorkflow, document := _ConfigDocument);
 document := _ConfigParser.ParseDocument(sJson := _ConfigDocument);
@@ -1279,7 +1282,7 @@ _LocalResetA.CreateVariable(name := 'SecondLimit', initialValue := initialCount)
 _LocalResetA.CreateVariable(name := 'Count', initialValue := _LocalResetInput);
 _LocalResetB.CreateVariable(name := 'Count', initialValue := initialCount);
 _LocalResetWorkflow.CreateVariable(name := 'Count', initialValue := initialCount);
-_LocalResetWorkflow.SetRootActivity(rootActivity := _LocalResetSequence);
+_LocalResetWorkflow.Configure(rootActivity := _LocalResetSequence);
 
 _LocalResetCounter := _LocalResetA.GetVariableByName(name := 'Count', localOnly := TRUE);
 _LocalResetFirstLimit := _LocalResetA.GetVariableByName(name := 'FirstLimit', localOnly := TRUE);
@@ -1325,7 +1328,8 @@ checkLocalResetValues(assertions := assertions, restored := FALSE, phase := "res
     </Method>
     <Method Name="testBoundaryDiagnostics" Id="{adf9b6f6-08b7-404f-977b-06b3d4d5a22c}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
-Contains a throwing formatter, runs the after-hook once and permits reset and reuse.
+Captures an ordinary workflow failure and a direct native SystemException without Clone(), runs the after-hook,
+logs via LogManager, and permits reset and reuse.
 
 Uses independently prepared persistent fixtures. Expected failures are checked by exception interface;
 ordinary unexpected exceptions leave fixture ownership with the suite.
@@ -1338,20 +1342,25 @@ VAR_INPUT
 END_VAR
 VAR
 	escaped : BOOL;
+	nativeEscaped : BOOL;
 	accepted : BOOL;
 	workflow : TOF_Workflow.IWorkflow;
-	activity : TOF_Workflow.IActivity;
 	snapshot : TOF_Core.ERROR;
 	nullErrorPtr : POINTER TO TOF_Core.ERROR;
 	exceptionCode : __SYSTEM.ExceptionCode;
 	exception : TOF_Core.IException;
 	argumentException : TOF_Core.IArgumentNotSpecifiedException;
 	rejectedNull : BOOL;
+	savedLogger : TOF_Core.ILogger;
+	savedFilter : TOF_Core.ILogFilter;
+	expectedNativeCodeText : WSTRING;
+	failTopMessage : TOF_Core.ERROR_MESSAGE;
+	loggedMessage : TOF_Core.ERROR_MESSAGE;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[_BoundaryWorkflow.SetRootActivity(rootActivity := _BoundaryActivity);
+        <ST><![CDATA[_BoundaryWorkflow.Configure(rootActivity := _BoundaryActivity);
 _BoundaryWorkflow.RequestStart();
-_BoundaryActivity.throwMessageFailure := TRUE;
+_BoundaryActivity.throwOrdinaryFailure := TRUE;
 
 __TRY
 	_BoundaryWorkflow.Execute();
@@ -1361,7 +1370,7 @@ __ENDTRY
 
 assertions.ThatBool(
 	actual := escaped,
-	message := "Diagnostic conversion must not escape the workflow boundary"
+	message := "Uncaught activity exception must not escape the workflow boundary"
 ).IsFalse();
 assertions.ThatDInt(
 	actual := _BoundaryWorkflow.afterCount,
@@ -1373,23 +1382,12 @@ assertions.ThatBool(
 ).IsTrue();
 assertions.ThatBool(
 	actual := _BoundaryWorkflow.FailError.HasError,
-	message := "Fallback must be a durable error"
+	message := "Boundary failure must populate FailError"
 ).IsTrue();
 assertions.ThatWString(
 	actual := _BoundaryWorkflow.FailError.TopMessage,
-	message := "Workflow fallback must identify unavailable diagnostics"
-).IsEqualTo(expected := "Workflow exception diagnostics are unavailable");
-activity := _BoundaryActivity;
-activity.FailError.CopyTo(destination := snapshot);
-assertions.ThatWString(
-	actual := snapshot.TopMessage,
-	message := "The activity snapshot must contain the fallback diagnostic"
-).IsEqualTo(expected := "Activity exception diagnostics are unavailable");
-snapshot.Clear();
-assertions.ThatBool(
-	actual := activity.FailError.HasError,
-	message := "Clearing the exported snapshot must leave the activity error intact"
-).IsTrue();
+	message := "FailError must capture the ordinary workflow exception message"
+).IsEqualTo(expected := "Controlled workflow work failure");
 
 workflow := _BoundaryWorkflow;
 workflow.FailError.CopyTo(destination := snapshot);
@@ -1413,10 +1411,12 @@ assertions.ThatBool(
 	actual := rejectedNull,
 	message := "FailError.CopyTo must reject an invalid destination reference with ArgumentNotSpecifiedException"
 ).IsTrue();
-assertions.ThatWString(
-	actual := snapshot.TopMessage,
-	message := "The workflow snapshot must contain the boundary error"
-).IsEqualTo(expected := "Workflow exception diagnostics are unavailable");
+assertions.ThatBool(
+	actual := snapshot.TopMessage = "Controlled workflow work failure"
+		AND_THEN snapshot.LocalTimestamp = _BoundaryWorkflow.FailError.LocalTimestamp
+		AND_THEN snapshot.UtcTimestamp = _BoundaryWorkflow.FailError.UtcTimestamp,
+	message := "The workflow snapshot must contain the boundary error and timestamps"
+).IsTrue();
 snapshot.Clear();
 assertions.ThatBool(
 	actual := workflow.FailError.HasError,
@@ -1444,30 +1444,21 @@ assertions.ThatBool(
 	message := "FailError.CopyTo must reject an invalid destination reference with ArgumentNotSpecifiedException"
 ).IsTrue();
 
-assertions.ThatBool(
-	actual := _BoundaryWorkflow.FailError.LocalTimestamp = TOF_Core.LongDateAndTimes.EPOCH,
-	message := "Fallback must not claim an unavailable exception timestamp"
-).IsTrue();
-assertions.ThatBool(
-	actual := _BoundaryActivity.FailError.LocalTimestamp = TOF_Core.LongDateAndTimes.EPOCH,
-	message := "Activity fallback must clear partial timestamps"
-).IsTrue();
-
 accepted := _BoundaryWorkflow.RequestReset();
 assertions.ThatBool(
 	actual := accepted AND_THEN _BoundaryWorkflow.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RESETTING
-		AND_THEN _BoundaryWorkflow.FailError.TopMessage = "Workflow exception diagnostics are unavailable",
+		AND_THEN _BoundaryWorkflow.FailError.TopMessage = "Controlled workflow work failure",
 	message := "Accepted reset must retain the previous diagnostic until its execution step"
 ).IsTrue();
 _BoundaryWorkflow.Execute();
 assertions.ThatBool(
 	actual := _BoundaryWorkflow.FailError.HasError,
-	message := "Successful reset must clear fallback diagnostics"
+	message := "Successful reset must clear boundary diagnostics"
 ).IsFalse();
 assertions.ThatWString(
 	actual := snapshot.TopMessage,
 	message := "The exported snapshot must survive reset"
-).IsEqualTo(expected := "Workflow exception diagnostics are unavailable");
+).IsEqualTo(expected := "Controlled workflow work failure");
 
 workflow.FailError.CopyTo(destination := snapshot);
 
@@ -1494,13 +1485,98 @@ assertions.ThatBool(
 	actual := snapshot.HasError,
 	message := "Copying after reset must overwrite the exported error with the empty snapshot"
 ).IsFalse();
-_BoundaryActivity.throwMessageFailure := FALSE;
+_BoundaryActivity.throwOrdinaryFailure := FALSE;
 _BoundaryActivity.completeRunning := TRUE;
 _BoundaryWorkflow.RequestStart();
 _BoundaryWorkflow.Execute();
 assertions.ThatBool(
 	actual := _BoundaryWorkflow.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED,
 	message := "The reset workflow must support a subsequent successful run"
+).IsTrue();
+
+_BoundaryActivity.completeRunning := FALSE;
+accepted := _BoundaryWorkflow.RequestReset();
+_BoundaryWorkflow.Execute();
+assertions.ThatBool(
+	actual := accepted AND_THEN _BoundaryWorkflow.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY
+		AND_THEN NOT _BoundaryWorkflow.FailError.HasError,
+	message := "Workflow must reset to PASSIVE_READY before checking a native boundary exception"
+).IsTrue();
+
+// Drop earlier ArgumentNotSpecifiedException payload from this cycle before raising a native fault.
+TOF_Core.ExceptionManager.Cleanup();
+savedLogger := TOF_Core.LogManager.CurrentTaskLogger;
+savedFilter := TOF_Core.LogManager.Filter;
+_BoundaryLogger.ResetProbe();
+_BoundaryLogger.OverwriteNativeExceptionOnTryLogException := TRUE;
+
+__TRY
+	TOF_Core.LogManager.Filter := 0;
+	TOF_Core.LogManager.CurrentTaskLogger := _BoundaryLogger;
+	_BoundaryWorkflow.throwNativeOnBeforeExecute := TRUE;
+	_BoundaryWorkflow.Execute();
+__CATCH
+	nativeEscaped := TRUE;
+__ENDTRY
+
+_BoundaryWorkflow.throwNativeOnBeforeExecute := FALSE;
+_BoundaryLogger.OverwriteNativeExceptionOnTryLogException := FALSE;
+TOF_Core.LogManager.Filter := savedFilter;
+TOF_Core.LogManager.CurrentTaskLogger := savedLogger;
+
+assertions.ThatBool(
+	actual := nativeEscaped,
+	message := "Direct native SystemException must not escape the workflow boundary"
+).IsFalse();
+assertions.ThatDInt(
+	actual := _BoundaryWorkflow.afterCount,
+	message := "The after-hook must still run after a direct native workflow exception"
+).IsEqualTo(expected := 5);
+
+expectedNativeCodeText := TO_WSTRING(__SYSTEM.ExceptionCode.RTSEXCPT_DIVIDEBYZERO);
+failTopMessage := _BoundaryWorkflow.FailError.TopMessage;
+assertions.ThatBool(
+	actual := _BoundaryWorkflow.FailError.HasError
+		AND_THEN TOF_Core.WideStrings.Contains(
+			stringToSearchIn := failTopMessage,
+			stringToFind := expectedNativeCodeText
+		)
+		AND_THEN TOF_Core.WideStrings.Contains(
+			stringToSearchIn := failTopMessage,
+			stringToFind := "Workflow.Execute"
+		),
+	message := "Workflow FailError must capture the native exception code and catch point without Clone"
+).IsTrue();
+
+loggedMessage := _BoundaryLogger.LoggedExceptionMessage;
+assertions.ThatBool(
+	actual := _BoundaryLogger.TryLogExceptionCount = 1
+		AND_THEN _BoundaryLogger.OverwrittenSystemCode = __SYSTEM.ExceptionCode.RTSEXCPT_ACCESS_VIOLATION
+		AND_THEN NOT _BoundaryLogger.LoggedExceptionIsDynamic
+		AND_THEN _BoundaryLogger.HasLoggedSystemCode
+		AND_THEN _BoundaryLogger.LoggedSystemCode = __SYSTEM.ExceptionCode.RTSEXCPT_DIVIDEBYZERO
+		AND_THEN _BoundaryLogger.LoggedExceptionClassName = 'SystemException'
+		AND_THEN TOF_Core.WideStrings.Contains(
+			stringToSearchIn := loggedMessage,
+			stringToFind := expectedNativeCodeText
+		)
+		AND_THEN TOF_Core.WideStrings.Contains(
+			stringToSearchIn := loggedMessage,
+			stringToFind := "Workflow.Execute"
+		),
+	message := "Unfiltered LogManager.TryLogException must log a stable native snapshot despite nested catch"
+).IsTrue();
+
+_BoundaryActivity.completeRunning := TRUE;
+_BoundaryWorkflow.RequestStart();
+_BoundaryWorkflow.Execute();
+_BoundaryWorkflow.RequestReset();
+_BoundaryWorkflow.Execute();
+_BoundaryActivity.completeRunning := FALSE;
+assertions.ThatBool(
+	actual := _BoundaryWorkflow.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY
+		AND_THEN NOT _BoundaryWorkflow.FailError.HasError,
+	message := "Workflow must recover to PASSIVE_READY after a native boundary exception"
 ).IsTrue();]]></ST>
       </Implementation>
     </Method>
@@ -1528,7 +1604,7 @@ _CleanupFault.throwOrdinaryFailure := TRUE;
 _CleanupParallel.AddChildActivity(activity := _CleanupInvoke);
 _CleanupParallel.AddChildActivity(activity := _CleanupFault);
 _CleanupTryCatch.Configure(tryActivity := _CleanupParallel, catchActivity := _CleanupCatch);
-_CleanupWorkflow.SetRootActivity(rootActivity := _CleanupTryCatch);
+_CleanupWorkflow.Configure(rootActivity := _CleanupTryCatch);
 _CleanupWorkflow.RequestStart();
 _CleanupWorkflow.Execute();
 
@@ -1753,7 +1829,7 @@ assertions.ThatBool(
 	message := "CaughtError.CopyTo must reject an invalid destination reference with ArgumentNotSpecifiedException"
 ).IsTrue();
 
-_CatchCaptureWorkflow.SetRootActivity(rootActivity := _CatchCaptureOnly);
+_CatchCaptureWorkflow.Configure(rootActivity := _CatchCaptureOnly);
 _CatchCaptureWorkflow.RequestStart();
 _CatchCaptureWorkflow.Execute();
 
@@ -1945,7 +2021,7 @@ _WaitScopeActivity.CreateVariable(name := 'Target', initialValue := _WaitScopeVa
 waitTargetOwned := _WaitScopeActivity.GetVariableByName(name := 'Target', localOnly := TRUE);
 _WaitScopeCondition.Configure(monitoredVariableName := 'Target', referenceValue := childLimit);
 _WaitScopeActivity.Configure(condition := _WaitScopeCondition);
-_WaitScopeWorkflow.SetRootActivity(rootActivity := _WaitScopeActivity);
+_WaitScopeWorkflow.Configure(rootActivity := _WaitScopeActivity);
 
 found := _WaitScopeCondition.TryGetVariable(name := 'Target', variable => operand);
 assertions.ThatBool(
@@ -2632,7 +2708,7 @@ _DeclarationWorkflow.CreateVariable(name := 'Count', initialValue := _Declaratio
 _DeclarationLoop.CreateVariable(name := 'Count', initialValue := initial);
 _DeclarationBody.CreateVariable(name := 'Count', initialValue := initial);
 _DeclarationBody.CreateVariable(name := 'Text', initialValue := initialText);
-_DeclarationWorkflow.SetRootActivity(rootActivity := _DeclarationLoop);
+_DeclarationWorkflow.Configure(rootActivity := _DeclarationLoop);
 initial := 99;
 initialText := "Changed";
 
@@ -3237,7 +3313,6 @@ __CATCH(exceptionCode)
 		catchPointPOUName := __POUNAME(),
 		catchPointPosition := __POSITION()
 	);
-	RETURN;
 __ENDTRY
 
 actualTask := _BindingFirst.Task;
@@ -3399,7 +3474,6 @@ __CATCH(exceptionCode)
 		catchPointPOUName := __POUNAME(),
 		catchPointPosition := __POSITION()
 	);
-	RETURN;
 __ENDTRY
 
 actualComparer := _BindingComparer.Comparer;
@@ -3537,7 +3611,7 @@ END_IF
 
 expectedSecondTask := _ReplacementTask;
 instance^.ProcessingResult := TOF_Tasks.TASK_PROCESSING_STATE.BUSY;
-_BindingWorkflow.SetRootActivity(rootActivity := _BindingFirst);
+_BindingWorkflow.Configure(rootActivity := _BindingFirst);
 transitionAccepted := _BindingWorkflow.RequestStart();
 assertions.ThatBool(
 	actual := transitionAccepted,
@@ -3696,7 +3770,6 @@ __CATCH(exceptionCode)
 		catchPointPOUName := __POUNAME(),
 		catchPointPosition := __POSITION()
 	);
-	RETURN;
 __ENDTRY
 
 assertions.ThatBool(
@@ -3730,7 +3803,6 @@ __CATCH(exceptionCode)
 		catchPointPOUName := __POUNAME(),
 		catchPointPosition := __POSITION()
 	);
-	RETURN;
 __ENDTRY
 
 _BindingFirst.Configure(task := _ReplacementTask);
@@ -3759,7 +3831,6 @@ __CATCH(exceptionCode)
 		catchPointPOUName := __POUNAME(),
 		catchPointPosition := __POSITION()
 	);
-	RETURN;
 __ENDTRY
 
 assertions.ThatBool(
@@ -3793,7 +3864,6 @@ __CATCH(exceptionCode)
 		catchPointPOUName := __POUNAME(),
 		catchPointPosition := __POSITION()
 	);
-	RETURN;
 __ENDTRY
 
 _BindingComparer.SetComparer(comparer := 0);
@@ -3820,8 +3890,8 @@ __TRY
 
 	dynamicInvoke := dynamicNode^;
 	// Initialize the borrowed root first, so adoption cannot reach variable initialization.
-	container^.OwnerWorkflow.SetRootActivity(rootActivity := dynamicInvoke);
-	container^.OwnerWorkflow.SetRootActivity(rootActivity := dynamicInvoke, transferOwnership := TRUE);
+	container^.OwnerWorkflow.Configure(rootActivity := dynamicInvoke);
+	container^.OwnerWorkflow.Configure(rootActivity := dynamicInvoke, transferOwnership := TRUE);
 	dynamicNode := 0;
 
 	dynamicNodeTask := __NEW(WorkflowBindingTask(name := "DynamicNodeTask"));
@@ -3928,7 +3998,6 @@ IF containerException THEN
 		catchPointPOUName := __POUNAME(),
 		catchPointPosition := __POSITION()
 	);
-	RETURN;
 END_IF
 
 _BindingWorkflow.Clear();
@@ -4015,6 +4084,73 @@ assertions.ThatLTime(
 ).IsEqualTo(expected := LTIME#0S);]]></ST>
       </Implementation>
     </Method>
+    <Method Name="testEmbeddedTaskCancelDuringReset" Id="{0432d210-52db-470e-8474-77570b1f749d}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Verifies InvokeTaskActivity.OnResetting cancels, drains and resets a running embedded task. *)
+METHOD PRIVATE testEmbeddedTaskCancelDuringReset
+VAR_INPUT
+	assertions : REFERENCE TO TOF_Testing.Assertions;
+END_VAR
+VAR
+	instance : POINTER TO WorkflowBindingTask;
+	exceptionCode : __SYSTEM.ExceptionCode;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[instance := __NEW(WorkflowBindingTask(name := "Embedded reset cancel task"));
+IF instance = 0 THEN
+	TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
+END_IF
+
+__TRY
+	_EmbeddedLifecycle.BindEmbeddedTask(task := instance^);
+__CATCH(exceptionCode)
+	__DELETE(instance);
+	TOF_Core.ExceptionManager.RethrowLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+__ENDTRY
+
+_EmbeddedLifecycleWorkflow.Configure(rootActivity := _EmbeddedLifecycle);
+_EmbeddedLifecycleWorkflow.RequestStart();
+_EmbeddedLifecycleWorkflow.RequestCancel(reason := "Enter passive state before reset");
+_EmbeddedLifecycleWorkflow.Execute();
+assertions.ThatBool(
+	actual := _EmbeddedLifecycle.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_CANCELLED
+		AND_THEN instance^.State.Ready,
+	message := "Activity must be passive while embedded task is still READY"
+).IsTrue();
+
+instance^.StoppingSteps := 2;
+instance^.ProcessingResult := TOF_Tasks.TASK_PROCESSING_STATE.BUSY;
+assertions.ThatBool(
+	actual := instance^.Start() AND_THEN instance^.State.Running,
+	message := "Embedded task must start while its owning activity is passive"
+).IsTrue();
+
+assertions.ThatBool(
+	actual := _EmbeddedLifecycleWorkflow.RequestReset(),
+	message := "Workflow must accept RequestReset from PASSIVE_CANCELLED"
+).IsTrue();
+_EmbeddedLifecycleWorkflow.Execute();
+assertions.ThatBool(
+	actual := _EmbeddedLifecycle.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RESETTING
+		AND_THEN instance^.State.Running
+		AND_THEN instance^.RunningSubstate.Stopping
+		AND_THEN instance^.StopReason.CancelledExternally,
+	message := "OnResetting must cancel and step a still-running embedded task"
+).IsTrue();
+
+_EmbeddedLifecycleWorkflow.Execute();
+assertions.ThatBool(
+	actual := _EmbeddedLifecycle.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY
+		AND_THEN instance^.State.Ready
+		AND_THEN NOT _EmbeddedLifecycleWorkflow.FailError.HasError,
+	message := "OnResetting must finish stopping, reset the embedded task and reach PASSIVE_READY"
+).IsTrue();]]></ST>
+      </Implementation>
+    </Method>
     <Method Name="testEmbeddedTaskLifecycle" Id="{22a2e798-ed13-42df-8369-6bd218ec759a}" FolderPath="Service methods\">
       <Declaration><![CDATA[(* Exercises an embedded task's delayed stopping and reset through Workflow. *)
 METHOD PRIVATE testEmbeddedTaskLifecycle
@@ -4029,7 +4165,6 @@ END_VAR]]></Declaration>
         <ST><![CDATA[instance := __NEW(WorkflowBindingTask(name := "Embedded lifecycle task"));
 IF instance = 0 THEN
 	TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
-	RETURN;
 END_IF
 
 __TRY
@@ -4042,10 +4177,9 @@ __CATCH(exceptionCode)
 		catchPointPOUName := __POUNAME(),
 		catchPointPosition := __POSITION()
 	);
-	RETURN;
 __ENDTRY
 
-_EmbeddedLifecycleWorkflow.SetRootActivity(rootActivity := _EmbeddedLifecycle);
+_EmbeddedLifecycleWorkflow.Configure(rootActivity := _EmbeddedLifecycle);
 _EmbeddedLifecycleWorkflow.RequestStart();
 _EmbeddedLifecycleWorkflow.RequestCancel(reason := "Cancel before the task starts");
 _EmbeddedLifecycleWorkflow.Execute();
@@ -4189,7 +4323,7 @@ END_VAR]]></Declaration>
 
 	IF ready THEN
 		sequence.AddChildActivity(activity := child, transferOwnership := TRUE);
-		_FactoryWorkflow.SetRootActivity(rootActivity := sequence);
+		_FactoryWorkflow.Configure(rootActivity := sequence);
 		scope.CreateVariable(name := 'Level', initialValue := secondValue);
 		scope.CreateVariable(name := 'Flags', initialValue := firstValue);
 		firstValue := BYTE#255;
@@ -4303,7 +4437,7 @@ _RetryWorkflow.throwInitialization := TRUE;
 caught := FALSE;
 
 __TRY
-	_RetryWorkflow.SetRootActivity(rootActivity := _RetryRoot);
+	_RetryWorkflow.Configure(rootActivity := _RetryRoot);
 __CATCH(exceptionCode)
 	exception := TOF_Core.ExceptionManager.GetLastException(
 		exceptionCode := exceptionCode,
@@ -4338,7 +4472,7 @@ assertions.ThatBool(
 	message := "The failed hook variable must be removed and TryGetVariable must reset its output"
 ).IsTrue();
 
-_RetryWorkflow.SetRootActivity(rootActivity := _RetryRoot);
+_RetryWorkflow.Configure(rootActivity := _RetryRoot);
 actualActivity := _RetryWorkflow.RootActivity;
 assertions.ThatBool(
 	actual := actualActivity = expectedRoot,
@@ -4350,7 +4484,7 @@ assertions.ThatDInt(
 ).IsEqualTo(expected := 2);
 found := _RetryWorkflow.TryGetVariable(name := 'Initialized', variable => resolved);
 assertions.ThatBool(actual := found, message := "A successful retry must register the hook binding").IsTrue();
-_RetryWorkflow.SetRootActivity(rootActivity := _RetryRoot);
+_RetryWorkflow.Configure(rootActivity := _RetryRoot);
 assertions.ThatDInt(
 	actual := _RetryWorkflow.initializationCount,
 	message := "Success must not be initialized again"
@@ -4383,7 +4517,7 @@ END_VAR]]></Declaration>
         <ST><![CDATA[expectedTask := _ConfigTask;
 _ConfigTask.requiredStopCalls := 3;
 _ConfigActivity.Configure(task := _ConfigTask);
-_ConfigWorkflow.SetRootActivity(rootActivity := _ConfigActivity);
+_ConfigWorkflow.Configure(rootActivity := _ConfigActivity);
 _ConfigWorkflow.RequestStart();
 _ConfigWorkflow.Execute();
 caught := FALSE;
@@ -4539,7 +4673,6 @@ __CATCH(exceptionCode)
 		catchPointPOUName := __POUNAME(),
 		catchPointPosition := __POSITION()
 	);
-	RETURN;
 __ENDTRY
 
 embeddedTask := __NEW(WorkflowBindingTask(name := "Embedded task"));
@@ -4560,7 +4693,6 @@ __CATCH(exceptionCode)
 		catchPointPOUName := __POUNAME(),
 		catchPointPosition := __POSITION()
 	);
-	RETURN;
 __ENDTRY
 _LoadExternalInvoke.BindExternalTask(task := _BindingExternal, key := 'axis');
 _LoadAssign.ConfigureFromVariable(targetVariableName := 'LocalStep', sourceVariableName := 'External');
@@ -4573,7 +4705,7 @@ _LoadGroup.AddChildCondition(condition := _LoadCompare);
 _LoadTry.Configure(tryActivity := _LoadTryBody, catchActivity := 0);
 _LoadParallel.AddChildActivity(activity := _LoadTry);
 _LoadIf.Configure(condition := _LoadGroup, trueActivity := _LoadSequence, falseActivity := _LoadParallel);
-_LoadSource.SetRootActivity(rootActivity := _LoadIf);
+_LoadSource.Configure(rootActivity := _LoadIf);
 
 _ConfigWriter.WriteDocument(source := _LoadSource, document := _ConfigDocument);
 document := _ConfigParser.ParseDocument(sJson := _ConfigDocument);
@@ -5056,7 +5188,7 @@ END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[_ReviewParallel.AddChildActivity(activity := _ReviewFirst);
 _ReviewParallel.AddChildActivity(activity := _ReviewSecond);
-_ReviewWorkflow.SetRootActivity(rootActivity := _ReviewParallel);
+_ReviewWorkflow.Configure(rootActivity := _ReviewParallel);
 
 FOR joinIndex := 1 TO 2 DO
 	IF joinIndex = 1 THEN
@@ -5114,9 +5246,7 @@ FOR joinIndex := 1 TO 2 DO
 				AND_THEN _ReviewWorkflow.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY
 				AND_THEN _ReviewFirst.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY
 				AND_THEN _ReviewSecond.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY
-				AND_THEN NOT _ReviewWorkflow.FailError.HasError
-				AND_THEN NOT _ReviewFirst.FailError.HasError
-				AND_THEN NOT _ReviewSecond.FailError.HasError,
+				AND_THEN NOT _ReviewWorkflow.FailError.HasError,
 			message := "Reset after branch failure must restore readiness and clear diagnostics"
 		).IsTrue();
 	END_FOR
@@ -5210,7 +5340,7 @@ END_VAR]]></Declaration>
         <ST><![CDATA[_ReviewParallel.AddChildActivity(activity := _ReviewFirst);
 _ReviewParallel.AddChildActivity(activity := _ReviewSecond);
 _ReviewParallel.AddChildActivity(activity := _ReviewThird);
-_ReviewWorkflow.SetRootActivity(rootActivity := _ReviewParallel);
+_ReviewWorkflow.Configure(rootActivity := _ReviewParallel);
 configureParallelReview(firstFails := FALSE, secondFails := FALSE, firstCompletes := FALSE, secondCompletes := FALSE);
 _ReviewThird.ConfigureResponse(
 	state := TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY,
@@ -5293,7 +5423,7 @@ _ParallelDrainSecond.RunFailureMessage := "Initial parallel failure";
 
 _ParallelDrain.AddChildActivity(activity := _ParallelDrainFirst);
 _ParallelDrain.AddChildActivity(activity := _ParallelDrainSecond);
-_ParallelDrainWorkflow.SetRootActivity(rootActivity := _ParallelDrain);
+_ParallelDrainWorkflow.Configure(rootActivity := _ParallelDrain);
 
 // 1. Standalone ParallelActivity must keep Busy = TRUE in ACTIVE_FAILING until siblings stop.
 _ParallelDrainWorkflow.RequestStart();
@@ -5387,7 +5517,7 @@ _ParallelEdgeSecond.RequiredRunCalls := 0;
 _ParallelEdgeSecond.RequiredStopCalls := 1;
 _ParallelEdge.AddChildActivity(activity := _ParallelEdgeFirst);
 _ParallelEdge.AddChildActivity(activity := _ParallelEdgeSecond);
-_ParallelEdgeWorkflow.SetRootActivity(rootActivity := _ParallelEdge);
+_ParallelEdgeWorkflow.Configure(rootActivity := _ParallelEdge);
 
 _ParallelEdgeWorkflow.RequestStart();
 _ParallelEdgeWorkflow.Execute();
@@ -5425,7 +5555,7 @@ _ParallelAnySlow.RequiredRunCalls := 0;
 _ParallelAnySlow.RequiredStopCalls := 3;
 _ParallelAny.AddChildActivity(activity := _ParallelAnyFast);
 _ParallelAny.AddChildActivity(activity := _ParallelAnySlow);
-_ParallelAnyWorkflow.SetRootActivity(rootActivity := _ParallelAny);
+_ParallelAnyWorkflow.Configure(rootActivity := _ParallelAny);
 
 _ParallelAnyWorkflow.RequestStart();
 _ParallelAnyWorkflow.Execute();
@@ -5565,7 +5695,7 @@ assertions.ThatBool(
 
 _BusyRoot.AddChildActivity(activity := _BusyRunning);
 _BusyRoot.AddChildActivity(activity := _BusyDormant);
-_BusyWorkflow.SetRootActivity(rootActivity := _BusyRoot);
+_BusyWorkflow.Configure(rootActivity := _BusyRoot);
 _BusyWorkflow.RequestStart();
 _BusyWorkflow.Execute();
 caught := FALSE;
@@ -5637,7 +5767,7 @@ END_VAR]]></Declaration>
         <ST><![CDATA[caught := FALSE;
 
 __TRY
-	_RootWorkflow.SetRootActivity(rootActivity := _UnassociatedRoot);
+	_RootWorkflow.Configure(rootActivity := _UnassociatedRoot);
 __CATCH(exceptionCode)
 	exception := TOF_Core.ExceptionManager.GetLastException(
 		exceptionCode := exceptionCode,
@@ -5659,7 +5789,7 @@ assertions.ThatDInt(
 caught := FALSE;
 
 __TRY
-	_RootWorkflow.SetRootActivity(rootActivity := _ForeignRoot);
+	_RootWorkflow.Configure(rootActivity := _ForeignRoot);
 __CATCH(exceptionCode)
 	exception := TOF_Core.ExceptionManager.GetLastException(
 		exceptionCode := exceptionCode,
@@ -5673,8 +5803,8 @@ __ENDTRY
 assertions.ThatBool(actual := caught, message := "A foreign root must be rejected").IsTrue();
 
 _RootWorkflow.CreateVariable(name := 'RootValue', initialValue := _RootValue);
-_RootWorkflow.SetRootActivity(rootActivity := _AssociatedRoot);
-_RootWorkflow.SetRootActivity(rootActivity := _AssociatedRoot);
+_RootWorkflow.Configure(rootActivity := _AssociatedRoot);
+_RootWorkflow.Configure(rootActivity := _AssociatedRoot);
 assertions.ThatDInt(
 	actual := _RootWorkflow.initializationCount,
 	message := "Repeated assignment is a no-op"
@@ -5721,7 +5851,7 @@ VAR
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[_RequestWorkflow.CreateVariable(name := 'Count', initialValue := initial);
-_RequestWorkflow.SetRootActivity(rootActivity := _RequestRoot);
+_RequestWorkflow.Configure(rootActivity := _RequestRoot);
 found := _RequestWorkflow.TryGetVariable(name := 'Count', variable => _RequestValue);
 assertions.ThatBool(actual := found, message := "Request probe needs the workflow declaration").IsTrue();
 
@@ -5756,6 +5886,23 @@ checkRootRequest(
 
 checkAcceptedRootFailure(assertions := assertions, command := TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RUNNING);
 checkAcceptedRootFailure(assertions := assertions, command := TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RESETTING);
+
+_RequestWorkflow.RememberRequestError(message := "Old workflow failure");
+_RequestRoot.ConfigureResponse(
+	state := TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY,
+	accept := TRUE,
+	resetSteps := 0,
+	reportFailure := FALSE
+);
+_RequestRoot.InjectStartFailure();
+accepted := _RequestWorkflow.RequestStart();
+assertions.ThatBool(
+	actual := NOT accepted
+		AND_THEN _RequestRoot.RequestCount = 1
+		AND_THEN _RequestWorkflow.FailError.HasError
+		AND_THEN _RequestWorkflow.FailError.TopMessage = "Probe start failed",
+	message := "An exception during RequestStart must return FALSE and replace FailError"
+).IsTrue();
 
 _RequestRoot.ConfigureResponse(
 	state := TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED,
@@ -6249,7 +6396,7 @@ VAR_INPUT
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[_SuspendAbortActivity.Configure(task := _SuspendAbortTask);
-_SuspendAbortWorkflow.SetRootActivity(rootActivity := _SuspendAbortActivity);
+_SuspendAbortWorkflow.Configure(rootActivity := _SuspendAbortActivity);
 _SuspendAbortWorkflow.RequestStart();
 _SuspendAbortWorkflow.Execute();
 _SuspendAbortTask.processingResult := TOF_Tasks.TASK_PROCESSING_STATE.ABORTED;
@@ -6267,6 +6414,113 @@ _SuspendAbortWorkflow.RequestReset();
 _SuspendAbortWorkflow.Execute();]]></ST>
       </Implementation>
     </Method>
+    <Method Name="testTaskCancelDuringFailing" Id="{95502569-64ea-4bf7-8278-6d0d0be551d1}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(* Verifies InvokeTaskActivity.OnFailing cancels, drains, and preserves initial failure diagnostics. *)
+METHOD PRIVATE testTaskCancelDuringFailing
+VAR_INPUT
+	assertions : REFERENCE TO TOF_Testing.Assertions;
+END_VAR
+VAR
+	topMessage : TOF_Core.ERROR_MESSAGE;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_SelfResetTask.resetAfterStop := FALSE;
+_SelfResetTask.failStopping := FALSE;
+_SelfResetTask.requiredStopCalls := 2;
+_SelfResetTask.processingResult := TOF_Tasks.TASK_PROCESSING_STATE.BUSY;
+_SelfResetTask.throwOnProcessing := TRUE;
+
+_ReleaseActivity.BindExternalTask(task := _SelfResetTask, key := 'failingCancelTask');
+_ReleaseContender.BindExternalTask(task := _SelfResetTask, key := 'failingCancelContender');
+_ReleaseWorkflow.Configure(rootActivity := _ReleaseActivity);
+_ReleaseContenderWorkflow.Configure(rootActivity := _ReleaseContender);
+
+_ReleaseWorkflow.RequestStart();
+_ReleaseWorkflow.Execute();
+assertions.ThatBool(
+	actual := _ReleaseActivity.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_FAILING
+		AND_THEN _SelfResetTask.State.Running
+		AND_THEN _SelfResetTask.RunningSubstate.Stopping
+		AND_THEN _SelfResetTask.cancelCount = 1
+		AND_THEN _SelfResetTask.StopReason.CancelledExternally
+		AND_THEN _SelfResetTask.stopCount = 1,
+	message := "OnFailing must cancel and step a still-running borrowed task"
+).IsTrue();
+
+_ReleaseWorkflow.Execute();
+topMessage := _ReleaseWorkflow.FailError.TopMessage;
+assertions.ThatBool(
+	actual := _ReleaseActivity.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED
+		AND_THEN _ReleaseWorkflow.FailError.HasError
+		AND_THEN TOF_Core.WideStrings.Contains(
+			stringToSearchIn := topMessage,
+			stringToFind := "Simulated processing exception"
+		)
+		AND_THEN _SelfResetTask.State.Stopped
+		AND_THEN _SelfResetTask.cancelCount = 1
+		AND_THEN _SelfResetTask.StopReason.CancelledExternally,
+	message := "OnFailing must finish stopping once and enter PASSIVE_FAILED with workflow FailError"
+).IsTrue();
+
+assertions.ThatBool(
+	actual := _SelfResetTask.Reset(),
+	message := "Stopped borrowed task must reset before another workflow acquires it"
+).IsTrue();
+_SelfResetTask.requiredStopCalls := 1;
+_SelfResetTask.processingResult := TOF_Tasks.TASK_PROCESSING_STATE.DONE;
+_ReleaseContenderWorkflow.RequestStart();
+_ReleaseContenderWorkflow.Execute();
+assertions.ThatBool(
+	actual := _ReleaseContender.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED
+		AND_THEN _SelfResetTask.Succeeded
+		AND_THEN _SelfResetTask.startCount = 2,
+	message := "Completing OnFailing must release the borrowed task control slot"
+).IsTrue();
+
+assertions.ThatBool(
+	actual := resetWorkflowToReady(wf := _ReleaseWorkflow, maxSteps := 4)
+		AND_THEN resetWorkflowToReady(wf := _ReleaseContenderWorkflow, maxSteps := 4)
+		AND_THEN _SelfResetTask.Reset(),
+	message := "Reset before testing InvokeTaskActivity OnFailing stop failure"
+).IsTrue();
+
+_SelfResetTask.failStopping := TRUE;
+_SelfResetTask.requiredStopCalls := 2;
+_SelfResetTask.processingResult := TOF_Tasks.TASK_PROCESSING_STATE.BUSY;
+_SelfResetTask.throwOnProcessing := TRUE;
+
+_ReleaseWorkflow.RequestStart();
+_ReleaseWorkflow.Execute();
+assertions.ThatBool(
+	actual := _ReleaseActivity.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_FAILING
+		AND_THEN _SelfResetTask.State.Running
+		AND_THEN _SelfResetTask.RunningSubstate.Stopping,
+	message := "OnFailing must cancel and step the task before observing a stop failure"
+).IsTrue();
+
+_ReleaseWorkflow.Execute();
+topMessage := _ReleaseWorkflow.FailError.TopMessage;
+assertions.ThatBool(
+	actual := _ReleaseActivity.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED
+		AND_THEN _ReleaseWorkflow.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED
+		AND_THEN _SelfResetTask.State.Stopped
+		AND_THEN TOF_Core.WideStrings.Contains(
+			stringToSearchIn := topMessage,
+			stringToFind := "failed while stopping"
+		)
+		AND_THEN TOF_Core.WideStrings.Contains(
+			stringToSearchIn := topMessage,
+			stringToFind := "Controlled task stop failure"
+		)
+		AND_THEN TOF_Core.WideStrings.Contains(
+			stringToSearchIn := topMessage,
+			stringToFind := "; initial error: Simulated processing exception"
+		),
+	message := "Task failure during OnFailing must preserve both stop failure and initial error in Workflow.FailError"
+).IsTrue();
+_SelfResetTask.failStopping := FALSE;]]></ST>
+      </Implementation>
+    </Method>
     <Method Name="testTaskCompletionDuringSuspend" Id="{61c087d0-ad3f-4074-9944-38a066a82671}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
 Preserves successful task completion when work finishes during suspension.
@@ -6282,7 +6536,7 @@ VAR_INPUT
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[_SuspendDoneActivity.Configure(task := _SuspendDoneTask);
-_SuspendDoneWorkflow.SetRootActivity(rootActivity := _SuspendDoneActivity);
+_SuspendDoneWorkflow.Configure(rootActivity := _SuspendDoneActivity);
 _SuspendDoneWorkflow.RequestStart();
 _SuspendDoneWorkflow.Execute();
 _SuspendDoneTask.processingResult := TOF_Tasks.TASK_PROCESSING_STATE.DONE;
@@ -6311,7 +6565,7 @@ VAR_INPUT
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[_SuspendFailureActivity.Configure(task := _SuspendFailureTask);
-_SuspendFailureWorkflow.SetRootActivity(rootActivity := _SuspendFailureActivity);
+_SuspendFailureWorkflow.Configure(rootActivity := _SuspendFailureActivity);
 _SuspendFailureWorkflow.RequestStart();
 _SuspendFailureWorkflow.Execute();
 _SuspendFailureTask.processingResult := TOF_Tasks.TASK_PROCESSING_STATE.ERROR;
@@ -6362,8 +6616,8 @@ _ReleaseTask.processingResult := TOF_Tasks.TASK_PROCESSING_STATE.BUSY;
 _ReleaseTask.runAdmissionBlocked := FALSE;
 _ReleaseActivity.BindExternalTask(task := _ReleaseTask, key := 'release');
 _ReleaseContender.BindExternalTask(task := _ReleaseTask, key := 'alias');
-_ReleaseWorkflow.SetRootActivity(rootActivity := _ReleaseActivity);
-_ReleaseContenderWorkflow.SetRootActivity(rootActivity := _ReleaseContender);
+_ReleaseWorkflow.Configure(rootActivity := _ReleaseActivity);
+_ReleaseContenderWorkflow.Configure(rootActivity := _ReleaseContender);
 _ReleaseWorkflow.RequestStart();
 
 _ReleaseWorkflow.Execute();
@@ -6375,7 +6629,7 @@ assertions.ThatBool(
 processingCount := _ReleaseTask.processingCount;
 _ReleaseContenderWorkflow.RequestStart();
 _ReleaseContenderWorkflow.Execute();
-topMessage := _ReleaseContender.FailError.TopMessage;
+topMessage := _ReleaseContenderWorkflow.FailError.TopMessage;
 assertions.ThatBool(
 	actual := _ReleaseContender.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED
 		AND_THEN TOF_Core.WideStrings.Contains(
@@ -6424,7 +6678,7 @@ assertions.ThatBool(
 
 _ReleaseContenderWorkflow.RequestStart();
 _ReleaseContenderWorkflow.Execute();
-topMessage := _ReleaseContender.FailError.TopMessage;
+topMessage := _ReleaseContenderWorkflow.FailError.TopMessage;
 assertions.ThatBool(
 	actual := TOF_Core.WideStrings.Contains(
 		stringToSearchIn := topMessage,
@@ -6455,7 +6709,7 @@ assertions.ThatBool(
 
 _ReleaseContenderWorkflow.RequestStart();
 _ReleaseContenderWorkflow.Execute();
-topMessage := _ReleaseContender.FailError.TopMessage;
+topMessage := _ReleaseContenderWorkflow.FailError.TopMessage;
 assertions.ThatBool(
 	actual := _ReleaseContender.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED
 		AND_THEN TOF_Core.WideStrings.Contains(
@@ -6481,7 +6735,7 @@ _ReleaseContenderWorkflow.Execute();
 _ReleaseTask.omitRefuseReason := TRUE;
 _ReleaseContenderWorkflow.RequestStart();
 _ReleaseContenderWorkflow.Execute();
-topMessage := _ReleaseContender.FailError.TopMessage;
+topMessage := _ReleaseContenderWorkflow.FailError.TopMessage;
 assertions.ThatBool(
 	actual := _ReleaseContender.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED
 		AND_THEN TOF_Core.WideStrings.Contains(
@@ -6541,8 +6795,8 @@ END_IF
 
 _ReleaseActivity.BindExternalTask(task := _SelfResetTask, key := 'selfReset');
 _ReleaseContender.BindExternalTask(task := _SelfResetTask, key := 'sameTask');
-_ReleaseWorkflow.SetRootActivity(rootActivity := _ReleaseActivity);
-_ReleaseContenderWorkflow.SetRootActivity(rootActivity := _ReleaseContender);
+_ReleaseWorkflow.Configure(rootActivity := _ReleaseActivity);
+_ReleaseContenderWorkflow.Configure(rootActivity := _ReleaseContender);
 _ReleaseWorkflow.RequestStart();
 _ReleaseWorkflow.Execute();
 
@@ -6564,7 +6818,7 @@ assertions.ThatBool(
 	message := "The test must reach the task's self-reset through the selected path"
 ).IsTrue();
 
-topMessage := _ReleaseActivity.FailError.TopMessage;
+topMessage := _ReleaseWorkflow.FailError.TopMessage;
 assertions.ThatBool(
 	actual := _ReleaseActivity.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED
 		AND_THEN TOF_Core.WideStrings.Contains(
@@ -6700,7 +6954,7 @@ assertions.ThatBool(
 	message := "CatchActivity.CurrentActivity must be zero in PASSIVE_READY"
 ).IsTrue();
 _TryCatchCore.Configure(tryActivity := _TryCoreProbe, catchActivity := _CatchCoreWrapper);
-_TryCatchCoreWorkflow.SetRootActivity(rootActivity := _TryCatchCore);
+_TryCatchCoreWorkflow.Configure(rootActivity := _TryCatchCore);
 
 // 1. Async Try succeeds -> completes without entering ABORTING_TRY or Catch.
 _TryCatchCoreWorkflow.RequestStart();
@@ -6732,7 +6986,7 @@ _TryNoCatchProbe.RequiredRunCalls := 2;
 _TryNoCatchProbe.ThrowOnRunCall := 0;
 _TryNoCatchProbe.RequiredFailCalls := 3;
 _TryNoCatch.Configure(tryActivity := _TryNoCatchProbe, catchActivity := 0);
-_TryNoCatchWorkflow.SetRootActivity(rootActivity := _TryNoCatch);
+_TryNoCatchWorkflow.Configure(rootActivity := _TryNoCatch);
 _TryNoCatchWorkflow.RequestStart();
 settled := driveWorkflowToPassive(wf := _TryNoCatchWorkflow, maxSteps := 8);
 assertions.ThatBool(
@@ -6870,7 +7124,7 @@ END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[_CatchResetWrapper.Configure(recoveryActivity := _CatchResetProbe);
 _TryCatchReset.Configure(tryActivity := _TryResetProbe, catchActivity := _CatchResetWrapper);
-_TryCatchResetWorkflow.SetRootActivity(rootActivity := _TryCatchReset);
+_TryCatchResetWorkflow.Configure(rootActivity := _TryCatchReset);
 
 // 1. Reset after RUNNING_TRY -> re-run succeeds.
 _TryResetProbe.RequiredRunCalls := 0;
@@ -6983,7 +7237,7 @@ END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[_CatchStopFailWrapper.Configure(recoveryActivity := _CatchStopFailProbe);
 _TryCatchStopFail.Configure(tryActivity := _TryStopFailProbe, catchActivity := _CatchStopFailWrapper);
-_TryCatchStopFailWorkflow.SetRootActivity(rootActivity := _TryCatchStopFail);
+_TryCatchStopFailWorkflow.Configure(rootActivity := _TryCatchStopFail);
 
 // 1. Async OnFailing throws during Execute in ABORTING_TRY.
 _TryStopFailProbe.ThrowOnRunCall := 1;
@@ -7044,16 +7298,11 @@ assertions.ThatBool(
 	message := "Start the scenario for an exception on the first failure step"
 ).IsTrue();
 _TryCatchStopFailWorkflow.Execute();
-rootMsg := _TryStopFailProbe.FailError.RootMessage;
 assertions.ThatBool(
 	actual := _TryStopFailProbe.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED
 		AND_THEN _TryStopFailProbe.RunCount = 1
-		AND_THEN _TryStopFailProbe.FailCount = 1
-		AND_THEN TOF_Core.WideStrings.Contains(
-			stringToSearchIn := rootMsg,
-			stringToFind := "Try probe failed during async abort"
-		),
-	message := "The first Execute must settle Try and record the exception from its first failure step"
+		AND_THEN _TryStopFailProbe.FailCount = 1,
+	message := "The first Execute must settle Try after the exception from its first failure step"
 ).IsTrue();
 
 settled := driveWorkflowToPassive(wf := _TryCatchStopFailWorkflow, maxSteps := 8);
@@ -7072,7 +7321,7 @@ assertions.ThatBool(
 // 4. Raw IActivity: single RequestCancel call via IsTransitionAllowed, plus throw on RequestCancel.
 _CatchRawWrapper.Configure(recoveryActivity := _CatchRawProbe);
 _TryCatchRaw.Configure(tryActivity := _TryRawProbe, catchActivity := _CatchRawWrapper);
-_TryCatchRawWorkflow.SetRootActivity(rootActivity := _TryCatchRaw);
+_TryCatchRawWorkflow.Configure(rootActivity := _TryCatchRaw);
 
 _TryRawProbe.ThrowOnRequestCancel := FALSE;
 _TryRawProbe.RequiredCancelSteps := 2;
@@ -7143,7 +7392,7 @@ END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[_CatchStopWrapper.Configure(recoveryActivity := _CatchStopProbe);
 _TryCatchStop.Configure(tryActivity := _TryStopProbe, catchActivity := _CatchStopWrapper);
-_TryCatchStopWorkflow.SetRootActivity(rootActivity := _TryCatchStop);
+_TryCatchStopWorkflow.Configure(rootActivity := _TryCatchStop);
 
 // Phase RUNNING_TRY: Cancel.
 _TryStopProbe.RequiredRunCalls := 0;
@@ -7367,7 +7616,7 @@ VAR
 	escaped : BOOL;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[_OomTryWorkflow.SetRootActivity(rootActivity := _OomTryStep);
+        <ST><![CDATA[_OomTryWorkflow.Configure(rootActivity := _OomTryStep);
 _OomTryWorkflow.RequestStart();
 _OomTryWorkflow.Execute();
 
@@ -7393,6 +7642,129 @@ assertions.ThatBool(
 	actual := TOF_Core.DynamicMemoryManager.HasAllocationFailed,
 	message := "Ordinary missing variable must not set the fatal allocation latch"
 ).IsFalse();]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="testVariableCreationAllowed" Id="{79e26e2e-aadc-409c-9680-e80ef2b3a213}" FolderPath="Service methods\">
+      <Declaration><![CDATA[(*
+Checks VariableCreationAllowed on idle/busy workflows and activities, including a passive activity inside a busy
+workflow, and verifies that creation methods fail with the busy guard before empty-name validation.
+assertions — Valid assertion context borrowed from the active case.
+*)
+METHOD PRIVATE testVariableCreationAllowed
+VAR_INPUT
+	assertions : REFERENCE TO TOF_Testing.Assertions;
+END_VAR
+VAR
+	i : DINT;
+	accepted : BOOL;
+	caught : BOOL;
+	rootActivity : TOF_Workflow.IActivity;
+	rootMessage : TOF_Core.ERROR_MESSAGE;
+	exceptionCode : __SYSTEM.ExceptionCode;
+	exception : TOF_Core.IException;
+	configurationError : TOF_Workflow.IWorkflowConfigurationException;
+END_VAR]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_VariableCreationActiveActivity.Interval := LTIME#1H;
+_VariableCreationPassiveSibling.Interval := LTIME#1H;
+
+rootActivity := _VariableCreationWorkflow.RootActivity;
+
+IF rootActivity = 0 THEN
+	_VariableCreationWorkflow.Configure(rootActivity := _VariableCreationActiveActivity);
+END_IF
+
+assertions.ThatBool(
+	actual := _VariableCreationWorkflow.VariableCreationAllowed
+		AND_THEN _VariableCreationActiveActivity.VariableCreationAllowed
+		AND_THEN _VariableCreationPassiveSibling.VariableCreationAllowed,
+	message := "Idle workflow and its activities must allow variable creation"
+).IsTrue();
+
+accepted := _VariableCreationWorkflow.RequestStart();
+assertions.ThatBool(
+	actual := accepted
+		AND_THEN _VariableCreationWorkflow.Busy
+		AND_THEN _VariableCreationActiveActivity.Busy
+		AND_THEN NOT _VariableCreationPassiveSibling.Busy,
+	message := "Busy workflow fixture must keep sibling activity passive"
+).IsTrue();
+
+assertions.ThatBool(
+	actual := NOT _VariableCreationWorkflow.VariableCreationAllowed
+		AND_THEN NOT _VariableCreationActiveActivity.VariableCreationAllowed
+		AND_THEN NOT _VariableCreationPassiveSibling.VariableCreationAllowed,
+	message := "Busy workflow must block VariableCreationAllowed for itself, active and passive activities"
+).IsTrue();
+
+FOR i := 1 TO 4 DO
+	caught := FALSE;
+	rootMessage := "";
+
+	__TRY
+		// Pass empty name to verify VariableCreationAllowed runs before name validation.
+		CASE i OF
+			1:
+				_VariableCreationWorkflow.CreateVariable(
+					name := '',
+					initialValue := _VariableCreationSampleValue
+				);
+			2:
+				_VariableCreationWorkflow.CreateVariableFromBuffer(
+					name := '',
+					genericTypeClass := TOF_Core.GENERIC_TYPE_CLASS.UINT_16,
+					size := 2,
+					initialData := ADR(_VariableCreationSampleValue)
+				);
+			3:
+				_VariableCreationPassiveSibling.CreateVariable(
+					name := '',
+					initialValue := _VariableCreationSampleValue
+				);
+			4:
+				_VariableCreationPassiveSibling.CreateVariableFromBuffer(
+					name := '',
+					genericTypeClass := TOF_Core.GENERIC_TYPE_CLASS.UINT_16,
+					size := 2,
+					initialData := ADR(_VariableCreationSampleValue)
+				);
+		END_CASE
+	__CATCH(exceptionCode)
+		exception := TOF_Core.ExceptionManager.GetLastException(
+			exceptionCode := exceptionCode,
+			catchPointNamespaceName := NamespaceName,
+			catchPointPOUName := __POUNAME(),
+			catchPointPosition := __POSITION()
+		);
+		caught := __QUERYINTERFACE(exception, configurationError);
+
+		IF caught THEN
+			rootMessage := exception.GetMessage();
+		END_IF
+	__ENDTRY
+
+	assertions.ThatBool(
+		actual := caught
+			AND_THEN TOF_Core.WideStrings.Contains(
+				stringToSearchIn := rootMessage,
+				stringToFind := "variable creation is not allowed while busy"
+			),
+		message := "Variable creation while busy must fail with the busy guard before empty-name validation"
+	).IsTrue();
+END_FOR
+
+_VariableCreationWorkflow.RequestCancel(reason := "Variable creation guard test complete");
+_VariableCreationWorkflow.Execute();
+_VariableCreationWorkflow.RequestReset();
+_VariableCreationWorkflow.Execute();
+
+assertions.ThatBool(
+	actual := NOT _VariableCreationWorkflow.Busy
+		AND_THEN _VariableCreationWorkflow.VariableCreationAllowed
+		AND_THEN _VariableCreationActiveActivity.VariableCreationAllowed
+		AND_THEN _VariableCreationPassiveSibling.VariableCreationAllowed,
+	message := "Reset workflow and activities must allow variable creation again"
+).IsTrue();]]></ST>
       </Implementation>
     </Method>
     <Method Name="testVariableLookup" Id="{a0945ab8-8ea1-4142-a5cf-84119b851dfb}" FolderPath="Service methods\">
@@ -7669,7 +8041,7 @@ assertions.ThatBool(
 	message := "RequestSuspend with RootActivity = 0 must still throw DataMemberNotSpecifiedException"
 ).IsTrue();
 
-workflowItf.SetRootActivity(rootActivity := _ConfiguredPlainRoot);
+workflowItf.Configure(rootActivity := _ConfiguredPlainRoot);
 assertions.ThatBool(
 	actual := workflowItf.Configured,
 	message := "Workflow with nonzero RootActivity must report Configured = TRUE"
@@ -7679,10 +8051,10 @@ assertions.ThatBool(
 	message := "Configured workflow must report StartingAllowed = TRUE"
 ).IsTrue();
 
-workflowItf.SetRootActivity(rootActivity := 0);
+workflowItf.Configure(rootActivity := 0);
 assertions.ThatBool(
 	actual := workflowItf.Configured,
-	message := "Detaching RootActivity via SetRootActivity(0) must clear Configured back to FALSE"
+	message := "Detaching RootActivity via Configure(0) must clear Configured back to FALSE"
 ).IsFalse();
 assertions.ThatBool(
 	actual := workflowItf.StartingAllowed,
@@ -7704,14 +8076,14 @@ __ENDTRY
 
 assertions.ThatBool(
 	actual := escaped,
-	message := "RequestReset after SetRootActivity(0) must not throw"
+	message := "RequestReset after Configure(0) must not throw"
 ).IsFalse();
 assertions.ThatBool(
 	actual := resetAccepted,
-	message := "RequestReset after SetRootActivity(0) must return FALSE"
+	message := "RequestReset after Configure(0) must return FALSE"
 ).IsFalse();
 
-workflowItf.SetRootActivity(rootActivity := _ConfiguredPlainRoot);
+workflowItf.Configure(rootActivity := _ConfiguredPlainRoot);
 assertions.ThatBool(
 	actual := workflowItf.Configured,
 	message := "Reattaching RootActivity must restore Configured = TRUE"
@@ -7725,10 +8097,10 @@ assertions.ThatBool(
 	actual := workflowItf.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_SUSPENDED AND_THEN NOT workflowItf.Busy,
 	message := "The root is suspended and still has a resumable run"
 ).IsTrue();
-workflowItf.SetRootActivity(rootActivity := _ConfiguredPlainRoot);
+workflowItf.Configure(rootActivity := _ConfiguredPlainRoot);
 
 __TRY
-	workflowItf.SetRootActivity(rootActivity := 0);
+	workflowItf.Configure(rootActivity := 0);
 __CATCH(exceptionCode)
 	exception := TOF_Core.ExceptionManager.GetLastException(
 		exceptionCode := exceptionCode,
@@ -7757,7 +8129,7 @@ assertions.ThatBool(
 ).IsTrue();
 
 IF stopped THEN
-	workflowItf.SetRootActivity(rootActivity := 0);
+	workflowItf.Configure(rootActivity := 0);
 END_IF
 
 assertions.ThatBool(
@@ -7765,7 +8137,7 @@ assertions.ThatBool(
 	message := "Detaching the root after cancellation must succeed"
 ).IsTrue();
 
-workflowItf.SetRootActivity(rootActivity := _ConfiguredPlainRoot);
+workflowItf.Configure(rootActivity := _ConfiguredPlainRoot);
 assertions.ThatBool(
 	actual := workflowItf.Configured,
 	message := "Clear must start with an installed root"
@@ -8009,7 +8381,7 @@ VAR
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[_WriteSequence.AddChildActivity(activity := _WriteDelay);
-_WriteWorkflow.SetRootActivity(rootActivity := _WriteSequence);
+_WriteWorkflow.Configure(rootActivity := _WriteSequence);
 _WriteDelay.Name := "Delay step";
 _WriteDelay.ExecutionTimeout := LTIME#7S;
 _WriteDelay.CreateVariable(name := 'Limit', initialValue := initial);
@@ -8129,6 +8501,9 @@ VAR
 	accepted : BOOL;
 	caught : BOOL;
 	changed : UINT := 23;
+	exceptionCode : __SYSTEM.ExceptionCode;
+	exception : TOF_Core.IException;
+	exceptionMessage : TOF_Core.ERROR_MESSAGE;
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[_LocalResetA.Execute();
@@ -8166,14 +8541,24 @@ accepted := _LocalResetA.RequestReset();
 
 __TRY
 	_LocalResetA.Execute();
-__CATCH
+__CATCH(exceptionCode)
 	caught := TRUE;
+	exception := TOF_Core.ExceptionManager.GetLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := __POUNAME(),
+		catchPointPosition := __POSITION()
+	);
+
+	IF exception <> 0 THEN
+		exceptionMessage := exception.GetMessage();
+	END_IF
 __ENDTRY
 
 assertions.ThatBool(
 	actual := accepted AND_THEN caught
 		AND_THEN _LocalResetA.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED
-		AND_THEN _LocalResetA.FailError.TopMessage = "Controlled workflow reset failure",
+		AND_THEN exceptionMessage = "Controlled workflow reset failure",
 	message := "The accepted local reset must hit the injected failure"
 ).IsTrue();
 checkLocalResetValues(assertions := assertions, restored := FALSE, phase := "failed reset");
@@ -8401,253 +8786,6 @@ CASE _TryStopTestScans OF
 		).IsTrue();
 		VerifyTryCatchStopRecovery := TRUE;
 END_CASE]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="testVariableCreationAllowed" Id="{79e26e2e-aadc-409c-9680-e80ef2b3a213}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(*
-Checks VariableCreationAllowed on idle/busy workflows and activities, including a passive activity inside a busy
-workflow, and verifies that creation methods fail with the busy guard before empty-name validation.
-assertions — Valid assertion context borrowed from the active case.
-*)
-METHOD PRIVATE testVariableCreationAllowed
-VAR_INPUT
-	assertions : REFERENCE TO TOF_Testing.Assertions;
-END_VAR
-VAR
-	i : DINT;
-	accepted : BOOL;
-	caught : BOOL;
-	rootActivity : TOF_Workflow.IActivity;
-	rootMessage : TOF_Core.ERROR_MESSAGE;
-	exceptionCode : __SYSTEM.ExceptionCode;
-	exception : TOF_Core.IException;
-	configurationError : TOF_Workflow.IWorkflowConfigurationException;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[_VariableCreationActiveActivity.Interval := LTIME#1H;
-_VariableCreationPassiveSibling.Interval := LTIME#1H;
-
-rootActivity := _VariableCreationWorkflow.RootActivity;
-
-IF rootActivity = 0 THEN
-	_VariableCreationWorkflow.SetRootActivity(rootActivity := _VariableCreationActiveActivity);
-END_IF
-
-assertions.ThatBool(
-	actual := _VariableCreationWorkflow.VariableCreationAllowed
-		AND_THEN _VariableCreationActiveActivity.VariableCreationAllowed
-		AND_THEN _VariableCreationPassiveSibling.VariableCreationAllowed,
-	message := "Idle workflow and its activities must allow variable creation"
-).IsTrue();
-
-accepted := _VariableCreationWorkflow.RequestStart();
-assertions.ThatBool(
-	actual := accepted
-		AND_THEN _VariableCreationWorkflow.Busy
-		AND_THEN _VariableCreationActiveActivity.Busy
-		AND_THEN NOT _VariableCreationPassiveSibling.Busy,
-	message := "Busy workflow fixture must keep sibling activity passive"
-).IsTrue();
-
-assertions.ThatBool(
-	actual := NOT _VariableCreationWorkflow.VariableCreationAllowed
-		AND_THEN NOT _VariableCreationActiveActivity.VariableCreationAllowed
-		AND_THEN NOT _VariableCreationPassiveSibling.VariableCreationAllowed,
-	message := "Busy workflow must block VariableCreationAllowed for itself, active and passive activities"
-).IsTrue();
-
-FOR i := 1 TO 4 DO
-	caught := FALSE;
-	rootMessage := "";
-
-	__TRY
-		// Pass empty name to verify VariableCreationAllowed runs before name validation.
-		CASE i OF
-			1:
-				_VariableCreationWorkflow.CreateVariable(
-					name := '',
-					initialValue := _VariableCreationSampleValue
-				);
-			2:
-				_VariableCreationWorkflow.CreateVariableFromBuffer(
-					name := '',
-					genericTypeClass := TOF_Core.GENERIC_TYPE_CLASS.UINT_16,
-					size := 2,
-					initialData := ADR(_VariableCreationSampleValue)
-				);
-			3:
-				_VariableCreationPassiveSibling.CreateVariable(
-					name := '',
-					initialValue := _VariableCreationSampleValue
-				);
-			4:
-				_VariableCreationPassiveSibling.CreateVariableFromBuffer(
-					name := '',
-					genericTypeClass := TOF_Core.GENERIC_TYPE_CLASS.UINT_16,
-					size := 2,
-					initialData := ADR(_VariableCreationSampleValue)
-				);
-		END_CASE
-	__CATCH(exceptionCode)
-		exception := TOF_Core.ExceptionManager.GetLastException(
-			exceptionCode := exceptionCode,
-			catchPointNamespaceName := NamespaceName,
-			catchPointPOUName := __POUNAME(),
-			catchPointPosition := __POSITION()
-		);
-		caught := __QUERYINTERFACE(exception, configurationError);
-
-		IF caught THEN
-			rootMessage := exception.GetMessage();
-		END_IF
-	__ENDTRY
-
-	assertions.ThatBool(
-		actual := caught
-			AND_THEN TOF_Core.WideStrings.Contains(
-				stringToSearchIn := rootMessage,
-				stringToFind := "variable creation is not allowed while busy"
-			),
-		message := "Variable creation while busy must fail with the busy guard before empty-name validation"
-	).IsTrue();
-END_FOR
-
-_VariableCreationWorkflow.RequestCancel(reason := "Variable creation guard test complete");
-_VariableCreationWorkflow.Execute();
-_VariableCreationWorkflow.RequestReset();
-_VariableCreationWorkflow.Execute();
-
-assertions.ThatBool(
-	actual := NOT _VariableCreationWorkflow.Busy
-		AND_THEN _VariableCreationWorkflow.VariableCreationAllowed
-		AND_THEN _VariableCreationActiveActivity.VariableCreationAllowed
-		AND_THEN _VariableCreationPassiveSibling.VariableCreationAllowed,
-	message := "Reset workflow and activities must allow variable creation again"
-).IsTrue();]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="testTaskCancelDuringFailing" Id="{95502569-64ea-4bf7-8278-6d0d0be551d1}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(* Verifies InvokeTaskActivity.OnFailing cancels and drains a still-running borrowed task. *)
-METHOD PRIVATE testTaskCancelDuringFailing
-VAR_INPUT
-	assertions : REFERENCE TO TOF_Testing.Assertions;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[_SelfResetTask.resetAfterStop := FALSE;
-_SelfResetTask.requiredStopCalls := 2;
-_SelfResetTask.processingResult := TOF_Tasks.TASK_PROCESSING_STATE.BUSY;
-_SelfResetTask.throwOnProcessing := TRUE;
-
-_ReleaseActivity.BindExternalTask(task := _SelfResetTask, key := 'failingCancelTask');
-_ReleaseContender.BindExternalTask(task := _SelfResetTask, key := 'failingCancelContender');
-_ReleaseWorkflow.SetRootActivity(rootActivity := _ReleaseActivity);
-_ReleaseContenderWorkflow.SetRootActivity(rootActivity := _ReleaseContender);
-
-_ReleaseWorkflow.RequestStart();
-_ReleaseWorkflow.Execute();
-assertions.ThatBool(
-	actual := _ReleaseActivity.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_FAILING
-		AND_THEN _SelfResetTask.State.Running
-		AND_THEN _SelfResetTask.RunningSubstate.Stopping
-		AND_THEN _SelfResetTask.cancelCount = 1
-		AND_THEN _SelfResetTask.StopReason.CancelledExternally
-		AND_THEN _SelfResetTask.stopCount = 1,
-	message := "OnFailing must cancel and step a still-running borrowed task"
-).IsTrue();
-
-_ReleaseWorkflow.Execute();
-assertions.ThatBool(
-	actual := _ReleaseActivity.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED
-		AND_THEN _ReleaseActivity.FailError.HasError
-		AND_THEN _SelfResetTask.State.Stopped
-		AND_THEN _SelfResetTask.cancelCount = 1
-		AND_THEN _SelfResetTask.StopReason.CancelledExternally,
-	message := "OnFailing must finish stopping once and enter PASSIVE_FAILED with FailError"
-).IsTrue();
-
-assertions.ThatBool(
-	actual := _SelfResetTask.Reset(),
-	message := "Stopped borrowed task must reset before another workflow acquires it"
-).IsTrue();
-_SelfResetTask.requiredStopCalls := 1;
-_SelfResetTask.processingResult := TOF_Tasks.TASK_PROCESSING_STATE.DONE;
-_ReleaseContenderWorkflow.RequestStart();
-_ReleaseContenderWorkflow.Execute();
-assertions.ThatBool(
-	actual := _ReleaseContender.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_COMPLETED
-		AND_THEN _SelfResetTask.Succeeded
-		AND_THEN _SelfResetTask.startCount = 2,
-	message := "Completing OnFailing must release the borrowed task control slot"
-).IsTrue();]]></ST>
-      </Implementation>
-    </Method>
-    <Method Name="testEmbeddedTaskCancelDuringReset" Id="{0432d210-52db-470e-8474-77570b1f749d}" FolderPath="Service methods\">
-      <Declaration><![CDATA[(* Verifies InvokeTaskActivity.OnResetting cancels, drains and resets a running embedded task. *)
-METHOD PRIVATE testEmbeddedTaskCancelDuringReset
-VAR_INPUT
-	assertions : REFERENCE TO TOF_Testing.Assertions;
-END_VAR
-VAR
-	instance : POINTER TO WorkflowBindingTask;
-	exceptionCode : __SYSTEM.ExceptionCode;
-END_VAR]]></Declaration>
-      <Implementation>
-        <ST><![CDATA[instance := __NEW(WorkflowBindingTask(name := "Embedded reset cancel task"));
-IF instance = 0 THEN
-	TOF_Core.DynamicMemoryManager.RaiseAllocationFailure();
-	RETURN;
-END_IF
-
-__TRY
-	_EmbeddedLifecycle.BindEmbeddedTask(task := instance^);
-__CATCH(exceptionCode)
-	__DELETE(instance);
-	TOF_Core.ExceptionManager.RethrowLastException(
-		exceptionCode := exceptionCode,
-		catchPointNamespaceName := NamespaceName,
-		catchPointPOUName := __POUNAME(),
-		catchPointPosition := __POSITION()
-	);
-	RETURN;
-__ENDTRY
-
-_EmbeddedLifecycleWorkflow.SetRootActivity(rootActivity := _EmbeddedLifecycle);
-_EmbeddedLifecycleWorkflow.RequestStart();
-_EmbeddedLifecycleWorkflow.RequestCancel(reason := "Enter passive state before reset");
-_EmbeddedLifecycleWorkflow.Execute();
-assertions.ThatBool(
-	actual := _EmbeddedLifecycle.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_CANCELLED
-		AND_THEN instance^.State.Ready,
-	message := "Activity must be passive while embedded task is still READY"
-).IsTrue();
-
-instance^.StoppingSteps := 2;
-instance^.ProcessingResult := TOF_Tasks.TASK_PROCESSING_STATE.BUSY;
-assertions.ThatBool(
-	actual := instance^.Start() AND_THEN instance^.State.Running,
-	message := "Embedded task must start while its owning activity is passive"
-).IsTrue();
-
-assertions.ThatBool(
-	actual := _EmbeddedLifecycleWorkflow.RequestReset(),
-	message := "Workflow must accept RequestReset from PASSIVE_CANCELLED"
-).IsTrue();
-_EmbeddedLifecycleWorkflow.Execute();
-assertions.ThatBool(
-	actual := _EmbeddedLifecycle.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.ACTIVE_RESETTING
-		AND_THEN instance^.State.Running
-		AND_THEN instance^.RunningSubstate.Stopping
-		AND_THEN instance^.StopReason.CancelledExternally,
-	message := "OnResetting must cancel and step a still-running embedded task"
-).IsTrue();
-
-_EmbeddedLifecycleWorkflow.Execute();
-assertions.ThatBool(
-	actual := _EmbeddedLifecycle.State = TOF_Workflow.WORKFLOW_ELEMENT_STATE.PASSIVE_READY
-		AND_THEN instance^.State.Ready
-		AND_THEN NOT _EmbeddedLifecycleWorkflow.FailError.HasError,
-	message := "OnResetting must finish stopping, reset the embedded task and reach PASSIVE_READY"
-).IsTrue();]]></ST>
       </Implementation>
     </Method>
   </POU>

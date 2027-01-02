@@ -1,5 +1,79 @@
 # Core: agreed decisions
 
+<a id="dmm-remove-cooperative-cleanup-2027-01-02"></a>
+
+## 2027-01-02. Removal of `cooperativeCleanupMemory`, `MissedCleanupCount`, and `LastSystemTaskCycleCount`
+
+With owner approval (2027-01-02), automatic fallback cleanup on cycle-count change and its diagnostic counter were
+removed from `DynamicMemoryManager` and `TASK_AUTO_DISPOSE_REGISTRY` without a compatibility alias (superseding the
+`cooperativeCleanupMemory` and `MissedCleanupCount` clauses of
+[#dmm-aggregate-growth-2026-11-26](#dmm-aggregate-growth-2026-11-26) and
+[Exceptions.md](Exceptions.md#aggregate-buffer-growth-2026-11-26)):
+
+- **API and implementation changes (`DynamicMemoryManager.TcPOU`):** Removed the
+  `cooperativeCleanupMemory(taskIndex := taskIndex)` call from `RegisterAutoDisposedObject`, deleted
+  `METHOD PRIVATE cooperativeCleanupMemory` and public `PROPERTY MissedCleanupCount : UDINT`, and removed
+  `; diagnostic counts remain unchanged` from `CleanupMemory` DocGen. `RegisterAutoDisposedObject` no longer reads
+  `TwinCAT_SystemInfoVarList._TaskInfo[taskIndex].CycleCount` or triggers object release during registration.
+- **Internal registry layout (`TASK_AUTO_DISPOSE_REGISTRY.TcDUT`):** Removed `LastSystemTaskCycleCount : UDINT` and
+  `MissedCleanupCount : UDINT`, keeping only `Objects : POINTER TO IObject`, `BufferCapacity : DWORD`, and
+  `ObjectCount : DWORD`.
+- **Contract and Online Change:** Explicit task-boundary `DynamicMemoryManager.CleanupMemory()` (enforced by
+  `AutomationRunner`, standalone `TestRunner`, and standalone cyclic tasks) is the sole cyclic auto-dispose
+  reclamation mechanism; `CleanupAllTasksMemory()` releases all registries on application shutdown. Removing the two
+  `UDINT` fields alters the layout of `_TaskAutoDisposeRegistries` in `DynamicMemoryManager`, so the first transition
+  from an older build requires full application reinitialization (compatible Online Change between builds sharing the
+  new layout remains safe because `_MemoryCleanupHelper.FB_exit` skips cleanup when `bInCopyCode = TRUE`).
+- **Compatibility (breaking change):** External callers reading `DynamicMemoryManager.MissedCleanupCount` must remove
+  that reference and ensure explicit `CleanupMemory()` calls at every task-cycle boundary.
+
+<a id="logmanager-task-log-state-and-filter-nothrow-2027-01-01"></a>
+
+## 2027-01-01. `ILogFilter` no-throw contract and consolidated `TASK_LOG_STATE` in `LogManager`
+
+With owner approval (2027-01-01):
+
+- **`ILogFilter` no-throw contract:** Documented on `ILogFilter` and `ILogFilter.ShouldLog` that filter
+  implementations must never throw or propagate exceptions (contain internal failures and return a `BOOL` result).
+  `LogManager` (`LogManager`, `Filter`, `TryLog*`) documents the assumption that `Filter.ShouldLog` does not throw,
+  while retaining its outer `__TRY`/`__CATCH` boundary in `TryLog*` and `ExecuteCurrentTaskLogger` for backend and
+  exception-diagnostic calls.
+- **`TASK_LOG_STATE` consolidation:** Replaced the four parallel per-task arrays in `LogManager` (`_DefaultLoggers`,
+  `_TaskLoggers`, `_ActiveCallDepth`, `_InDefaultLogger`) with a single array
+  `_TaskStates : ARRAY [1..System.TASK_COUNT] OF TASK_LOG_STATE` (`Utilities\Logging\Internal\TASK_LOG_STATE.TcDUT`,
+  with `DefaultLogger : AdsLogger`, `AssignedLogger : ILogger`, `InManagerCall : BOOL`, and
+  `InDefaultLogger : BOOL`, without `{attribute 'hide'}`).
+- **Two-flag re-entry invariant:** `InManagerCall : BOOL` replaces `_ActiveCallDepth : UINT` (which could only take
+  `0` or `1`), and `ExecuteCurrentTaskLogger` guards entry on
+  `InManagerCall OR_ELSE InDefaultLogger`. When `AssignedLogger = 0`, `InManagerCall = TRUE` during `Filter.ShouldLog`
+  while `InDefaultLogger = FALSE`, so re-entrant `LogManager.TryLog*` from `ShouldLog` routes to `DefaultLogger`
+  without re-entering filtering or counters, and re-entry already inside `DefaultLogger` returns `FALSE` immediately.
+- **Online Change layout note:** Consolidating the four arrays changes `LogManager` instance layout on the first
+  Online Change from the prior build (`AssignedLogger` resets to `0` / `DefaultLogger`); bitwise relocation between
+  compatible `TASK_LOG_STATE` builds is safe because `AdsLogger` extends `Object` with no internal self-addresses.
+
+<a id="logmanager-unconditional-system-snapshot-2027-01-01"></a>
+
+## 2027-01-01. Unconditional shared `SystemException` stack snapshot in `LogManager.TryLogException`
+
+With owner approval (2027-01-01), `LogManager.TryLogException` now unconditionally copies the calling task's shared
+`SystemException` wrapper into call-local stack storage (`systemSnapshot`) before filtering or calling the logger
+backend (superseding the `_Filter <> 0` condition introduced on 2026-11-24 in
+[Exceptions.md](Exceptions.md#error-snapshot-2026-11-24)):
+
+- **Code and DocGen:** Removed the `_Filter <> 0 AND_THEN` guard before
+  `ExceptionManager.CopySharedSystemException(exception := exception, snapshot := systemSnapshot)` in
+  `LogManager.TryLogException`, and updated its DocGen accordingly.
+- **Safety rationale:** Previously, when `_Filter = 0`, a custom `ILogger` handling a nested native exception during
+  `TryLogException` could overwrite `_SystemExceptions[taskIndex]` while reading the exception being logged.
+  Unconditional stack copying performs zero heap allocation, protects both `Filter.ShouldLog` and
+  `selectedLogger.TryLogException`, and allows catch boundaries such as `Workflow.handleWorkflowException` to log
+  shared `SystemException` instances without calling `Clone()`.
+- **Boundaries:** Reentrant calls (`_TaskStates[taskIndex].InManagerCall`) continue routing directly to
+  `_TaskStates[taskIndex].DefaultLogger` (`FINAL AdsLogger`, which does not invoke `GetLastException`). No public
+  signatures changed. See also [Exceptions.md](Exceptions.md#toerror-nothrow-and-logmanager-snapshot-2027-01-01) for
+  the companion non-throwing `ToError` contract.
+
 <a id="naming-alignment-2026-12-30"></a>
 
 ## 2026-12-30. Repository-wide naming contract alignment (`Core`, `Collections`, `Comparison`, `JSON`, `IO.Models`)
@@ -173,8 +247,8 @@ smaller logical budget that leaves room for other fragments.
 
 - `CurrentTaskLogger` (get/set) and `ExecuteCurrentTaskLogger` replaced the shared `Logger`, `SetTaskLogger` and the
   logger parameters in `TryLog*`; `NonCyclicLogger` is not supported.
-- Each cyclic task has an independent standard `AdsLogger` in `_DefaultLoggers` and a borrowed assignment in
-  `_TaskLoggers`; `0` resets the assignment to the task's standard logger.
+- Each cyclic task has an independent standard `AdsLogger` in `_TaskStates[taskIndex].DefaultLogger` and a borrowed
+  assignment in `_TaskStates[taskIndex].AssignedLogger`; `0` resets the assignment to the task's standard logger.
 - Outside a cyclic task: `CurrentTaskLogger` = `0`, `ExecuteCurrentTaskLogger`/the setter do nothing, `TryLog*` returns
   `FALSE` before reading diagnostics, filters, counters or calling the backend.
 - A shared backend is used through `QueuedLogger` with a single cyclic owner task. `LogManager` and `AdsLogger` contain
@@ -243,14 +317,17 @@ encapsulation:
 With owner approval, `LogManager` owns per-task re-entry protection so loggers (such as `SimpleTextFileLogger`) and
 tasks no longer need private bypass loggers (`DiagnosticLogger`):
 
-- Per-task guards (`_ActiveCallDepth` and `_InDefaultLogger` arrays indexed by task index) wrap
-  `ExecuteCurrentTaskLogger` and the filter/backend path of `TryLogMessage`, `TryLogError`, and `TryLogException`
-  using exception-safe `__TRY`/`__CATCH` cleanup.
+- Per-task guards (`_TaskStates[taskIndex].InManagerCall` and `_TaskStates[taskIndex].InDefaultLogger` inside
+  `_TaskStates : ARRAY [1..System.TASK_COUNT] OF TASK_LOG_STATE`) wrap `ExecuteCurrentTaskLogger` and the
+  filter/backend path of `TryLogMessage`, `TryLogError`, and `TryLogException` using exception-safe `__TRY`/`__CATCH`
+  cleanup.
 - If `ILogFilter.ShouldLog`, `ILogger.TryLog*`, or `ExecuteCurrentTaskLogger` re-enters `LogManager.TryLog*` on the same
-  cyclic task, all categories bypass filters, `PassedFilter` counters, and `_TaskLoggers[taskIndex]` and route directly
-  to `_DefaultLoggers[taskIndex]` (`AdsLogger`) under `_InDefaultLogger`.
-- A nested re-entry already inside `_DefaultLoggers[taskIndex]` (for example from a `GetMessage` override) returns
-  `FALSE` immediately without recursing further. A re-entrant `ExecuteCurrentTaskLogger` on the same task is ignored.
+  cyclic task, all categories bypass filters, `PassedFilter` counters, and `_TaskStates[taskIndex].AssignedLogger` and
+  route directly to `_TaskStates[taskIndex].DefaultLogger` (`AdsLogger`) under
+  `_TaskStates[taskIndex].InDefaultLogger`.
+- A nested re-entry already inside `_TaskStates[taskIndex].DefaultLogger` (for example from a `GetMessage` override)
+  returns `FALSE` immediately without recursing further. A re-entrant `ExecuteCurrentTaskLogger` on the same task
+  (when `InManagerCall` or `InDefaultLogger` is set) is ignored.
 - `LogManagerReentrancyProbe` and `LogManagerReentrancyTest` were added in `LoggerContractTestGroup`.
 
 ## Object and memory
@@ -271,9 +348,9 @@ tasks no longer need private bypass loggers (`DiagnosticLogger`):
   - A failed allocation sets the global terminal OOM latch (`RaiseAllocationFailure`); `HasAllocationFailed`
     synchronously observes the latch without clearing it and without raising (used in `Try*`). At the end of every
     task, outside recoverable handlers, `RaiseIfAllocationFailed()` must be called.
-  - In `cooperativeCleanupMemory` the cycle counter is read directly from
-    `TwinCAT_SystemInfoVarList._TaskInfo[taskIndex].CycleCount` without calling `Tc2_System.F_GetTaskInfo()` and copying
-    `PlcTaskSystemInfo` (the `taskIndex` is previously validated in `GetCurrentTaskIndex` within `1..System.TASK_COUNT`).
+  - Auto-disposed objects are released exclusively by explicit `CleanupMemory()` at task-cycle boundaries (or
+    `CleanupAllTasksMemory()` during application shutdown with cyclic tasks stopped); there is no fallback cleanup inside
+    `RegisterAutoDisposedObject`.
   - The task registry grows geometrically: the initial capacity is `16` slots
     (`{attribute 'hide'} INITIAL_BUFFER_CAPACITY : DWORD := 16`, which replaced the former public constant
     `ALLOCATE_POINTER_COUNT = 10`), then the capacity doubles (`BufferCapacity * 2`) with protection against overflow of
@@ -619,6 +696,12 @@ are considered separately. [exceptions-status.md](Exceptions.md#error-snapshot-2
   was added to `ExceptionTestGroup` (now 13 scenarios): it checks direct addition and flattening of 35 causes across the
   `4 -> 8 -> 16 -> 32 -> 64` thresholds, order retention, cloning with prior reservation, `Clear()` and refilling
   after `Clear()`.
+- *(Superseded for `AggregateException` on 2027-01-02: see
+  [Exceptions.md](Exceptions.md#aggregate-fixed-capacity-array-2027-01-02) for the migration to a fixed-capacity
+  embedded array sized by `Parameters.AGGREGATE_EXCEPTION_MAX_INNER_EXCEPTION_COUNT` and recoverable
+  `StaticCollectionFullException` on overflow. Superseded for `DynamicMemoryManager` fallback cleanup and diagnostics
+  on 2027-01-02: see [#dmm-remove-cooperative-cleanup-2027-01-02](#dmm-remove-cooperative-cleanup-2027-01-02) for
+  the removal of `cooperativeCleanupMemory`, `MissedCleanupCount`, and `LastSystemTaskCycleCount`.)*
 
 <a id="configuration-type-name-constants-2026-12-15"></a>
 

@@ -20,6 +20,16 @@
   secondary exception.
 - On structured exception unwind from a `METHOD`, TwinCAT does not copy `VAR_OUTPUT` (`=>`) parameters back to the
   caller; contracts and callers must not rely on `VAR_OUTPUT` values when an exception is thrown.
+- `Tc2_System.F_RaiseException`, `ExceptionManager.Throw` (for non-null exceptions),
+  `ExceptionManager.RethrowLastException`, `Exceptions.Throw*` (and library wrappers such as
+  `WorkflowExceptions.Throw*` / `FileSystemExceptions.Throw*`), `DynamicMemoryManager.RaiseAllocationFailure`,
+  `DynamicMemoryManager.EnsureAllocated` (on null), `DynamicMemoryManager.AllocateBytes` (on zero size or OOM), and
+  internal `throw*` helpers initiate structured stack unwinding immediately on the throwing path and never return
+  normally to the following statement.
+- Never place unreachable `RETURN;` statements or fallback return guards (e.g., `IF taskIndex = 0 THEN RETURN; END_IF`
+  after `DynamicMemoryManager.GetCurrentTaskIndex`) after these throwing calls; perform any required state resets,
+  lock releases, or cleanup before throwing or inside `__CATCH` / `__FINALLY` (observing `__FINALLY` and CDS-94841
+  rules).
 
 ### Try Methods and Terminal OOM
 

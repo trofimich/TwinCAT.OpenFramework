@@ -1,5 +1,95 @@
 # Workflow: current status and implementation contracts
 
+<a id="workflow-nothrow-catch-boundaries-2027-01-01"></a>
+
+## 2027-01-01. Simplifying workflow catch boundaries using non-throwing `GetLastException` / `ToError` (`1.1.0.0`)
+
+With owner approval (2027-01-01), building on the explicit non-throwing `IReadOnlyException.ToError` contract
+([Exceptions.md](Exceptions.md#toerror-nothrow-and-logmanager-snapshot-2027-01-01)) and unconditional shared
+`SystemException` stack copying in `LogManager.TryLogException`
+([Core.md](Core.md#logmanager-unconditional-system-snapshot-2027-01-01)), diagnostic capture at workflow catch
+boundaries was simplified without changing public signatures:
+
+- **`Workflow.handleWorkflowException` and `IWorkflow.FailError`:**
+  - Removed `Clone()` stabilization (`clonedObject`, `stabilizedException`, `snapshotAvailable`),
+    `__TRY ... __CATCH ... __ENDTRY`, and the `"Workflow exception diagnostics are unavailable"` fallback branch
+    (`_FailError.FillSingle` with `EPOCH` timestamps + `LogManager.TryLogMessage`).
+  - `handleWorkflowException` now directly clears `_FailError`, retrieves the exception via non-throwing
+    `ExceptionManager.GetLastException`, snapshots it via non-throwing `ToError(targetError := _FailError,
+    severity := ERROR)`, and logs via `LogManager.TryLogException`. Eliminating `Clone()` removes an unnecessary heap
+    allocation at the workflow boundary when dynamic memory is exhausted.
+  - Updated `IWorkflow.FailError` DocGen to remove the obsolete diagnostic-conversion fallback sentence.
+- **`TryCatchActivity.capturePendingError` and `ParallelActivity.recordStopFailure`:**
+  - Removed `__TRY ... __CATCH ... __ENDTRY` around `GetLastException` + `ToError`, retaining only the lightweight
+    `IF NOT *.HasError THEN *.FillSingle(...)` safeguard.
+- **Preserved `Clone()` boundary:** `Activity.handleExecutionException` intentionally retains `Clone()` for
+  non-dynamic exceptions because it invokes `OnFail` and `OnFailing` hooks before rethrowing via
+  `ExceptionManager.Throw`.
+
+<a id="workflow-failerror-catch-boundaries-2027-01-01"></a>
+
+## 2027-01-01. Moving `FailError` to `IWorkflow` and keeping durable error snapshots at catch boundaries (`1.1.0.0`)
+
+With owner approval (2027-01-01), `FailError` was removed from `IWorkflowLifecycle` and `WorkflowLifecycleObject`
+(`Activity`), so durable `TOF_Core.ERROR` snapshots exist only at explicit catch boundaries (`IWorkflow.FailError`
+and `ICatchActivity.CaughtError`):
+
+- **Motivation**: Embedding `TOF_Core.ERROR` in every `Activity` and running `ToError` on every node during exception
+  unwinding added per-activity memory footprint and redundant work, even though activities are designed to execute
+  inside a `Workflow` and propagate failures upward through a single channel (exceptions).
+- **Moved and removed APIs**:
+  - Removed `PROPERTY FailError : REFERENCE TO TOF_Core.READ_ONLY_ERROR` from `IWorkflowLifecycle` and
+    `WorkflowLifecycleObject`, together with `WorkflowLifecycleObject._FailError`,
+    `WorkflowLifecycleObject.CaptureExecutionException`, and
+    `WorkflowLifecycleObject.CaptureExecutionExceptionInto` (the workflow-boundary capture lives directly in
+    `Workflow.handleWorkflowException`).
+  - Moved `PROPERTY FailError : REFERENCE TO TOF_Core.READ_ONLY_ERROR` (`{attribute 'monitoring' := 'call'}`) to
+    `IWorkflow`, preserving the existing member GUID `{cbaee25a-2751-4732-b020-6d6c3a3af683}` and Get GUID
+    `{e1c5ea6d-a4fc-4699-ba7c-eb521f2d18ac}`.
+  - Moved `{attribute 'hide'} _FailError : TOF_Core.ERROR` onto `Workflow` and preserved `Workflow.FailError` GUIDs
+    (`{e7a8b006-53f5-4707-ae65-96e34a954950}` / `{241dbeba-018c-4dcc-ae83-a41da8c0e1e7}`).
+- **Execution and diagnostic contracts**:
+  - Activities are designed to execute inside a `Workflow` (not standalone outside a workflow). `Activity.handleExecutionException`
+    stabilizes a non-dynamic native exception once via `Clone()` inside `__TRY ... __CATCH` (zero allocations/cloning
+    on ancestors for already-dynamic exceptions), calls `OnFail` and `OnFailing`, transitions to `ACTIVE_FAILING` or
+    `PASSIVE_FAILED`, and propagates the exception upward without `ToError` conversion on intermediate nodes.
+  - `Workflow.FailError` returns `_FailError` directly (no fallback to `_RootActivity.FailError`).
+    `Workflow.RequestStart` clears `_FailError` only after `_RootActivity.RequestStart()` returns `TRUE` (removing
+    the stack-local `previousError : TOF_Core.ERROR` copy/rollback); refusal or veto preserves `_FailError`, while
+    an exception is caught at the boundary and replaces `_FailError`. `Workflow.finishRootResetStep` clears
+    `_FailError` and restores variables once `_RootActivity.State = PASSIVE_READY`.
+  - `ParallelActivity` and `InvokeTaskActivity` preserve combined stop-failure diagnostics (`; initial error: ...`)
+    using a lightweight scalar `_InitialFailureMessage : TOF_Core.ERROR_MESSAGE` captured in `PROTECTED FINAL OnFail`
+    (`exception.GetMessage()`) and cleared on start/reset/throw. `ParallelActivity.throwBranchFailure` formats
+    `reason (child.Name)` directly without reading `child.FailError`.
+- **Compatibility (breaking change in `1.1.0.0`)**:
+  - External callers reading `activity.FailError` must migrate to `workflow.FailError` or `catchActivity.CaughtError`.
+  - External direct `IWorkflow` implementations must implement `FailError` (if not extending `Workflow`); direct
+    `IActivity` implementations no longer implement `FailError`; `WorkflowLifecycleObject` descendants calling
+    `CaptureExecutionException` or `CaptureExecutionExceptionInto` must retrieve and convert exceptions directly
+    at their own catch boundary.
+  - Instance layout of `WorkflowLifecycleObject`, `Workflow`, `Activity`, `ParallelActivity`, and `InvokeTaskActivity`
+    changes; upgrading from earlier versions requires full application reinitialization.
+
+<a id="workflow-configure-rename-2027-01-01"></a>
+
+## 2027-01-01. Renaming `IWorkflow.SetRootActivity` / `Workflow.SetRootActivity` to `Configure` (`1.1.0.0`)
+
+With owner approval (2027-01-01), `IWorkflow.SetRootActivity` and `Workflow.SetRootActivity` were renamed to
+`Configure` to align with the other `Configure(...)` methods across `TOF_Workflow` and the `Configured` property:
+
+- **Renamed APIs** (existing GUIDs and signatures preserved):
+  - `IWorkflow.Configure(rootActivity : IActivity; transferOwnership : BOOL := FALSE)`
+    (GUID `{f5f43f5f-59be-4ac4-a3f8-50bd5d2a40e8}`).
+  - `Workflow.Configure` (`METHOD FINAL Configure`,
+    `rootActivity : IActivity; transferOwnership : BOOL := FALSE`,
+    GUID `{c98e2b1c-fc8c-4d20-ba30-5596dcd42dcd}`).
+- **Unchanged**: validation order, ownership transfer, exception-safety contracts, `OnInitializeVariables`,
+  `WorkflowSerialization.FIELD_ROOT`, and the JSON v1 recipe format.
+- **Compatibility (breaking change in `1.1.0.0`)**: external callers and custom `IWorkflow` implementations must
+  rename `SetRootActivity` to `Configure` and rebuild against the updated `TOF_Workflow` library. Earlier entries
+  below retain `SetRootActivity` as historical context.
+
 <a id="workflow-iloopcontrol-upward-channel-2027-01-01"></a>
 
 ## 2027-01-01. Public `ILoopControl` upward loop-control channel (`1.1.0.0`)

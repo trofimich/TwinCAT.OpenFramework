@@ -36,10 +36,11 @@ manager, directly or indirectly, while handling the invocation. When such reentr
 same cyclic task during filtering, backend logging, or ExecuteCurrentTaskLogger, LogManager bypasses the active
 filter, counters, and CurrentTaskLogger assignment and routes all categories directly to that task's built-in
 AdsLogger. Reentrant calls already inside the built-in AdsLogger return FALSE immediately to prevent infinite
-recursion. TryLog methods return FALSE on caught exceptions without logging them again. Counters retain increments already performed, and
-backend side effects are not rolled back. A fatal allocation latch is not cleared; task boundaries must call
-RaiseIfAllocationFailed outside recoverable handlers. This restriction does not prohibit internal method calls used to
-expand aggregate exceptions.
+recursion. Filter.ShouldLog is assumed never to throw exceptions per the ILogFilter contract. TryLog methods
+still catch exceptions from backend or diagnostic calls and return FALSE without logging them again. Counters
+retain increments already performed, and backend side effects are not rolled back. A fatal allocation latch is
+not cleared; task boundaries must call RaiseIfAllocationFailed outside recoverable handlers. This restriction
+does not prohibit internal method calls used to expand aggregate exceptions.
 </description>
 *)
 
@@ -70,16 +71,8 @@ VAR
 	{attribute 'hide'} 
 	_ClassName : STRING := __POUNAME();
 
-	// Independent standard ADS destination and service-failure channel for each cyclic task.
-	_DefaultLoggers : ARRAY [1..System.TASK_COUNT] OF AdsLogger;
-	// Borrowed destinations assigned only by their owning cyclic tasks; zero selects standard ADS.
-	_TaskLoggers : ARRAY [1..System.TASK_COUNT] OF ILogger;
-	// Tracks active filter, logger, and service call depth per cyclic task to detect reentrant logging.
-	{attribute 'hide'}
-	_ActiveCallDepth : ARRAY [1..System.TASK_COUNT] OF UINT;
-	// Guards the per-task built-in AdsLogger against reentrant logging during fallback or direct use.
-	{attribute 'hide'}
-	_InDefaultLogger : ARRAY [1..System.TASK_COUNT] OF BOOL;
+	// Independent per-task ADS fallback logger, borrowed destination, and re-entry state.
+	_TaskStates : ARRAY [1..System.TASK_COUNT] OF TASK_LOG_STATE;
 	{attribute 'hide'} 
 	_CounterLock : Tc2_System.FB_IecCriticalSection;
 	{attribute 'hide'}
@@ -130,10 +123,10 @@ IF taskIndex < 1 OR_ELSE taskIndex > System.TASK_COUNT THEN
 	RETURN;
 END_IF
 
-IF _TaskLoggers[taskIndex] = 0 THEN
-	CurrentTaskLogger := _DefaultLoggers[taskIndex];
+IF _TaskStates[taskIndex].AssignedLogger = 0 THEN
+	CurrentTaskLogger := _TaskStates[taskIndex].DefaultLogger;
 ELSE
-	CurrentTaskLogger := _TaskLoggers[taskIndex];
+	CurrentTaskLogger := _TaskStates[taskIndex].AssignedLogger;
 END_IF]]></ST>
         </Implementation>
       </Get>
@@ -148,7 +141,7 @@ IF taskIndex < 1 OR_ELSE taskIndex > System.TASK_COUNT THEN
 	RETURN;
 END_IF
 
-_TaskLoggers[taskIndex] := CurrentTaskLogger;]]></ST>
+_TaskStates[taskIndex].AssignedLogger := CurrentTaskLogger;]]></ST>
         </Implementation>
       </Set>
     </Property>
@@ -168,8 +161,6 @@ METHOD ExecuteCurrentTaskLogger
 VAR
 	taskIndex : DINT;
 	selectedLogger : ILogger;
-	depthIncremented : BOOL;
-	inDefaultLogger : BOOL;
 	exceptionCode : __SYSTEM.ExceptionCode;
 	exception : IException;
 END_VAR]]></Declaration>
@@ -180,59 +171,44 @@ IF taskIndex < 1 OR_ELSE taskIndex > System.TASK_COUNT THEN
 	RETURN;
 END_IF
 
+IF _TaskStates[taskIndex].InManagerCall OR_ELSE _TaskStates[taskIndex].InDefaultLogger THEN
+	RETURN;
+END_IF
+
+selectedLogger := CurrentTaskLogger;
+
 __TRY
-	IF _ActiveCallDepth[taskIndex] > 0 THEN
-		RETURN;
-	END_IF
+	_TaskStates[taskIndex].InManagerCall := TRUE;
 
-	selectedLogger := CurrentTaskLogger;
-
-	_ActiveCallDepth[taskIndex] := _ActiveCallDepth[taskIndex] + 1;
-	depthIncremented := TRUE;
-
-	IF _TaskLoggers[taskIndex] = 0 THEN
-		_InDefaultLogger[taskIndex] := TRUE;
-		inDefaultLogger := TRUE;
+	IF _TaskStates[taskIndex].AssignedLogger = 0 THEN
+		_TaskStates[taskIndex].InDefaultLogger := TRUE;
 	END_IF
 
 	selectedLogger.Execute();
 
-	IF inDefaultLogger THEN
-		_InDefaultLogger[taskIndex] := FALSE;
-		inDefaultLogger := FALSE;
-	END_IF
-
-	_ActiveCallDepth[taskIndex] := _ActiveCallDepth[taskIndex] - 1;
-	depthIncremented := FALSE;
+	_TaskStates[taskIndex].InDefaultLogger := FALSE;
+	_TaskStates[taskIndex].InManagerCall := FALSE;
 __CATCH(exceptionCode)
-	IF inDefaultLogger THEN
-		_InDefaultLogger[taskIndex] := FALSE;
-		inDefaultLogger := FALSE;
-	END_IF
+	_TaskStates[taskIndex].InManagerCall := FALSE;
+	_TaskStates[taskIndex].InDefaultLogger := TRUE;
 
-	IF depthIncremented THEN
-		_ActiveCallDepth[taskIndex] := _ActiveCallDepth[taskIndex] - 1;
-		depthIncremented := FALSE;
-	END_IF
+	__TRY
+		exception := ExceptionManager.GetLastException(
+			exceptionCode := exceptionCode,
+			catchPointNamespaceName := NamespaceName,
+			catchPointPOUName := __POUNAME(),
+			catchPointPosition := __POSITION()
+		);
 
-	IF NOT _InDefaultLogger[taskIndex] THEN
-		_InDefaultLogger[taskIndex] := TRUE;
+		_TaskStates[taskIndex].DefaultLogger.TryLogException(
+			exception := exception,
+			severity := ERROR_SEVERITY.ERROR
+		);
+	__CATCH
+		// A secondary diagnostic failure must not escape to the caller.
+	__ENDTRY
 
-		__TRY
-			exception := ExceptionManager.GetLastException(
-				exceptionCode := exceptionCode,
-				catchPointNamespaceName := NamespaceName,
-				catchPointPOUName := __POUNAME(),
-				catchPointPosition := __POSITION()
-			);
-
-			_DefaultLoggers[taskIndex].TryLogException(exception := exception, severity := ERROR_SEVERITY.ERROR);
-		__CATCH
-			// A secondary diagnostic failure must not escape to the caller.
-		__ENDTRY
-
-		_InDefaultLogger[taskIndex] := FALSE;
-	END_IF
+	_TaskStates[taskIndex].InDefaultLogger := FALSE;
 __ENDTRY]]></ST>
       </Implementation>
     </Method>
@@ -244,7 +220,8 @@ Zero disables filtering. The reference is borrowed and must remain valid during 
 the counter lock and may be called concurrently by different tasks; the filter implementation is responsible
 for safe shared state and rule updates. Assign before parallel logging starts. Runtime replacement must be
 synchronized by the application with all affected calls; the old filter must remain alive until its in-flight
-calls finish. Rule updates inside the filter remain the responsibility of its implementation.
+calls finish. Rule updates inside the filter remain the responsibility of its implementation. The filter is
+assumed never to throw exceptions from ShouldLog per the ILogFilter contract.
 </description>
 *)
 PROPERTY FINAL Filter : ILogFilter]]></Declaration>
@@ -283,12 +260,12 @@ PROPERTY NamespaceName : REFERENCE TO STRING]]></Declaration>
 <description>
 Borrows the error for this call. An invalid reference or rejected filter returns FALSE. Topics are used only for
 filtering through Filter.ShouldLog and are not passed to logger backends (ILogger has no topic parameters).
-Returns FALSE if a nested call raises an exception. Does not log the caught exception or roll back counters
-and backend side effects. Counter-lock acquisition failure returns FALSE. Counter increments already made are
-retained. Logger receives a call-local number snapshot. The fatal allocation latch remains set;
-RaiseIfAllocationFailed must be called at the task boundary outside recoverable handlers. Uses
-CurrentTaskLogger; outside a valid cyclic task, returns FALSE before reading diagnostics, filtering, counter
-changes or backend calls.
+Filter.ShouldLog is assumed never to throw per the ILogFilter contract; returns FALSE if a backend or
+diagnostic call raises an exception. Does not log the caught exception or roll back counters and backend side
+effects. Counter-lock acquisition failure returns FALSE. Counter increments already made are retained. Logger
+receives a call-local number snapshot. The fatal allocation latch remains set; RaiseIfAllocationFailed must be
+called at the task boundary outside recoverable handlers. Uses CurrentTaskLogger; outside a valid cyclic
+task, returns FALSE before reading diagnostics, filtering, counter changes or backend calls.
 </description>
 <param name="error">Error snapshot to log; an invalid reference is ignored.</param>
 <param name="topic1">Optional filter topic used only by Filter.ShouldLog; not forwarded to logger backends.</param>
@@ -312,40 +289,40 @@ VAR
 	sequentialNumber : ULINT;
 	categoryNumber : ULINT;
 	passedFilter : BOOL;
-	depthIncremented : BOOL;
-	inDefaultLogger : BOOL;
 
 	category : LOG_CATEGORY;
 	topics : ARRAY [0..4] OF WSTRING;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[__TRY
-	taskIndex := System.GetCurrentTaskIndex();
+        <ST><![CDATA[taskIndex := System.GetCurrentTaskIndex();
 
-	IF taskIndex < 1
-		OR_ELSE taskIndex > System.TASK_COUNT
-		OR_ELSE NOT __ISVALIDREF(error)
-	THEN
-		RETURN;
-	END_IF
+IF taskIndex < 1
+	OR_ELSE taskIndex > System.TASK_COUNT
+	OR_ELSE NOT __ISVALIDREF(error)
+THEN
+	RETURN;
+END_IF
 
-	IF _InDefaultLogger[taskIndex] THEN
-		RETURN;
-	END_IF
+IF _TaskStates[taskIndex].InDefaultLogger THEN
+	RETURN;
+END_IF
 
-	// Reentrant calls during filtering or backend work bypass filters, counters, and CurrentTaskLogger.
-	IF _ActiveCallDepth[taskIndex] > 0 THEN
-		_InDefaultLogger[taskIndex] := TRUE;
-		inDefaultLogger := TRUE;
+// Reentrant calls during filtering or backend work bypass filters, counters, and CurrentTaskLogger.
+IF _TaskStates[taskIndex].InManagerCall THEN
+	_TaskStates[taskIndex].InDefaultLogger := TRUE;
 
-		TryLogError := _DefaultLoggers[taskIndex].TryLogError(error := error);
+	__TRY
+		TryLogError := _TaskStates[taskIndex].DefaultLogger.TryLogError(error := error);
+	__CATCH
+		TryLogError := FALSE;
+	__ENDTRY
 
-		_InDefaultLogger[taskIndex] := FALSE;
-		inDefaultLogger := FALSE;
+	_TaskStates[taskIndex].InDefaultLogger := FALSE;
 
-		RETURN;
-	END_IF
+	RETURN;
+END_IF
 
+__TRY
 	selectedLogger := CurrentTaskLogger;
 	category := SEL(error.Severity = ERROR_SEVERITY.CRITICAL, LOG_CATEGORY.ERROR, LOG_CATEGORY.CRITICAL_ERROR);
 
@@ -353,8 +330,7 @@ END_VAR]]></Declaration>
 		RETURN;
 	END_IF
 
-	_ActiveCallDepth[taskIndex] := _ActiveCallDepth[taskIndex] + 1;
-	depthIncremented := TRUE;
+	_TaskStates[taskIndex].InManagerCall := TRUE;
 
 	topics[0] := topic1;
 	topics[1] := topic2;
@@ -371,9 +347,8 @@ END_VAR]]></Declaration>
 			categoryNumber => categoryNumber
 		)
 	THEN
-		IF _TaskLoggers[taskIndex] = 0 THEN
-			_InDefaultLogger[taskIndex] := TRUE;
-			inDefaultLogger := TRUE;
+		IF _TaskStates[taskIndex].AssignedLogger = 0 THEN
+			_TaskStates[taskIndex].InDefaultLogger := TRUE;
 		END_IF
 
 		CASE MessageNumberFormat OF
@@ -387,23 +362,13 @@ END_VAR]]></Declaration>
 				TryLogError := selectedLogger.TryLogError(error := error, messageNumber := categoryNumber);
 		END_CASE
 
-		IF inDefaultLogger THEN
-			_InDefaultLogger[taskIndex] := FALSE;
-			inDefaultLogger := FALSE;
-		END_IF
+		_TaskStates[taskIndex].InDefaultLogger := FALSE;
 	END_IF
 
-	_ActiveCallDepth[taskIndex] := _ActiveCallDepth[taskIndex] - 1;
-	depthIncremented := FALSE;
+	_TaskStates[taskIndex].InManagerCall := FALSE;
 __CATCH
-	IF inDefaultLogger THEN
-		_InDefaultLogger[taskIndex] := FALSE;
-	END_IF
-
-	IF depthIncremented THEN
-		_ActiveCallDepth[taskIndex] := _ActiveCallDepth[taskIndex] - 1;
-	END_IF
-
+	_TaskStates[taskIndex].InDefaultLogger := FALSE;
+	_TaskStates[taskIndex].InManagerCall := FALSE;
 	TryLogError := FALSE;
 __ENDTRY]]></ST>
       </Implementation>
@@ -413,17 +378,18 @@ __ENDTRY]]></ST>
 <summary>Attempts to log diagnostic information from a read-only exception view.</summary>
 <description>
 Borrows the exception for the call without clearing it or taking ownership. The exception and its inner causes
-must remain live while their diagnostics are read. Logging does not extend their lifetime. If a filter is
-configured, the calling task's shared native wrapper is copied into call-local storage before filtering. The logger
-borrows that copy only during its synchronous call, so a filter can handle a later native exception without
-changing the diagnostic being logged. Exception ClassName and topic1..topic4 are passed only to
-Filter.ShouldLog for filtering and are not forwarded to logger backends (ILogger has no topic parameters).
-Returns FALSE if a nested call raises an exception. Does not log the
-caught exception or roll back counters and backend side effects. Counter-lock acquisition failure returns
-FALSE. Counter increments already made are retained. Logger
-receives a call-local number snapshot. The fatal allocation latch remains set; RaiseIfAllocationFailed must be
-called at the task boundary outside recoverable handlers. Uses CurrentTaskLogger; outside a valid cyclic
-task, returns FALSE before reading diagnostics, filtering, counter changes or backend calls.
+must remain live while their diagnostics are read. Logging does not extend their lifetime. Before filtering or
+calling the logger backend, the calling task's shared native wrapper is unconditionally copied into call-local
+stack storage without dynamic allocation. The filter and logger borrow that copy only during the synchronous
+call, so a filter or custom logger that handles another native exception does not overwrite the diagnostic
+being logged. Exception ClassName and topic1..topic4 are passed only to Filter.ShouldLog for filtering and are
+not forwarded to logger backends (ILogger has no topic parameters). Filter.ShouldLog is assumed never to throw
+per the ILogFilter contract; returns FALSE if a backend or diagnostic call raises an exception. Does not log
+the caught exception or roll back counters and backend side effects. Counter-lock acquisition failure returns
+FALSE. Counter increments already made are retained. Logger receives a call-local number snapshot. The fatal
+allocation latch remains set; RaiseIfAllocationFailed must be called at the task boundary outside recoverable
+handlers. Uses CurrentTaskLogger; outside a valid cyclic task, returns FALSE before reading diagnostics,
+filtering, counter changes or backend calls.
 </description>
 <param name="exception">Exception view to read; null is ignored.</param>
 <param name="severity">Severity used to select the log category.</param>
@@ -445,51 +411,52 @@ VAR
 	taskIndex : DINT;
 	selectedLogger : ILogger;
 	loggedException : IReadOnlyException;
-	systemSnapshot : SystemException;
+	systemExceptionCopy : SystemException;
 	sequentialNumber : ULINT;
 	categoryNumber : ULINT;
 	passedFilter : BOOL;
-	depthIncremented : BOOL;
-	inDefaultLogger : BOOL;
 
 	category : LOG_CATEGORY;
 	topics : ARRAY [0..4] OF WSTRING;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[__TRY
-	taskIndex := System.GetCurrentTaskIndex();
+        <ST><![CDATA[taskIndex := System.GetCurrentTaskIndex();
 
-	IF taskIndex < 1
-		OR_ELSE taskIndex > System.TASK_COUNT
-		OR_ELSE exception = 0
-	THEN
-		RETURN;
-	END_IF
+IF taskIndex < 1
+	OR_ELSE taskIndex > System.TASK_COUNT
+	OR_ELSE exception = 0
+THEN
+	RETURN;
+END_IF
 
-	IF _InDefaultLogger[taskIndex] THEN
-		RETURN;
-	END_IF
+IF _TaskStates[taskIndex].InDefaultLogger THEN
+	RETURN;
+END_IF
 
-	// Reentrant calls during filtering or backend work bypass filters, counters, and CurrentTaskLogger.
-	IF _ActiveCallDepth[taskIndex] > 0 THEN
-		_InDefaultLogger[taskIndex] := TRUE;
-		inDefaultLogger := TRUE;
+// Reentrant calls during filtering or backend work bypass filters, counters, and CurrentTaskLogger.
+IF _TaskStates[taskIndex].InManagerCall THEN
+	_TaskStates[taskIndex].InDefaultLogger := TRUE;
 
-		TryLogException := _DefaultLoggers[taskIndex].TryLogException(exception := exception, severity := severity);
+	__TRY
+		TryLogException := _TaskStates[taskIndex].DefaultLogger.TryLogException(
+			exception := exception,
+			severity := severity
+		);
+	__CATCH
+		TryLogException := FALSE;
+	__ENDTRY
 
-		_InDefaultLogger[taskIndex] := FALSE;
-		inDefaultLogger := FALSE;
+	_TaskStates[taskIndex].InDefaultLogger := FALSE;
 
-		RETURN;
-	END_IF
+	RETURN;
+END_IF
 
+__TRY
 	selectedLogger := CurrentTaskLogger;
 	loggedException := exception;
 
-	IF _Filter <> 0
-		AND_THEN ExceptionManager.CopySharedSystemException(exception := exception, snapshot := systemSnapshot)
-	THEN
-		loggedException := systemSnapshot;
+	IF ExceptionManager.CopySharedSystemException(exception := exception, snapshot := systemExceptionCopy) THEN
+		loggedException := systemExceptionCopy;
 	END_IF
 
 	category := SEL(severity = ERROR_SEVERITY.CRITICAL, LOG_CATEGORY.ERROR, LOG_CATEGORY.CRITICAL_ERROR);
@@ -498,8 +465,7 @@ END_VAR]]></Declaration>
 		RETURN;
 	END_IF
 
-	_ActiveCallDepth[taskIndex] := _ActiveCallDepth[taskIndex] + 1;
-	depthIncremented := TRUE;
+	_TaskStates[taskIndex].InManagerCall := TRUE;
 
 	topics[0] := TO_WSTRING(loggedException.ClassName);
 	topics[1] := topic1;
@@ -516,9 +482,8 @@ END_VAR]]></Declaration>
 			categoryNumber => categoryNumber
 		)
 	THEN
-		IF _TaskLoggers[taskIndex] = 0 THEN
-			_InDefaultLogger[taskIndex] := TRUE;
-			inDefaultLogger := TRUE;
+		IF _TaskStates[taskIndex].AssignedLogger = 0 THEN
+			_TaskStates[taskIndex].InDefaultLogger := TRUE;
 		END_IF
 
 		CASE MessageNumberFormat OF
@@ -540,23 +505,13 @@ END_VAR]]></Declaration>
 				);
 		END_CASE
 
-		IF inDefaultLogger THEN
-			_InDefaultLogger[taskIndex] := FALSE;
-			inDefaultLogger := FALSE;
-		END_IF
+		_TaskStates[taskIndex].InDefaultLogger := FALSE;
 	END_IF
 
-	_ActiveCallDepth[taskIndex] := _ActiveCallDepth[taskIndex] - 1;
-	depthIncremented := FALSE;
+	_TaskStates[taskIndex].InManagerCall := FALSE;
 __CATCH
-	IF inDefaultLogger THEN
-		_InDefaultLogger[taskIndex] := FALSE;
-	END_IF
-
-	IF depthIncremented THEN
-		_ActiveCallDepth[taskIndex] := _ActiveCallDepth[taskIndex] - 1;
-	END_IF
-
+	_TaskStates[taskIndex].InDefaultLogger := FALSE;
+	_TaskStates[taskIndex].InManagerCall := FALSE;
 	TryLogException := FALSE;
 __ENDTRY]]></ST>
       </Implementation>
@@ -568,9 +523,10 @@ __ENDTRY]]></ST>
 Long diagnostic strings are borrowed read-only for this call; their references are not retained. Pass
 variables or literals, and store computed expressions in local variables before calling. Topics are used only
 for filtering through Filter.ShouldLog and are not forwarded to logger backends (ILogger has no topic
-parameters). Returns FALSE if a nested call raises an exception. Does not log the caught exception or roll back
-counters and backend side effects. Counter-lock acquisition failure returns FALSE. Counter increments already
-made are retained. Logger receives a call-local number snapshot. The fatal allocation latch remains set;
+parameters). Filter.ShouldLog is assumed never to throw per the ILogFilter contract; returns FALSE if a
+backend or diagnostic call raises an exception. Does not log the caught exception or roll back counters and
+backend side effects. Counter-lock acquisition failure returns FALSE. Counter increments already made are
+retained. Logger receives a call-local number snapshot. The fatal allocation latch remains set;
 RaiseIfAllocationFailed must be called at the task boundary outside recoverable handlers. Uses
 CurrentTaskLogger; outside a valid cyclic task, returns FALSE before reading diagnostics, filtering, counter
 changes or backend calls.
@@ -601,47 +557,49 @@ VAR
 	sequentialNumber : ULINT;
 	categoryNumber : ULINT;
 	passedFilter : BOOL;
-	depthIncremented : BOOL;
-	inDefaultLogger : BOOL;
 
 	topics : ARRAY [0..4] OF WSTRING;
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[__TRY
-	taskIndex := System.GetCurrentTaskIndex();
+        <ST><![CDATA[taskIndex := System.GetCurrentTaskIndex();
 
-	IF taskIndex < 1
-		OR_ELSE taskIndex > System.TASK_COUNT
-		OR_ELSE message = WideStrings.EMPTY
-	THEN
-		RETURN;
-	END_IF
+IF taskIndex < 1
+	OR_ELSE taskIndex > System.TASK_COUNT
+	OR_ELSE message = WideStrings.EMPTY
+THEN
+	RETURN;
+END_IF
 
-	IF _InDefaultLogger[taskIndex] THEN
-		RETURN;
-	END_IF
+IF _TaskStates[taskIndex].InDefaultLogger THEN
+	RETURN;
+END_IF
 
-	// Reentrant calls during filtering or backend work bypass filters, counters, and CurrentTaskLogger.
-	IF _ActiveCallDepth[taskIndex] > 0 THEN
-		_InDefaultLogger[taskIndex] := TRUE;
-		inDefaultLogger := TRUE;
+// Reentrant calls during filtering or backend work bypass filters, counters, and CurrentTaskLogger.
+IF _TaskStates[taskIndex].InManagerCall THEN
+	_TaskStates[taskIndex].InDefaultLogger := TRUE;
 
-		TryLogMessage := _DefaultLoggers[taskIndex].TryLogMessage(category := category, message := message);
+	__TRY
+		TryLogMessage := _TaskStates[taskIndex].DefaultLogger.TryLogMessage(
+			category := category,
+			message := message
+		);
+	__CATCH
+		TryLogMessage := FALSE;
+	__ENDTRY
 
-		_InDefaultLogger[taskIndex] := FALSE;
-		inDefaultLogger := FALSE;
+	_TaskStates[taskIndex].InDefaultLogger := FALSE;
 
-		RETURN;
-	END_IF
+	RETURN;
+END_IF
 
+__TRY
 	selectedLogger := CurrentTaskLogger;
 
 	IF NOT tryRecordTotalMessage(category := category) THEN
 		RETURN;
 	END_IF
 
-	_ActiveCallDepth[taskIndex] := _ActiveCallDepth[taskIndex] + 1;
-	depthIncremented := TRUE;
+	_TaskStates[taskIndex].InManagerCall := TRUE;
 
 	topics[0] := topic1;
 	topics[1] := topic2;
@@ -658,9 +616,8 @@ END_VAR]]></Declaration>
 			categoryNumber => categoryNumber
 		)
 	THEN
-		IF _TaskLoggers[taskIndex] = 0 THEN
-			_InDefaultLogger[taskIndex] := TRUE;
-			inDefaultLogger := TRUE;
+		IF _TaskStates[taskIndex].AssignedLogger = 0 THEN
+			_TaskStates[taskIndex].InDefaultLogger := TRUE;
 		END_IF
 
 		CASE MessageNumberFormat OF
@@ -682,23 +639,13 @@ END_VAR]]></Declaration>
 				);
 		END_CASE
 
-		IF inDefaultLogger THEN
-			_InDefaultLogger[taskIndex] := FALSE;
-			inDefaultLogger := FALSE;
-		END_IF
+		_TaskStates[taskIndex].InDefaultLogger := FALSE;
 	END_IF
 
-	_ActiveCallDepth[taskIndex] := _ActiveCallDepth[taskIndex] - 1;
-	depthIncremented := FALSE;
+	_TaskStates[taskIndex].InManagerCall := FALSE;
 __CATCH
-	IF inDefaultLogger THEN
-		_InDefaultLogger[taskIndex] := FALSE;
-	END_IF
-
-	IF depthIncremented THEN
-		_ActiveCallDepth[taskIndex] := _ActiveCallDepth[taskIndex] - 1;
-	END_IF
-
+	_TaskStates[taskIndex].InDefaultLogger := FALSE;
+	_TaskStates[taskIndex].InManagerCall := FALSE;
 	TryLogMessage := FALSE;
 __ENDTRY]]></ST>
       </Implementation>

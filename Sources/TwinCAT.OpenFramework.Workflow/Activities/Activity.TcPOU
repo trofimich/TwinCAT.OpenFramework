@@ -12,15 +12,17 @@ License: https://opensource.org/license/mit
 Provides the base lifecycle, state transitions, variable lookup and failure handling for workflow activities.
 </summary>
 <description>
+Activities are designed to execute inside a $Workflow rather than standalone outside a workflow.
 Activity publishes its lifecycle states. Descendants report step results through the lifecycle hooks.
 Activities start from PASSIVE_READY, pause into PASSIVE_SUSPENDED, finish in PASSIVE_COMPLETED,
 PASSIVE_HALTED, PASSIVE_CANCELLED or PASSIVE_FAILED, and return to PASSIVE_READY through ACTIVE_RESETTING via
 RequestReset. Accepted requests update state immediately. The next Execute performs the initial step.
-An uncaught execution exception copies diagnostics into FailError, invokes OnFail once, starts OnFailing
-and rethrows the exception to the caller.
+An uncaught execution exception stabilizes a non-dynamic native exception once, invokes OnFail once, starts
+OnFailing and propagates the exception upward to the caller; durable error snapshots are stored at catch
+boundaries ($IWorkflow.FailError and $ICatchActivity.CaughtError).
 If OnFailing returns WORK_IN_PROGRESS, the activity remains Busy in ACTIVE_FAILING until subsequent Execute calls
 complete child or task stopping and transition to PASSIVE_FAILED; otherwise it transitions directly to
-PASSIVE_FAILED. Diagnostic conversion failure stores fixed fallback text. FB_init stores the workflow association
+PASSIVE_FAILED. FB_init stores the workflow association
 and the default diagnostic name. Transfer ownership of dynamic instances by passing <c>transfer*Ownership := TRUE</c>
 when attaching them (or construct them via $WorkflowElementFactory.CreateElement); static instances remain
 caller-owned. This activity restores its own declarations in place before publishing PASSIVE_READY after a
@@ -152,10 +154,9 @@ TOF_Core.Exceptions.ThrowTimeout(
 Dispatches ACTIVE_RUNNING to OnRunning, ACTIVE_CANCELLING and ACTIVE_SUSPENDING to OnStopping,
 ACTIVE_RESETTING to OnResetting, and ACTIVE_FAILING to OnFailing. The first call after acceptance supplies
 the corresponding entry flag once. Checks the enabled $ExecutionTimeout before OnRunning. No-op in passive
-states. When an initial exception occurs, populates
-FailError, calls OnFail once, enters ACTIVE_FAILING if OnFailing returns
-WORK_IN_PROGRESS or PASSIVE_FAILED otherwise, and rethrows the exception. A secondary exception inside
-OnFailing forces PASSIVE_FAILED and propagates.
+states. When an initial exception occurs, stabilizes a non-dynamic native exception once, calls OnFail once,
+enters ACTIVE_FAILING if OnFailing returns WORK_IN_PROGRESS or PASSIVE_FAILED otherwise, and propagates the
+exception upward. A secondary exception inside OnFailing forces PASSIVE_FAILED and propagates.
 </description>
 *)
 // Manual stack estimate for TwinCAT composite activity tree recursion. Reassess if callbacks change.
@@ -179,7 +180,6 @@ __TRY
 
 		WORKFLOW_ELEMENT_STATE.ACTIVE_RESETTING:
 			IF OnResetting(startResetting := initialStep) = ACTIVITY_RESETTING_STATE.WORK_RESET THEN
-				_FailError.Clear();
 				_CancelReason := "";
 				_HaltReason := "";
 				_FirstRunStepPending := FALSE;
@@ -298,8 +298,6 @@ IF _State <> WORKFLOW_ELEMENT_STATE.PASSIVE_READY THEN
 		sourcePosition := __POSITION(),
 		message := "Cannot change ExecutionTimeout outside PASSIVE_READY"
 	);
-
-	RETURN;
 END_IF
 
 _ExecutionTimeout := ExecutionTimeout;]]></ST>
@@ -345,11 +343,11 @@ PROPERTY FINAL HaltReason : REFERENCE TO WSTRING(255)]]></Declaration>
     </Property>
     <Method Name="handleExecutionException" Id="{a2f46e54-8b11-4431-a8d7-849983a96601}" FolderPath="Service methods\">
       <Declaration><![CDATA[(*
-Records FailError, invokes OnFail and OnFailing, transitions to ACTIVE_FAILING or PASSIVE_FAILED, and rethrows.
+Stabilizes a non-dynamic native exception once, invokes OnFail and OnFailing, transitions to ACTIVE_FAILING or
+PASSIVE_FAILED, and propagates the exception upward.
 
-Clones static native exception wrappers before invoking ToError or OnFail so nested exceptions cannot
-overwrite the original payload. When already in ACTIVE_FAILING, a secondary exception inside OnFailing forces
-PASSIVE_FAILED and propagates. Any fatal allocation failure remains latched for the outer task boundary.
+When already in ACTIVE_FAILING, a secondary exception inside OnFailing forces PASSIVE_FAILED and rethrows.
+Any fatal allocation failure remains latched for the outer task boundary.
 
 exceptionCode — Caught system exception code.
 catchPointPOUName — Method name where the exception was caught.
@@ -363,30 +361,43 @@ VAR_INPUT
 END_VAR
 VAR
 	exception : TOF_Core.IException;
+	clonedObject : TOF_Core.IObject;
+	stabilizedException : TOF_Core.IException;
 	alreadyFailing : BOOL;
 	failingState : ACTIVITY_FAILING_STATE;
 	failingExceptionCode : __SYSTEM.ExceptionCode;
-END_VAR
-VAR CONSTANT
-	FALLBACK_MESSAGE : WSTRING(255) := "Activity exception diagnostics are unavailable";
 END_VAR]]></Declaration>
       <Implementation>
         <ST><![CDATA[alreadyFailing := _State = WORKFLOW_ELEMENT_STATE.ACTIVE_FAILING;
 
 IF alreadyFailing THEN
 	transitionToState(newState := WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED);
+	TOF_Core.ExceptionManager.RethrowLastException(
+		exceptionCode := exceptionCode,
+		catchPointNamespaceName := NamespaceName,
+		catchPointPOUName := catchPointPOUName,
+		catchPointPosition := catchPointPosition
+	);
 END_IF
 
-exception := CaptureExecutionException(
+exception := TOF_Core.ExceptionManager.GetLastException(
 	exceptionCode := exceptionCode,
+	catchPointNamespaceName := NamespaceName,
 	catchPointPOUName := catchPointPOUName,
-	catchPointPosition := catchPointPosition,
-	fallbackMessage := FALLBACK_MESSAGE
+	catchPointPosition := catchPointPosition
 );
 
-IF alreadyFailing THEN
-	TOF_Core.ExceptionManager.Throw(exception := exception);
-	RETURN;
+// Stabilize a non-dynamic native wrapper once so nested hooks cannot overwrite it.
+IF NOT exception.IsDynamicInstance THEN
+	__TRY
+		clonedObject := exception.Clone();
+
+		IF clonedObject <> 0 AND_THEN __QUERYINTERFACE(clonedObject, stabilizedException) THEN
+			exception := stabilizedException;
+		END_IF
+	__CATCH
+		// Keep the existing exception reference if stabilization fails; any OOM remains latched.
+	__ENDTRY
 END_IF
 
 __TRY
@@ -395,21 +406,17 @@ __CATCH
 	// Preserve the original failure if the immediate cleanup hook throws.
 __ENDTRY
 
-
 __TRY
 	failingState := OnFailing(startFailing := TRUE);
 __CATCH(failingExceptionCode)
 	transitionToState(newState := WORKFLOW_ELEMENT_STATE.PASSIVE_FAILED);
-	exception := CaptureExecutionException(
+	TOF_Core.ExceptionManager.RethrowLastException(
 		exceptionCode := failingExceptionCode,
+		catchPointNamespaceName := NamespaceName,
 		catchPointPOUName := __POUNAME(),
-		catchPointPosition := __POSITION(),
-		fallbackMessage := FALLBACK_MESSAGE
+		catchPointPosition := __POSITION()
 	);
-	TOF_Core.ExceptionManager.Throw(exception := exception);
-	RETURN;
 __ENDTRY
-
 
 IF failingState = ACTIVITY_FAILING_STATE.WORK_IN_PROGRESS THEN
 	transitionToState(newState := WORKFLOW_ELEMENT_STATE.ACTIVE_FAILING);
@@ -704,7 +711,6 @@ IF NOT Workflows.IsTransitionAllowed(currentState := _State, newState := TARGET_
 END_IF
 
 _FirstRunStepPending := _FirstRunStepPending OR_ELSE _State = WORKFLOW_ELEMENT_STATE.PASSIVE_READY;
-_FailError.Clear();
 _CancelReason := "";
 _HaltReason := "";
 _PhaseEntryPending := TRUE;
@@ -929,16 +935,18 @@ VAR_INPUT
 	argumentName : STRING(255);
 END_VAR]]></Declaration>
       <Implementation>
-        <ST><![CDATA[WorkflowElementHelper.ValidateElementOwnershipTransfer(
-	element := element,
-	transferOwnership := transferOwnership,
-	argumentName := argumentName,
-	sourceClassName := ClassName,
-	sourcePOUName := __POUNAME()
-);
+        <ST><![CDATA[IF transferOwnership THEN
+	WorkflowElementHelper.ValidateElementOwnershipTransfer(
+		element := element,
+		argumentName := argumentName,
+		sourceClassName := ClassName,
+		sourcePOUName := __POUNAME()
+	);
 
-IF transferOwnership THEN
-	WorkflowElementHelper.ValidateElementAttachment(parent := THIS^, child := element);
+	WorkflowElementHelper.ValidateElementAttachment(
+		parent := THIS^, 
+		child := element
+	);
 END_IF]]></ST>
       </Implementation>
     </Method>
